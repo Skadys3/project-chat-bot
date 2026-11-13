@@ -45,7 +45,12 @@ func LoginAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	util.WriteJSON(w, map[string]any{"success": true}, http.StatusOK)
+	user, err := auth.UserFromRequest(r)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось получить состояние сессии"}, http.StatusInternalServerError)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "must_change_password": user.MustChangePassword}, http.StatusOK)
 }
 
 func (h *Handler) ChangePasswordAPI(w http.ResponseWriter, r *http.Request) {

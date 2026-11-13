@@ -108,7 +108,7 @@
                 }
 
                 // Успех — уходим на главную.
-                window.location.href = '/';
+                window.location.href = data.must_change_password ? '/?must_change_password=1' : '/';
             } catch (err) {
                 errEl.textContent = 'Сетевая ошибка: ' + err.message;
             } finally {

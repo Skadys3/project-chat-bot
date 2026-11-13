@@ -2,7 +2,7 @@ package util
 
 import (
 	"encoding/json"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 )
@@ -11,7 +11,7 @@ func WriteJSON(w http.ResponseWriter, payload any, status int) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(payload); err != nil {
-		log.Printf("writeJSON: encode error: %v", err)
+		slog.Error("failed to encode JSON response", "error", err)
 	}
 }
 

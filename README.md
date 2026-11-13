@@ -20,7 +20,7 @@ Use `EHO_Center` instead for the frontend copy. Both copies read `DB_PATH` and r
 
 ## Environment variables
 
-The root `.env.example` contains placeholders only. `DB_PATH` and `DB_PASSWORD` are read by both copies. The remaining variables document the target configuration and will be connected during configuration consolidation. Do not commit or share `.env` files.
+The root `.env.example` contains placeholders. Both copies require `MAX_BOT_TOKEN` and `DB_PASSWORD`; the other settings have validated defaults. `ADMIN_USERNAME` defaults to `admin`. If `ADMIN_PASSWORD` is unset or left as `CHANGE_ME`, startup creates a random password in the ignored local file `.admin-bootstrap-password` and requires changing it before using other APIs. Read that file locally and delete it after changing the password. Do not commit or share `.env` files.
 
 ## Database and backups
 

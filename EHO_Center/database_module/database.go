@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -113,6 +115,7 @@ var schema = []string{
 		id            INTEGER PRIMARY KEY AUTOINCREMENT,
 		username      TEXT NOT NULL UNIQUE,
 		password_hash TEXT NOT NULL,
+		must_change_password INTEGER NOT NULL DEFAULT 0,
 		created_at    TEXT NOT NULL DEFAULT (datetime('now'))
 	)`,
 
@@ -152,6 +155,9 @@ func Open(cfg Config) (*DB, error) {
 	}
 	if cfg.CipherPageSize == 0 {
 		cfg.CipherPageSize = 4096
+	}
+	if err := os.MkdirAll(filepath.Dir(cfg.Path), 0700); err != nil {
+		return nil, fmt.Errorf("storage: create database directory: %w", err)
 	}
 
 	// _pragma_key применяется к каждому соединению из пула автоматически.
@@ -194,6 +200,34 @@ func applySchema(db *sql.DB) error {
 	for i, stmt := range schema {
 		if _, err := tx.Exec(stmt); err != nil {
 			return fmt.Errorf("storage: схема[%d]: %w", i, err)
+		}
+	}
+
+	rows, err := tx.Query(`PRAGMA table_info(users)`)
+	if err != nil {
+		return fmt.Errorf("storage: inspect users schema: %w", err)
+	}
+	hasMustChangePassword := false
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			return fmt.Errorf("storage: inspect users schema: %w", err)
+		}
+		if name == "must_change_password" {
+			hasMustChangePassword = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("storage: inspect users schema: %w", err)
+	}
+	rows.Close()
+	if !hasMustChangePassword {
+		if _, err := tx.Exec(`ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("storage: migrate users.must_change_password: %w", err)
 		}
 	}
 
@@ -250,7 +284,7 @@ func GetChats(id, street, house, uk string) ([]Chat, error) {
 	if len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
-	fmt.Println("SQL: ", query)
+	slog.Debug("database query", "query", query)
 
 	rows, err := d.Query(query, params...)
 	if err != nil {
@@ -372,20 +406,19 @@ func AddNewMessagesInf(mids []string, text string, names []string, sizes []int64
 	}
 
 	if len(names) != len(tokens) || len(names) != len(sizes) || len(names) != len(types) {
-		log.Printf("AddNewMessagesInf: длины не совпадают names=%d tokens=%d sizes=%d types=%d",
-			len(names), len(tokens), len(sizes), len(types))
+		slog.Warn("attachment metadata lengths differ", "names_count", len(names), "token_count", len(tokens), "sizes_count", len(sizes), "types_count", len(types))
 	}
 
 	for i := range names {
 		if i >= len(tokens) || i >= len(sizes) || i >= len(types) {
-			log.Printf("AddNewMessagesInf: пропускаю вложение i=%d (%q) — нет данных", i, names[i])
+			slog.Warn("attachment metadata incomplete", "attachment_index", i)
 			break
 		}
 		if _, err := tx.Exec(
 			`INSERT INTO attachments(name, size, token, type, unic_id, date) VALUES(?, ?, ?, ?, ?, ?)`,
 			names[i], sizes[i], tokens[i], types[i], unicID, today,
 		); err != nil {
-			log.Printf("AddNewMessagesInf: insert attachment error: %v", err)
+			slog.Error("failed to save attachment metadata", "error", err)
 			return 0, err
 		}
 	}
@@ -473,7 +506,7 @@ func DeleteMessagesInfByUnicID(unicID int64) (map[string]int64, error) {
 		return nil, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
 	}
 
-	fmt.Printf("🗑️ Удаление всех данных для unic_id: %d\n", unicID)
+	slog.Info("deleting message records")
 
 	tx, err := d.Begin()
 	if err != nil {
@@ -501,9 +534,9 @@ func DeleteMessagesInfByUnicID(unicID int64) (map[string]int64, error) {
 
 	total := c1 + c2 + c3
 	if total == 0 {
-		fmt.Printf("⚠️ Не найдено данных для unic_id: %d\n", unicID)
+		slog.Info("no message records found")
 	} else {
-		fmt.Printf("✅ Всего удалено %d записей\n", total)
+		slog.Info("message records deleted", "count", total)
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -550,7 +583,7 @@ func CleanOldMessages(days int) (map[string]int64, error) {
 	if d == nil || d.DB == nil {
 		return nil, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
 	}
-	fmt.Printf("🧹 Запуск очистки сообщений старше %d дней...\n", days)
+	slog.Info("pruning message history", "retention_days", days)
 
 	modifier := fmt.Sprintf("-%d days", days)
 
@@ -572,7 +605,7 @@ func CleanOldMessages(days int) (map[string]int64, error) {
 	rows.Close()
 
 	if len(oldIDs) == 0 {
-		fmt.Printf("✅ Нет сообщений старше %d дней\n", days)
+		slog.Info("message history is within retention")
 		return map[string]int64{"cleaned": 0}, nil
 	}
 
@@ -584,7 +617,7 @@ func CleanOldMessages(days int) (map[string]int64, error) {
 	}
 	ph := strings.Join(placeholders, ", ")
 
-	fmt.Printf("📋 Найдено %d старых сообщений: %v\n", len(oldIDs), oldIDs)
+	slog.Info("expired message records found", "count", len(oldIDs))
 
 	tx, err := d.Begin()
 	if err != nil {
@@ -597,26 +630,26 @@ func CleanOldMessages(days int) (map[string]int64, error) {
 		return nil, err
 	}
 	c1, _ := res1.RowsAffected()
-	fmt.Printf("🗑️ Удалено из all_messages: %d\n", c1)
+	slog.Info("expired message links removed", "count", c1)
 
 	res2, err := tx.Exec(`DELETE FROM attachments WHERE unic_id IN (`+ph+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
 	c2, _ := res2.RowsAffected()
-	fmt.Printf("🗑️ Удалено из attachments: %d\n", c2)
+	slog.Info("expired attachments removed", "count", c2)
 
 	res3, err := tx.Exec(`DELETE FROM unic_messages WHERE unic_id IN (`+ph+`)`, args...)
 	if err != nil {
 		return nil, err
 	}
 	c3, _ := res3.RowsAffected()
-	fmt.Printf("🗑️ Удалено из unic_messages: %d\n", c3)
+	slog.Info("expired messages removed", "count", c3)
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
-	fmt.Println("✅ Очистка завершена")
+	slog.Info("message history pruning complete")
 
 	return map[string]int64{
 		"cleaned":             int64(len(oldIDs)),
@@ -634,12 +667,11 @@ func DeleteAllMessages(unicID int64, delitMessages []string) (int64, error) {
 	}
 
 	if len(delitMessages) == 0 {
-		fmt.Println("⚠️ Массив delit_messages пуст, нечего удалять")
+		slog.Info("no message links requested for deletion")
 		return 0, nil
 	}
 
-	fmt.Printf("🗑️ Удаление %d сообщений из all_messages для unic_id: %d\n",
-		len(delitMessages), unicID)
+	slog.Info("deleting message links", "count", len(delitMessages))
 
 	placeholders := make([]string, len(delitMessages))
 	args := make([]interface{}, 0, len(delitMessages)+1)
@@ -656,7 +688,7 @@ func DeleteAllMessages(unicID int64, delitMessages []string) (int64, error) {
 		return 0, err
 	}
 	changes, _ := res.RowsAffected()
-	fmt.Printf("🗑️ Удалено из all_messages: %d\n", changes)
+	slog.Info("message links deleted", "count", changes)
 	return changes, nil
 }
 
@@ -933,6 +965,6 @@ func UpdateUserPassword(userID int64, newHash string) error {
 	if d == nil || d.DB == nil {
 		return fmt.Errorf("database: соединение не инициализировано")
 	}
-	_, err := d.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, newHash, userID)
+	_, err := d.Exec(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`, newHash, userID)
 	return err
 }

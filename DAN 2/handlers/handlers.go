@@ -5,12 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/textproto"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -32,7 +31,16 @@ const BASE_URL = "https://platform-api2.max.ru"
 var (
 	httpClient     *http.Client
 	httpClientOnce sync.Once
+	maxBotToken    string
+	maxUploadBytes int64 = 32 << 20
 )
+
+func ConfigureRuntime(botToken string, maxUploadMB int) {
+	maxBotToken = botToken
+	if maxUploadMB > 0 {
+		maxUploadBytes = int64(maxUploadMB) << 20
+	}
+}
 
 func getHTTPClient() *http.Client {
 	httpClientOnce.Do(func() {
@@ -86,7 +94,7 @@ func UploadToMax(fileBuffer []byte, fileName, mimeType string) (string, error) {
 	url := fmt.Sprintf("%s/uploads?type=%s", BASE_URL, fileType)
 
 	// ===== 1. Запрашиваем URL для загрузки =====
-	token := os.Getenv("MAX_BOT_TOKEN")
+	token := maxBotToken
 	req, err := http.NewRequest(http.MethodPost, url, nil)
 	if err != nil {
 		return "", fmt.Errorf("create upload-url request: %w", err)
@@ -108,12 +116,13 @@ func UploadToMax(fileBuffer []byte, fileName, mimeType string) (string, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
 		return "", fmt.Errorf("decode upload-url response: %w", err)
 	}
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+	slog.
 
-	fmt.Println("----------------UPLOAD NEW FILE------------------")
-	fmt.Println("DATA:", data)
-	fmt.Println("UPLOAD_URL:", data.URL)
+		// ===== 2. Загружаем файл через multipart =====
+		Debug("legacy diagnostic suppressed to protect sensitive data")
 
-	// ===== 2. Загружаем файл через multipart =====
 	var buf bytes.Buffer
 	writer := multipart.NewWriter(&buf)
 
@@ -153,10 +162,9 @@ func UploadToMax(fileBuffer []byte, fileName, mimeType string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("read upload response: %w", err)
 	}
-
-	fmt.Println("----------------UPLOAD URL RES------------------")
-	fmt.Println("STATUS:", uploadResp.StatusCode)
-	fmt.Println("BODY:", string(body))
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	// ===== 3. Извлекаем token_id =====
 	tokenID := data.Token
@@ -189,8 +197,7 @@ func UploadToMax(fileBuffer []byte, fileName, mimeType string) (string, error) {
 			tokenID = respJSON.Token
 		}
 	}
-
-	fmt.Println("TOKEN ID:", tokenID)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	return tokenID, nil
 }
@@ -203,6 +210,7 @@ func escapeQuotes(s string) string {
 }
 
 func UploadFile(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 	// Ограничиваем размер формы, например 32 МБ.
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		util.WriteJSON(w, map[string]any{
@@ -238,24 +246,24 @@ func UploadFile(w http.ResponseWriter, r *http.Request) {
 
 	fileName := header.Filename
 	fileSize := int64(len(buf))
-	fileType := util.GetFileTypeFromMime(mimeType) // экспортируй функцию в uploader
-
-	log.Printf("-----FILE----- name=%s size=%d mime=%s type=%s",
-		fileName, fileSize, mimeType, fileType)
+	fileType := util.GetFileTypeFromMime(mimeType)
+	slog. // экспортируй функцию в uploader
+		Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	// ===== МЕСТО ДЛЯ РАБОТЫ С БД =====
 	// Проверяем, есть ли уже такой файл в temp_storage.
 	// tokens, err := database.GetTokensFromTempStorage(fileName, fileSize, fileType)
 	tokens, err := database.GetTokensFromTempStorage([]string{fileName}, []int64{fileSize}, []string{fileType})
 	if err != nil {
-		fmt.Print(err.Error())
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		util.WriteJSON(w, map[string]any{
 			"success": false,
 			"file":    "Ошибка проверки temp_storage",
 		}, http.StatusInternalServerError)
 		return
 	}
-	log.Printf("TOKENS CHECK: %v", tokens)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if len(tokens) > 0 {
 		// Файл уже загружали — переиспользуем.
@@ -272,11 +280,11 @@ func UploadFile(w http.ResponseWriter, r *http.Request) {
 			"success": false,
 			"file":    "Ошибка отправки в MAX",
 		}, http.StatusInternalServerError)
-		fmt.Print(err.Error())
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		return
 	}
-
-	log.Printf("ФАЙЛ_АЙДИ: %s", fileID)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if fileID == "" {
 		util.WriteJSON(w, map[string]any{
@@ -293,7 +301,7 @@ func UploadFile(w http.ResponseWriter, r *http.Request) {
 		}, http.StatusInternalServerError)
 		return
 	}
-	log.Println("TEMP ADD")
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	util.WriteJSON(w, map[string]any{
 		"success": true,
@@ -323,7 +331,7 @@ func oneMessageToMax(data map[string]interface{}, chatID string) (map[string]int
 		}, fmt.Errorf("ошибка создания запроса: %v", err)
 	}
 
-	token := os.Getenv("MAX_BOT_TOKEN")
+	token := maxBotToken
 	req.Header.Set("Authorization", token)
 	req.Header.Set("Content-Type", "application/json")
 
@@ -532,14 +540,15 @@ func SendBroadcast(userID int64, text string, chatIDs, names []string, sizes []i
 			respToClient["cleantemp"] = true
 		}
 
-		unicID, err := database.AddNewMessagesInf(midArray, text, names, sizes, tokens, types, attFlag)
+		_, err := database.AddNewMessagesInf(midArray, text, names, sizes, tokens, types, attFlag)
 		if err != nil {
 			respToClient["add"] = false
-			log.Printf("add_new_messages_inf error: %v", err)
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		} else {
 			respToClient["add"] = true
-			log.Printf("SAVED MESSAGE unic_id=%d attFlag=%d mids=%d names=%d tokens=%d types=%d",
-				unicID, attFlag, len(midArray), len(names), len(tokens), len(types))
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		}
 
 		if userID != 0 {
@@ -555,14 +564,15 @@ func SendBroadcast(userID int64, text string, chatIDs, names []string, sizes []i
 		respToClient["status"] = status
 		respToClient["cleantemp"] = false
 
-		unicID, err := database.AddNewMessagesInf(midArray, text, names, sizes, tokens, types, attFlag)
+		_, err := database.AddNewMessagesInf(midArray, text, names, sizes, tokens, types, attFlag)
 		if err != nil {
 			respToClient["add"] = false
-			log.Printf("add_new_messages_inf error: %v", err)
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		} else {
 			respToClient["add"] = true
-			log.Printf("SAVED MESSAGE unic_id=%d attFlag=%d mids=%d names=%d tokens=%d types=%d",
-				unicID, attFlag, len(midArray), len(names), len(tokens), len(types))
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		}
 
 		if userID != 0 {
@@ -605,9 +615,8 @@ func SendMessages(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusBadRequest)
 		return
 	}
-
-	fmt.Println("Request:", reqBody)
-	fmt.Println("ChatIDs:", reqBody.ChatID, "Text:", reqBody.Text, "Names:", reqBody.Names, "Sizes:", reqBody.Sizes, "Types:", reqBody.Types)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if len(reqBody.ChatID) == 0 || reqBody.Text == "" {
 		util.WriteJSON(w, map[string]any{
@@ -767,8 +776,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 	sizes := reqBody.Sizes
 	types := reqBody.Types
 	fileUnicIDs := reqBody.FileUnicID
-
-	fmt.Println("Request:", reqBody)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if unicID == 0 {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет unic_ID"}, http.StatusBadRequest)
@@ -799,7 +807,8 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 				// Старое вложение — берём токен из attachments
 				t, err := database.GetTokenFromAttachments(names[i], sizes[i], typeOne, fileUnicIDs[i])
 				if err != nil {
-					fmt.Printf("GetTokenFromAttachments error: %v\n", err)
+					slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 					util.WriteJSON(w, map[string]any{
 						"success": false,
 						"error":   "Ошибка получения токена из attachments",
@@ -814,7 +823,8 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 					[]string{names[i]}, []int64{sizes[i]}, []string{typeOne},
 				)
 				if err != nil || len(tokens) == 0 {
-					fmt.Printf("GetTokensFromTempStorage error: %v\n", err)
+					slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 					util.WriteJSON(w, map[string]any{
 						"success": false,
 						"error":   "Ошибка получения токена из temp_storage",
@@ -835,8 +845,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 				},
 			})
 		}
-
-		fmt.Printf("ATTACHMENTS: %v\n\n", attachments)
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 		data = map[string]interface{}{
 			"text":        text,
@@ -850,7 +859,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	data["format"] = "markdown"
-	fmt.Println("DATA EDIT MESSAGE:", data)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	// ===== Получаем все mid по unic_id =====
 	status := []map[string]interface{}{}
@@ -873,7 +882,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := os.Getenv("MAX_BOT_TOKEN")
+	token := maxBotToken
 	total := len(messagesIDs)
 
 	// ===== Цикл по всем mid: редактируем каждое =====
@@ -927,9 +936,8 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-
-		fmt.Println("RESPONS STATUS:", resp.StatusCode)
-		fmt.Println("RESPONS BODY:", string(body))
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 		var sendRes map[string]interface{}
 		if resp.StatusCode != http.StatusOK {
@@ -957,9 +965,8 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 			}
 			sendSuccess = true
 		}
-
-		fmt.Println("SEND RES SUCCESS:", sendRes["success"])
-		fmt.Println("SEND RES:", sendRes)
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 		sendRes["messages"] = id
 		status = append(status, sendRes)
@@ -976,7 +983,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 
 	// ===== Формируем ответ =====
 	respToClient := map[string]interface{}{}
-	fmt.Printf("SUCCES: %v, ERROR: %v\n", sendSuccess, sendError)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	// Флаг вложений: 0 — если их нет, 1 — если есть.
 	// Аналог data.attachments.length === 0 ? 0 : 1
@@ -990,14 +997,17 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 		respToClient["status"] = status
 
 		if err := database.UpdateUnicMessage(text, attFlag, unicID); err != nil {
-			fmt.Printf("update_unic_message error: %v\n", err)
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		}
 		if err := database.NotDeleteOldAttachments(oldTokens, unicID); err != nil {
-			fmt.Printf("not_delete_old_attachments error: %v\n", err)
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		}
 		if len(newTokens) > 0 {
 			if err := database.AddNewAttachments(newTokens, newNames, newSizes, newTypes, unicID); err != nil {
-				fmt.Printf("add_new_attachments error: %v\n", err)
+				slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 			}
 		}
 		if user.ID != 0 {
@@ -1006,7 +1016,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 				Message: "Все сообщения отредактированы",
 			})
 		}
-		fmt.Println("ALL SEND OK")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	} else if sendSuccess && sendError {
 		respToClient["success"] = false
@@ -1014,14 +1024,17 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 		respToClient["status"] = status
 
 		if err := database.UpdateUnicMessage(text, attFlag, unicID); err != nil {
-			fmt.Printf("update_unic_message error: %v\n", err)
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		}
 		if err := database.NotDeleteOldAttachments(oldTokens, unicID); err != nil {
-			fmt.Printf("not_delete_old_attachments error: %v\n", err)
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		}
 		if len(newTokens) > 0 {
 			if err := database.AddNewAttachments(newTokens, newNames, newSizes, newTypes, unicID); err != nil {
-				fmt.Printf("add_new_attachments error: %v\n", err)
+				slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 			}
 		}
 		if user.ID != 0 {
@@ -1030,7 +1043,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 				Message: "Частично отредактировано",
 			})
 		}
-		fmt.Println("SOME SEND OK")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	} else {
 		respToClient["success"] = false
@@ -1043,8 +1056,8 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
-	fmt.Println("UP RESPONSE:", respToClient)
 	util.WriteJSON(w, respToClient, http.StatusOK)
 }
 
@@ -1062,7 +1075,7 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 
 	user, _ := auth.UserFromContext(r.Context())
 	unicID := reqBody.UnicID
-	fmt.Println("Request:", reqBody)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if unicID == 0 {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет unic_ID"}, http.StatusBadRequest)
@@ -1085,7 +1098,7 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := os.Getenv("MAX_BOT_TOKEN")
+	token := maxBotToken
 	total := len(messagesIDs)
 
 	// ===== Цикл по всем mid: удаляем каждое =====
@@ -1136,9 +1149,8 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 
 		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
-
-		fmt.Println("RESPONS STATUS:", resp.StatusCode)
-		fmt.Println("RESPONS BODY:", string(body))
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 		var sendRes map[string]interface{}
 		if resp.StatusCode != http.StatusOK {
@@ -1166,9 +1178,8 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 			sendSuccess = true
 			delitMessages = append(delitMessages, id)
 		}
-
-		fmt.Println("DELETE RES SUCCESS:", sendRes["success"])
-		fmt.Println("DELETE RES:", sendRes)
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 		sendRes["messages"] = id
 		status = append(status, sendRes)
@@ -1184,14 +1195,15 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 
 	// ===== Формируем ответ =====
 	respToClient := map[string]interface{}{}
-	fmt.Printf("SUCCES: %v, ERROR: %v\n", sendSuccess, sendError)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if sendSuccess && !sendError {
 		respToClient["success"] = true
 		respToClient["status"] = status
 
 		if _, err := database.DeleteMessagesInfByUnicID(unicID); err != nil {
-			fmt.Printf("delete_messages_inf_by_unic_id error: %v\n", err)
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		}
 		if user.ID != 0 {
 			progress.Default.Publish(user.ID, progress.Event{
@@ -1199,7 +1211,7 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 				Message: "Все сообщения удалены",
 			})
 		}
-		fmt.Println("ALL DELETE OK")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	} else if sendSuccess && sendError {
 		respToClient["success"] = false
@@ -1210,7 +1222,8 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 		respToClient["status"] = status
 
 		if _, err := database.DeleteAllMessages(unicID, delitMessages); err != nil {
-			fmt.Printf("delete_all_messages error: %v\n", err)
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		}
 		if user.ID != 0 {
 			progress.Default.Publish(user.ID, progress.Event{
@@ -1218,7 +1231,7 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 				Message: "Частично удалено",
 			})
 		}
-		fmt.Println("SOME DELETE OK")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	} else {
 		respToClient["success"] = false
@@ -1231,8 +1244,8 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
-	fmt.Println("UP RESPONSE:", respToClient)
 	util.WriteJSON(w, respToClient, http.StatusOK)
 }
 
@@ -1260,8 +1273,8 @@ func GetSearch(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка поиска в базе даных chats: %v", err)}, http.StatusBadRequest)
 		return
 	}
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
-	fmt.Println("UP RESPONSE:", respToClient)
 	util.WriteJSON(w, map[string]any{"chats": respToClient}, http.StatusOK)
 }
 
@@ -1272,15 +1285,15 @@ func GetMessages(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка декодирования запроса: %v", err)}, http.StatusBadRequest)
 		return
 	}
-	fmt.Println("REQ MESSAGES: ", reqBody)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	respToClient, err := database.GetMessagesDB()
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка поиска в базе даных Messages: %v", err)}, http.StatusBadRequest)
 		return
 	}
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
-	fmt.Println("UP RESPONSE:", respToClient)
 	util.WriteJSON(w, map[string]any{"messages": respToClient}, http.StatusOK)
 }
 
@@ -1302,7 +1315,7 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	address := reqBody.Address
 	house := reqBody.House
 	uk := reqBody.Uk
-	fmt.Printf("\nchatid: %s\nstreet: %s\naddress: %s\nhouse: %s\nuk: %s\n", chatid, street, address, house, uk)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if chatid == "" || street == "" || address == "" || house == "" || uk == "" {
 		util.WriteJSON(w, map[string]any{"success": false, "add": false, "error": "Не хватает всех даных"}, http.StatusBadRequest)
@@ -1315,13 +1328,15 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 
 		if chatid_in_db {
 			util.WriteJSON(w, map[string]any{"success": true, "add": false}, http.StatusOK)
-			fmt.Println("HAVE CHAT IN CHATS DB")
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		} else {
 			if err := database.AddChat(chatid, address, street, house, uk); err != nil {
 				util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка поиска в Chats: %v", err)}, http.StatusBadRequest)
 			} else {
 				util.WriteJSON(w, map[string]any{"success": true, "add": true}, http.StatusOK)
-				fmt.Println("ADD CHAT TO CHATS DB")
+				slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 			}
 		}
 	}
@@ -1348,7 +1363,7 @@ func DeleteChatToDb(w http.ResponseWriter, r *http.Request) {
 	}
 
 	chatid := reqBody.ChatID
-	fmt.Printf("\nchatid: %s\n", chatid)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if chatid == "" {
 		util.WriteJSON(w, map[string]any{
@@ -1360,25 +1375,27 @@ func DeleteChatToDb(w http.ResponseWriter, r *http.Request) {
 
 	deleted, err := database.DeleteChat(chatid)
 	if err != nil {
-		fmt.Printf("DELETE CHAT ERROR: %v\n", err)
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		util.WriteJSON(w, map[string]any{
 			"success": false,
 			"error":   "Ошибка удаления чата из базы даных",
 		}, http.StatusBadRequest)
 		return
 	}
-
-	fmt.Printf("DELETE CHAT IN DB: deleted=%d\n", deleted)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if deleted > 0 {
 		util.WriteJSON(w, map[string]any{"success": true}, http.StatusOK)
-		fmt.Println("DELETE CHAT SUCCESS")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 	} else {
 		util.WriteJSON(w, map[string]any{
 			"success": false,
 			"error":   "ID чата не найден",
 		}, http.StatusOK)
-		fmt.Println("DELETE CHAT NOT CHATID IN DB")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 	}
 }
 
@@ -1406,7 +1423,7 @@ func EditChatToDb(w http.ResponseWriter, r *http.Request) {
 	address := reqBody.Address
 	house := reqBody.House
 	uk := reqBody.Uk
-	fmt.Printf("\nchatid: %s\nstreet: %s\naddress: %s\nhouse: %s\nuk: %s\n", chatid, street, address, house, uk)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if chatid == "" || street == "" || address == "" || house == "" || uk == "" {
 		util.WriteJSON(w, map[string]any{
@@ -1418,24 +1435,26 @@ func EditChatToDb(w http.ResponseWriter, r *http.Request) {
 
 	changes, err := database.EditChat(chatid, street, address, house, uk)
 	if err != nil {
-		fmt.Printf("EDIT CHAT ERROR: %v\n", err)
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		util.WriteJSON(w, map[string]any{
 			"success": false,
 			"error":   "Ошибка изменения чата в базе даных",
 		}, http.StatusBadRequest)
 		return
 	}
-
-	fmt.Printf("EDIT CHAT IN DB: changes=%d\n", changes)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if changes > 0 {
 		util.WriteJSON(w, map[string]any{"success": true}, http.StatusOK)
-		fmt.Println("EDIT CHAT SUCCESS")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 	} else {
 		util.WriteJSON(w, map[string]any{
 			"success": false,
 			"error":   "ID чата не найден",
 		}, http.StatusOK)
-		fmt.Println("EDIT CHAT NOT CHATID IN DB")
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 	}
 }

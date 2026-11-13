@@ -12,3 +12,4 @@ db/
 dist/
 /.go-cache/
 /.go-path/
+.admin-bootstrap-password

@@ -6,115 +6,113 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
-
-	"github.com/joho/godotenv"
 
 	"EHO_Center/auth"
 	database "EHO_Center/database_module"
 	"EHO_Center/handlers"
+	"EHO_Center/internal/config"
+	"EHO_Center/internal/logging"
 	"EHO_Center/scheduler"
 )
 
 //go:embed static
 var staticFiles embed.FS
 
-func init() {
-	// Читаем сертификат
-	certData, err := os.ReadFile("ministry_certs.pem")
-	if err != nil {
-		panic(err)
-	}
+//go:embed ministry_certs.pem
+var bundledMinistryCert []byte
 
+func configureHTTPTransport() error {
 	certPool, err := x509.SystemCertPool()
-	if err != nil {
-		// На Linux/WSL это может не сработать — тогда создаём пустой
+	if err != nil || certPool == nil {
 		certPool = x509.NewCertPool()
 	}
-
-	if !certPool.AppendCertsFromPEM(certData) {
-		panic("не удалось добавить сертификаты Минцифры")
+	if !certPool.AppendCertsFromPEM(bundledMinistryCert) {
+		executable, err := os.Executable()
+		if err != nil {
+			return fmt.Errorf("locate executable for certificate fallback: %w", err)
+		}
+		certData, err := os.ReadFile(filepath.Join(filepath.Dir(executable), "ministry_certs.pem"))
+		if err != nil {
+			return fmt.Errorf("read embedded or adjacent ministry certificate: %w", err)
+		}
+		if !certPool.AppendCertsFromPEM(certData) {
+			return fmt.Errorf("embedded and adjacent ministry certificates are invalid")
+		}
 	}
-
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return fmt.Errorf("unexpected default HTTP transport type")
+	}
+	transport = transport.Clone()
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}
 	}
 	transport.TLSClientConfig.RootCAs = certPool
 	http.DefaultTransport = transport
+	return nil
 }
 
 func main() {
+	slog.SetDefault(slog.New(logging.NewHandler(os.Stderr)))
+	cfg, err := config.Load()
+	if err != nil {
+		slog.Error("invalid application configuration", "error", err)
+		os.Exit(1)
+	}
+	if err := configureHTTPTransport(); err != nil {
+		slog.Error("failed to configure trusted certificates", "error", err)
+		os.Exit(1)
+	}
+	auth.ConfigureSession(cfg.SessionTTL, cfg.CookieSecure)
+	handlers.ConfigureRuntime(cfg.MaxBotToken, cfg.MaxUploadMB)
+
 	staticFS, err := fs.Sub(staticFiles, "static")
 	if err != nil {
-		log.Fatalf("fs.Sub: %v", err)
+		slog.Error("failed to mount embedded static files", "error", err)
+		os.Exit(1)
 	}
-
-	// Статика (css, js, картинки)
 	http.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
 
-	if err := godotenv.Load(); err != nil && !os.IsNotExist(err) {
-		log.Fatal("Ошибка загрузки .env файла")
+	if err := database.Init(database.Config{Path: cfg.DBPath, Password: cfg.DBPassword}); err != nil {
+		slog.Error("failed to open database", "error", err)
+		os.Exit(1)
 	}
-
-	dbPath := os.Getenv("DB_PATH")
-	if dbPath == "" {
-		dbPath = "db/eho.db"
-	}
-	dbPassword := os.Getenv("DB_PASSWORD")
-	if dbPassword == "" {
-		log.Fatal("DB_PASSWORD is required")
-	}
-
-	if err := database.Init(database.Config{
-		Path:     dbPath,
-		Password: dbPassword,
-	}); err != nil {
-		log.Fatalf("не удалось открыть БД: %v", err)
-	}
-
-	if _, err := database.CleanOldMessages(14); err != nil {
-		fmt.Printf("не удалось отчистить БД: %v\n", err)
+	if _, err := database.CleanOldMessages(cfg.HistoryRetentionDays); err != nil {
+		slog.Error("failed to prune message history", "error", err)
 	}
 
 	h := handlers.NewHandler(database.GetDB())
-
-	if err := ensureAdminUser("admin", "admin"); err != nil {
-		log.Fatal(err)
+	generated, err := ensureAdminUser(cfg)
+	if err != nil {
+		slog.Error("failed to ensure administrator account", "error", err)
+		os.Exit(1)
+	}
+	if generated {
+		slog.Warn("generated first administrator password; retrieve it from the local bootstrap file and change it immediately", "file", ".admin-bootstrap-password", "must_change_password", true)
 	}
 
-	// Запуск фонового воркера отложенных рассылок.
-	go scheduler.Start()
-
+	go scheduler.Start(cfg.SchedulerInterval, cfg.SendConcurrency)
 	defer database.GetDB().Close()
 
-	// Отдельные страницы
-	http.HandleFunc("/", auth.RequireAuth(servePage(staticFS, "index.html")))
-	http.HandleFunc("/login", servePage(staticFS, "index1.html"))
-
-	// Обработчик для API
-	// Публичные
+	http.HandleFunc("/", auth.RequireAuth(servePage(staticFiles, "index.html")))
+	http.HandleFunc("/login", servePage(staticFiles, "index1.html"))
 	http.HandleFunc("/api/login", handlers.LoginAPI)
-
-	// Защищённые
 	http.HandleFunc("/api/logout", auth.RequireAuth(handlers.LogoutAPI))
 	http.HandleFunc("/api/change-password", auth.RequireAuth(h.ChangePasswordAPI))
-
-	// ==================== API: ОТЛОЖЕННАЯ ОТПРАВКА ====================
 	http.HandleFunc("/api/schedule-message", auth.RequireAuth(handlers.ScheduleMessages))
 	http.HandleFunc("/db/get_scheduled", auth.RequireAuth(handlers.GetScheduledList))
 	http.HandleFunc("/db/delete_scheduled", auth.RequireAuth(handlers.DeleteScheduled))
-
 	http.HandleFunc("/api/upload_file", auth.RequireAuth(handlers.UploadFile))
 	http.HandleFunc("/api/send-message", auth.RequireAuth(handlers.SendMessages))
 	http.HandleFunc("/api/edit-message", auth.RequireAuth(handlers.EditMessages))
 	http.HandleFunc("/api/delete-message", auth.RequireAuth(handlers.DeleteMessages))
 	http.HandleFunc("/api/events", auth.RequireAuth(handlers.EventsStream))
-
 	http.HandleFunc("/db/add_chat", auth.RequireAuth(handlers.AddChatToDb))
 	http.HandleFunc("/db/get_search", auth.RequireAuth(handlers.GetSearch))
 	http.HandleFunc("/db/get_messages", auth.RequireAuth(handlers.GetMessages))
@@ -123,22 +121,75 @@ func main() {
 	http.HandleFunc("/api/export/excel", auth.RequireAuth(handlers.ExportExcel))
 	http.HandleFunc("/api/import/excel", auth.RequireAuth(handlers.ImportExcel))
 
-	// Запускаем сервер в фоне
 	go func() {
-		log.Println("Сервер запущен на http://localhost:3000")
-		if err := http.ListenAndServe("127.0.0.1:3000", nil); err != nil {
-			log.Fatal(err)
+		slog.Info("HTTP server started", "listen_addr", cfg.ListenAddr)
+		if err := http.ListenAndServe(cfg.ListenAddr, nil); err != nil {
+			slog.Error("HTTP server stopped", "error", err)
 		}
 	}()
-
-	// Открываем браузер автоматически
-	openBrowser("http://localhost:3000")
-
-	// Блокируем main, чтобы сервер работал бесконечно
+	openBrowser("http://" + cfg.ListenAddr)
 	select {}
 }
 
-// Функция открытия браузера (кроссплатформенно)
+func servePage(fsys fs.FS, name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		data, err := fs.ReadFile(fsys, name)
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write(data)
+	}
+}
+
+func ensureAdminUser(cfg config.Config) (bool, error) {
+	db := database.GetDB()
+	var count int
+	if err := db.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
+		return false, fmt.Errorf("check administrator account: %w", err)
+	}
+	if count > 0 {
+		return false, nil
+	}
+
+	password := cfg.AdminPassword
+	generated := password == ""
+	if generated {
+		var err error
+		password, err = config.GenerateBootstrapPassword()
+		if err != nil {
+			return false, err
+		}
+		if err := saveBootstrapPassword(password); err != nil {
+			return false, err
+		}
+	}
+	if err := auth.CreateUserWithMustChange(cfg.AdminUsername, password, generated); err != nil {
+		if generated {
+			_ = os.Remove(".admin-bootstrap-password")
+		}
+		return false, err
+	}
+	return generated, nil
+}
+
+func saveBootstrapPassword(password string) error {
+	file, err := os.OpenFile(".admin-bootstrap-password", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return fmt.Errorf("create local administrator bootstrap file: %w", err)
+	}
+	if _, err := file.WriteString(password + "\n"); err != nil {
+		_ = file.Close()
+		_ = os.Remove(".admin-bootstrap-password")
+		return fmt.Errorf("write local administrator bootstrap file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(".admin-bootstrap-password")
+		return fmt.Errorf("close local administrator bootstrap file: %w", err)
+	}
+	return nil
+}
 func openBrowser(url string) {
 	var err error
 	switch runtime.GOOS {
@@ -152,33 +203,8 @@ func openBrowser(url string) {
 		err = fmt.Errorf("unsupported platform")
 	}
 	if err != nil {
-		log.Printf("Не удалось открыть браузер: %v", err)
+		slog.Warn("could not open browser", "error", err)
 	}
 }
 
 // Хелпер
-func servePage(fsys fs.FS, name string) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		data, err := fs.ReadFile(fsys, name)
-		if err != nil {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(data)
-	}
-}
-
-// Создать админа, если нет пользователей
-func ensureAdminUser(username, password string) error {
-	db := database.GetDB()
-	var count int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
-		return err
-	}
-	if count > 0 {
-		return nil // пользователи уже есть
-	}
-	log.Printf("создан пользователь %v/%v, смените пароль через /profile\n", username, password)
-	return auth.CreateUser(username, password)
-}

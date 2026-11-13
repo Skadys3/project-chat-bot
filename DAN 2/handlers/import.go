@@ -11,11 +11,12 @@ import (
 	"EHO_Center/util"
 
 	"github.com/xuri/excelize/v2"
+	"log/slog"
 )
 
 func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	// Ограничиваем размер загружаемого файла
-	r.Body = http.MaxBytesReader(w, r.Body, 32<<20) // 32 MiB
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		util.WriteJSON(w, "ошибка разбора формы: "+err.Error(), http.StatusBadRequest)
@@ -66,7 +67,7 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 		}
 
 		rowNum++
-		fmt.Printf("строка %d, колонок %d, содержимое %q\n", rowNum, len(cols), cols)
+		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 		// 1. Пропускаем заголовок
 		if rowNum == 1 {

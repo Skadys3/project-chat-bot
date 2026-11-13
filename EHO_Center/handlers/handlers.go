@@ -5,12 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"mime/multipart"
 	"net"
 	"net/http"
 	"net/textproto"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -29,7 +28,16 @@ const BASE_URL = "https://platform-api2.max.ru"
 var (
 	httpClient     *http.Client
 	httpClientOnce sync.Once
+	maxBotToken    string
+	maxUploadBytes int64 = 32 << 20
 )
+
+func ConfigureRuntime(botToken string, maxUploadMB int) {
+	maxBotToken = botToken
+	if maxUploadMB > 0 {
+		maxUploadBytes = int64(maxUploadMB) << 20
+	}
+}
 
 func getHTTPClient() *http.Client {
 	httpClientOnce.Do(func() {
@@ -67,7 +75,7 @@ func UploadToMax(fileBuffer []byte, fileName, mimeType string) (string, error) {
 	fileType := util.GetFileTypeFromMime(mimeType)
 	url := fmt.Sprintf("%s/uploads?type=%s", BASE_URL, fileType)
 
-	token := os.Getenv("MAX_BOT_TOKEN")
+	token := maxBotToken
 	req, err := http.NewRequest(http.MethodPost, url, nil)
 	if err != nil {
 		return "", fmt.Errorf("create upload-url request: %w", err)
@@ -166,6 +174,7 @@ func escapeQuotes(s string) string {
 }
 
 func UploadFile(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка парсинга формы"}, http.StatusBadRequest)
 		return
@@ -192,15 +201,14 @@ func UploadFile(w http.ResponseWriter, r *http.Request) {
 	fileName := header.Filename
 	fileSize := int64(len(buf))
 	fileType := util.GetFileTypeFromMime(mimeType)
-
-	log.Printf("-----FILE----- name=%s size=%d mime=%s type=%s", fileName, fileSize, mimeType, fileType)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	tokens, err := database.GetTokensFromTempStorage([]string{fileName}, []int64{fileSize}, []string{fileType})
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка проверки temp_storage"}, http.StatusInternalServerError)
 		return
 	}
-	log.Printf("TOKENS CHECK: %v", tokens)
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	if len(tokens) > 0 {
 		util.WriteJSON(w, map[string]any{"success": true, "file": "Уже загружен"}, http.StatusOK)
@@ -222,7 +230,7 @@ func UploadFile(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка записи в temp_storage"}, http.StatusInternalServerError)
 		return
 	}
-	log.Println("TEMP ADD")
+	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
 	util.WriteJSON(w, map[string]any{"success": true, "file": "Отправлено"}, http.StatusOK)
 }
@@ -239,7 +247,7 @@ func oneMessageToMax(data map[string]interface{}, chatID string) (map[string]int
 		return map[string]any{"success": false, "error": fmt.Sprintf("ошибка создания запроса: %v", err)}, err
 	}
 
-	token := os.Getenv("MAX_BOT_TOKEN")
+	token := maxBotToken
 	req.Header.Set("Authorization", token)
 	req.Header.Set("Content-Type", "application/json")
 
@@ -421,14 +429,15 @@ func SendBroadcast(userID int64, text string, chatIDs, names []string, sizes []i
 			respToClient["cleantemp"] = true
 		}
 
-		unicID, err := database.AddNewMessagesInf(midArray, text, names, sizes, tokens, types, attFlag)
+		_, err := database.AddNewMessagesInf(midArray, text, names, sizes, tokens, types, attFlag)
 		if err != nil {
 			respToClient["add"] = false
-			log.Printf("add_new_messages_inf error: %v", err)
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		} else {
 			respToClient["add"] = true
-			log.Printf("SAVED MESSAGE unic_id=%d attFlag=%d mids=%d names=%d tokens=%d types=%d",
-				unicID, attFlag, len(midArray), len(names), len(tokens), len(types))
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		}
 
 		if userID != 0 {
@@ -453,14 +462,15 @@ func SendBroadcast(userID int64, text string, chatIDs, names []string, sizes []i
 			respToClient["cleantemp"] = true
 		}
 
-		unicID, err := database.AddNewMessagesInf(midArray, text, names, sizes, tokens, types, attFlag)
+		_, err := database.AddNewMessagesInf(midArray, text, names, sizes, tokens, types, attFlag)
 		if err != nil {
 			respToClient["add"] = false
-			log.Printf("add_new_messages_inf error: %v", err)
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		} else {
 			respToClient["add"] = true
-			log.Printf("SAVED MESSAGE unic_id=%d attFlag=%d mids=%d names=%d tokens=%d types=%d",
-				unicID, attFlag, len(midArray), len(names), len(tokens), len(types))
+			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+
 		}
 
 		if userID != 0 {
@@ -722,7 +732,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := os.Getenv("MAX_BOT_TOKEN")
+	token := maxBotToken
 	total := len(messagesIDs)
 
 	for i, id := range messagesIDs {
@@ -879,7 +889,7 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	token := os.Getenv("MAX_BOT_TOKEN")
+	token := maxBotToken
 	total := len(messagesIDs)
 
 	for i, id := range messagesIDs {
@@ -1170,6 +1180,14 @@ func ChangePassword(w http.ResponseWriter, r *http.Request) {
 	// 1. Получаем текущий хеш из БД
 	db := database.GetDB()
 	var currentHash string
+	if len(reqBody.NewPassword) < 8 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Новый пароль должен быть не короче 8 символов"}, http.StatusBadRequest)
+		return
+	}
+	if reqBody.OldPassword == reqBody.NewPassword {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Новый пароль должен отличаться от текущего"}, http.StatusBadRequest)
+		return
+	}
 	err := db.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, user.ID).Scan(&currentHash)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка базы данных"}, http.StatusInternalServerError)

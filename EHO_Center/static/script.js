@@ -83,6 +83,7 @@ const confirmPassword = document.getElementById('confirmPassword');
 const pwdStrengthBar = document.getElementById('pwdStrengthBar');
 const pwdStrengthText = document.getElementById('pwdStrengthText');
 const changePasswordBtn = document.getElementById('changePasswordBtn');
+const mustChangePassword = new URLSearchParams(window.location.search).get('must_change_password') === '1';
 
 /* ============================================================
    2. ЧЕРНОВИК И ТЕМА
@@ -916,6 +917,7 @@ function updateProgress(ev) {
     bar.style.background = ev.type === 'error' ? '#e53935' : '#4CAF50';
 }
 
+if (!mustChangePassword) {
 const globalEvents = new EventSource('/api/events');
 
 globalEvents.onmessage = (e) => {
@@ -939,6 +941,8 @@ globalEvents.onmessage = (e) => {
 globalEvents.onerror = () => {
     console.warn('SSE отвалился, браузер попробует переподключиться автоматически...');
 };
+
+}
 
 async function runTask(url, payload) {
     showProgress();
@@ -1052,7 +1056,7 @@ function renderScheduledList(items) {
         });
     });
 }
-loadScheduledList();
+if (!mustChangePassword) loadScheduledList();
 
 /* ============================================================
    14. ОКНО ПОДТВЕРЖДЕНИЯ
@@ -1216,7 +1220,7 @@ changePasswordBtn.addEventListener('click', async () => {
     const confPwd = confirmPassword.value;
 
     if (!oldPwd || !newPwd || !confPwd) return showStatus('Заполните все поля', 'error');
-    if (newPwd.length < 6) return showStatus('Новый пароль должен быть не менее 6 символов', 'error');
+    if (newPwd.length < 8) return showStatus('Новый пароль должен быть не менее 8 символов', 'error');
     if (newPwd !== confPwd) return showStatus('Новые пароли не совпадают', 'error');
 
     changePasswordBtn.disabled = true;
@@ -1237,6 +1241,10 @@ changePasswordBtn.addEventListener('click', async () => {
             pwdStrengthBar.style.width = '0%';
             pwdStrengthText.textContent = 'Сложность пароля';
             pwdStrengthText.style.color = 'var(--text-secondary)';
+            if (mustChangePassword) {
+                window.location.replace('/');
+                return;
+            }
             settingsModal.classList.remove('show');
         } else {
             showStatus('❌ ' + data.error, 'error');
@@ -1252,7 +1260,12 @@ changePasswordBtn.addEventListener('click', async () => {
 /* ============================================================
    16. ИВЕНТЫ
    ============================================================ */
-loadChats(); loadEditSearchChats(); loadMessages();
+if (mustChangePassword) {
+    settingsModal.classList.add('show');
+    document.querySelector('.settings-tab[data-stab="security"]')?.click();
+} else {
+    loadChats(); loadEditSearchChats(); loadMessages();
+}
 
 exitbtn.addEventListener('click', logout);
 fileInput.addEventListener('change', uploadFile);

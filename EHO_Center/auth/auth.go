@@ -18,7 +18,12 @@ const (
 	// Имя cookie, где лежит токен сессии.
 	sessionCookie = "session_token"
 	// Время жизни сессии.
-	sessionTTL = 7 * 24 * time.Hour
+	sessionTTLDefault = 7 * 24 * time.Hour
+)
+
+var (
+	sessionTTL   = sessionTTLDefault
+	cookieSecure bool
 )
 
 var (
@@ -29,8 +34,16 @@ var (
 
 // User — данные пользователя для контекста.
 type User struct {
-	ID       int64
-	Username string
+	ID                 int64
+	Username           string
+	MustChangePassword bool
+}
+
+func ConfigureSession(ttl time.Duration, secure bool) {
+	if ttl > 0 {
+		sessionTTL = ttl
+	}
+	cookieSecure = secure
 }
 
 // contextKey — приватный тип для ключей в context.Context.
@@ -40,6 +53,10 @@ var userContextKey = contextKey{"auth.user"}
 
 // CreateUser создаёт нового пользователя с хешем пароля.
 func CreateUser(username, password string) error {
+	return CreateUserWithMustChange(username, password, false)
+}
+
+func CreateUserWithMustChange(username, password string, mustChange bool) error {
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("auth: bcrypt: %w", err)
@@ -47,8 +64,8 @@ func CreateUser(username, password string) error {
 
 	db := database.GetDB()
 	_, err = db.Exec(
-		`INSERT INTO users(username, password_hash) VALUES (?, ?)`,
-		username, string(hash),
+		`INSERT INTO users(username, password_hash, must_change_password) VALUES (?, ?, ?)`,
+		username, string(hash), mustChange,
 	)
 	if err != nil {
 		return fmt.Errorf("auth: create user: %w", err)
@@ -105,8 +122,8 @@ func Login(w http.ResponseWriter, r *http.Request, username, password string) er
 		Name:     sessionCookie,
 		Value:    token,
 		Path:     "/",
-		HttpOnly: true,                 // JS не должен читать токен
-		Secure:   r.TLS != nil,         // true при HTTPS
+		HttpOnly: true, // JS не должен читать токен
+		Secure:   cookieSecure || r.TLS != nil,
 		SameSite: http.SameSiteLaxMode, // защита от CSRF
 		Expires:  expiresAt,
 		MaxAge:   int(sessionTTL.Seconds()),
@@ -147,11 +164,11 @@ func UserFromRequest(r *http.Request) (*User, error) {
 		expiresAt string
 	)
 	err = db.QueryRow(`
-		SELECT u.id, u.username, s.expires_at
+		SELECT u.id, u.username, u.must_change_password, s.expires_at
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token = ?
-	`, c.Value).Scan(&u.ID, &u.Username, &expiresAt)
+	`, c.Value).Scan(&u.ID, &u.Username, &u.MustChangePassword, &expiresAt)
 
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNoSession

@@ -1,32 +1,15 @@
-// Package scheduler — фоновый воркер отложенной отправки.
-//
-// Раз в 30 секунд проверяет таблицу scheduled_messages на «созревшие»
-// задачи (status='pending' и scheduled_at <= now) и выполняет их через
-// общую функцию handlers.SendBroadcast.
 package scheduler
 
 import (
 	"encoding/json"
-	"log"
+	"log/slog"
+	"sync"
 	"time"
 
 	database "EHO_Center/database_module"
 	"EHO_Center/handlers"
 )
 
-// Start запускает бесконечный цикл воркера. Вызывать из main() в отдельной горутине.
-func Start() {
-	ticker := time.NewTicker(30 * time.Second)
-	defer ticker.Stop()
-
-	log.Println("scheduler: воркер запущен (проверка каждые 30 сек)")
-
-	for range ticker.C {
-		processDue()
-	}
-}
-
-// scheduledPayload — то, что мы храним в scheduled_messages.payload.
 type scheduledPayload struct {
 	Text   string   `json:"text"`
 	ChatID []string `json:"chatid"`
@@ -37,44 +20,65 @@ type scheduledPayload struct {
 	Delay  int      `json:"delay"`
 }
 
-func processDue() {
+func Start(interval time.Duration, concurrency int) {
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	slog.Info("scheduled-message worker started", "interval", interval, "concurrency", concurrency)
+	for range ticker.C {
+		processDue(concurrency)
+	}
+}
+
+func processDue(concurrency int) {
 	tasks, err := database.GetDueScheduledMessages()
 	if err != nil {
-		log.Printf("scheduler: ошибка получения задач: %v", err)
+		slog.Error("failed to fetch due scheduled messages", "error", err)
 		return
 	}
 	if len(tasks) == 0 {
 		return
 	}
 
-	log.Printf("scheduler: найдено %d задач(и) к отправке", len(tasks))
-
-	for _, t := range tasks {
-		// Помечаем 'sending' сразу, чтобы избежать повторной отправки
-		// при перезапуске/долгой обработке.
-		if err := database.MarkScheduledStatus(t.ID, "sending"); err != nil {
-			log.Printf("scheduler: не удалось пометить id=%d как sending: %v", t.ID, err)
+	semaphore := make(chan struct{}, concurrency)
+	var workers sync.WaitGroup
+	for _, task := range tasks {
+		semaphore <- struct{}{}
+		if err := database.MarkScheduledStatus(task.ID, "sending"); err != nil {
+			slog.Error("failed to mark scheduled message as sending", "error", err)
+			<-semaphore
 			continue
 		}
-
-		var p scheduledPayload
-		if err := json.Unmarshal([]byte(t.Payload), &p); err != nil {
-			log.Printf("scheduler: битый payload id=%d: %v", t.ID, err)
-			_ = database.MarkScheduledStatus(t.ID, "error")
-			continue
-		}
-
-		log.Printf("scheduler: отправка id=%d на %d чатов (запланировано на %s)",
-			t.ID, len(p.ChatID), t.ScheduledAt)
-
-		resp, _ := handlers.SendBroadcast(t.UserID, p.Text, p.ChatID, p.Names, p.Sizes, p.Types, p.Tokens, "schedule", p.Delay)
-
-		if ok, _ := resp["success"].(bool); ok {
-			_ = database.MarkScheduledStatus(t.ID, "sent")
-			log.Printf("scheduler: id=%d успешно отправлено", t.ID)
-		} else {
-			_ = database.MarkScheduledStatus(t.ID, "error")
-			log.Printf("scheduler: id=%d ошибка отправки: %v", t.ID, resp["error"])
-		}
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			defer func() { <-semaphore }()
+			processTask(task)
+		}()
 	}
+	workers.Wait()
+}
+
+func processTask(task database.ScheduledMessage) {
+	var payload scheduledPayload
+	if err := json.Unmarshal([]byte(task.Payload), &payload); err != nil {
+		slog.Warn("scheduled message payload is invalid", "error", err)
+		_ = database.MarkScheduledStatus(task.ID, "error")
+		return
+	}
+
+	slog.Info("processing scheduled message", "recipient_count", len(payload.ChatID))
+	response, _ := handlers.SendBroadcast(task.UserID, payload.Text, payload.ChatID, payload.Names, payload.Sizes, payload.Types, payload.Tokens, "schedule", payload.Delay)
+	if success, _ := response["success"].(bool); success {
+		_ = database.MarkScheduledStatus(task.ID, "sent")
+		slog.Info("scheduled message completed")
+		return
+	}
+	_ = database.MarkScheduledStatus(task.ID, "error")
+	slog.Error("scheduled message delivery failed")
 }

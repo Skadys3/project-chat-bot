@@ -16,6 +16,7 @@
    ============================================================ */
 
 const exitbtn = document.getElementById('exitbtn');
+const mustChangePassword = new URLSearchParams(window.location.search).get('must_change_password') === '1';
 
 const fileInput = document.getElementById('fileInput');
 const filesInfo = document.getElementById('filesInfo');
@@ -1394,6 +1395,7 @@ async function logout() {
    12. SSE-ПРОГРЕСС ОПЕРАЦИЙ
    ============================================================ */
 
+if (!mustChangePassword) {
 const globalEvents = new EventSource('/api/events');
 
 globalEvents.onmessage = (e) => {
@@ -1421,6 +1423,8 @@ globalEvents.onerror = () => {
 };
 
 /** Показывает плавающий прогресс-бокс. */
+}
+
 function showProgress() {
     document.getElementById('progress-box').style.display = 'block';
 }
@@ -1617,7 +1621,7 @@ function renderScheduledList(items) {
 }
 
 // Загрузка списка при старте
-loadScheduledList();
+if (!mustChangePassword) loadScheduledList();
 
 /* ============================================================
    14. ОКНО ПОДТВЕРЖДЕНИЯ
@@ -1764,7 +1768,7 @@ changePasswordBtn.addEventListener('click', async () => {
     const confPwd = confirmPassword.value;
 
     if (!oldPwd || !newPwd || !confPwd) return showStatus('Заполните все поля', 'error');
-    if (newPwd.length < 6) return showStatus('Новый пароль должен быть не менее 6 символов', 'error');
+    if (newPwd.length < 8) return showStatus('Новый пароль должен быть не менее 8 символов', 'error');
     if (newPwd !== confPwd) return showStatus('Новые пароли не совпадают', 'error');
 
     changePasswordBtn.disabled = true;
@@ -1785,6 +1789,10 @@ changePasswordBtn.addEventListener('click', async () => {
             pwdStrengthBar.style.width = '0%';
             pwdStrengthText.textContent = 'Сложность пароля';
             pwdStrengthText.style.color = 'var(--text-secondary)';
+            if (mustChangePassword) {
+                window.location.replace('/');
+                return;
+            }
             settingsModal.classList.remove('show');
         } else {
             showStatus('❌ ' + data.error, 'error');
@@ -1801,9 +1809,15 @@ changePasswordBtn.addEventListener('click', async () => {
    11. ИВЕНТЫ
    ============================================================ */
 
-loadChats();
-loadEditSearchChats();
-loadMessages();
+if (mustChangePassword) {
+    const forcedSettingsModal = document.getElementById('settingsModal');
+    forcedSettingsModal.classList.add('show');
+    document.querySelector('.settings-tab[data-stab="security"]')?.click();
+} else {
+    loadChats();
+    loadEditSearchChats();
+    loadMessages();
+}
 
 //Аккаунт
 exitbtn.addEventListener('click', logout);

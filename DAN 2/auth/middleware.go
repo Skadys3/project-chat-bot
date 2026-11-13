@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 )
 
@@ -24,6 +25,25 @@ func RequireAuth(next http.HandlerFunc) http.HandlerFunc {
 		}
 
 		// Кладём пользователя в контекст, чтобы хендлер мог его достать.
+		if user.MustChangePassword {
+			if r.URL.Path == "/" && r.Method == http.MethodGet {
+				if r.URL.Query().Get("must_change_password") != "1" {
+					http.Redirect(w, r, "/?must_change_password=1", http.StatusSeeOther)
+					return
+				}
+			} else if r.URL.Path != "/api/change-password" && r.URL.Path != "/api/logout" {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"success":              false,
+					"error":                "Сначала смените временный пароль",
+					"code":                 "PASSWORD_CHANGE_REQUIRED",
+					"must_change_password": true,
+				})
+				return
+			}
+		}
+
 		ctx := context.WithValue(r.Context(), userContextKey, user)
 		next(w, r.WithContext(ctx))
 	}
