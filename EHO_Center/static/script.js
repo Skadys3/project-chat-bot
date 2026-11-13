@@ -226,6 +226,7 @@ function get_array_files_name(files) { return files.map(file => file.name); }
 function get_array_files_size(files) { return files.map(file => file.size); }
 function get_array_files_type(files) { return files.map(file => file.type); }
 function get_array_files_unic_id(files) { return files.map(file => file.unic_id ? file.unic_id : 0); }
+function get_array_files_hashes(files) { return files.map(file => file.hash || '').filter(Boolean); }
 
 function clearEditCard() {
     document.querySelectorAll('.unique-item.active').forEach(item => { if (item) item.classList.remove('active') });
@@ -662,7 +663,7 @@ async function uploadFile() {
                 if (result.success == true) {
                     let preview = null;
                     if (file.type.startsWith('image/') || file.type.startsWith('video/')) preview = URL.createObjectURL(file);
-                    newFiles.push({ type: get_filetype_from_mimetype(file.type), name: trans_name, size: file.size, preview: preview, file: file });
+                    newFiles.push({ type: get_filetype_from_mimetype(file.type), name: trans_name, size: file.size, preview: preview, file: file, hash: result.hash || '' });
                 } else { showStatus(`❌ ${result.file}`, 'error'); }
                 perFileLoaded[i] = file.size; updateBar();
             } catch (err) { perFileLoaded[i] = file.size; updateBar(); }
@@ -725,7 +726,7 @@ async function uploadEditFile() {
                 if (result.success == true) {
                     let preview = null;
                     if (file.type.startsWith('image/') || file.type.startsWith('video/')) preview = URL.createObjectURL(file);
-                    newFiles.push({ type: get_filetype_from_mimetype(file.type), name: trans_name, size: file.size, preview: preview, file: file });
+                    newFiles.push({ type: get_filetype_from_mimetype(file.type), name: trans_name, size: file.size, preview: preview, file: file, hash: result.hash || '' });
                 }
                 perFileLoaded[i] = file.size; updateEditBar();
             } catch (err) { perFileLoaded[i] = file.size; updateEditBar(); }
@@ -771,21 +772,17 @@ function exportExcelFile() { window.location.href = `/api/export/excel?table=cha
 /* ============================================================
    9. ОТПРАВКА / РЕДАКТИРОВАНИЕ СООБЩЕНИЙ
    ============================================================ */
-async function sendMessage(chatId, text, names, sizes, type) {
+async function sendMessage(chatId, text, names, sizes, type, hashes) {
     const delay = parseInt(localStorage.getItem('defaultDelay')) || 1000;
-    const data = { chatid: chatId, text: text, names: names, sizes: sizes, types: type, delay: delay };
+    const data = { chatid: chatId, text: text, names: names, sizes: sizes, types: type, hashes: hashes || [], delay: delay };
 
     sendButton.disabled = true; selectAllBtn.disabled = true;
     try {
         const result = await runTask('/api/send-message', data);
-        if (result.success) showStatus('✅ Сообщения отправлены успешно', 'success');
-        else {
-            showStatus('❌ ' + result.error, 'error', 600000);
-            let error_send = [];
-            if (result.status) {
-                result.status.forEach(chat => { if (chat.error && chat.error == `Chat not found`) error_send.push(chat.chatid); });
-                loadEditSearchChats(error_send);
-            }
+        if (result.success) {
+            showStatus(`✅ Рассылка запущена (${result.count} чатов)`, 'success', 6000);
+        } else {
+            showStatus('❌ ' + result.error, 'error', 30000);
         }
     } catch (error) { showStatus('❌ Нет соединения с сервером', 'error'); }
     sendButton.disabled = false; selectAllBtn.disabled = false;
@@ -916,18 +913,41 @@ async function logout() {
    12. ГЛОБАЛЬНЫЙ SSE (СЕРВЕРНЫЕ СОБЫТИЯ)
    ============================================================ */
 function showProgress() { document.getElementById('progress-box').style.display = 'block'; }
-function hideProgress() { setTimeout(() => { document.getElementById('progress-box').style.display = 'none'; }, 2000); }
+function hideProgress(delay = 2000) {
+    setTimeout(() => { document.getElementById('progress-box').style.display = 'none'; }, delay);
+}
+
+let currentBroadcastId = 0;
+
+function renderProgressActions(ev) {
+    const cancelBtn = document.getElementById('progress-cancel-btn');
+    const retryBtn = document.getElementById('progress-retry-btn');
+    if (!cancelBtn || !retryBtn) return;
+
+    const isBroadcast = ev.task === 'send' || ev.task === 'schedule';
+    const finished = ev.type === 'done' || ev.type === 'error';
+    const failed = Number(ev.failed) || 0;
+
+    const showCancel = isBroadcast && !finished && currentBroadcastId > 0;
+    const showRetry = isBroadcast && finished && currentBroadcastId > 0 && failed > 0;
+
+    cancelBtn.style.display = showCancel ? 'inline-flex' : 'none';
+    retryBtn.style.display = showRetry ? 'inline-flex' : 'none';
+}
 
 function updateProgress(ev) {
+    if (ev.id) currentBroadcastId = Number(ev.id);
+
     const msg = document.getElementById('progress-message');
     const bar = document.getElementById('progress-bar');
     const counter = document.getElementById('progress-counter');
 
     msg.textContent = ev.message || 'Обработка...';
-    counter.textContent = `${ev.current} / ${ev.total}`;
+    counter.textContent = `${ev.current || 0} / ${ev.total || 0}`;
     const percent = ev.total > 0 ? (ev.current / ev.total) * 100 : 0;
     bar.style.width = percent + '%';
     bar.style.background = ev.type === 'error' ? '#e53935' : '#4CAF50';
+    renderProgressActions(ev);
 }
 
 if (!mustChangePassword) {
@@ -946,7 +966,7 @@ globalEvents.onmessage = (e) => {
         if (ev.task === 'schedule') loadScheduledList();
     } else if (ev.type === 'error') {
         updateProgress(ev);
-        hideProgress();
+        hideProgress(Number(ev.failed) > 0 ? 30000 : 2000);
         if (ev.task === 'schedule') loadScheduledList();
     }
 };
@@ -955,6 +975,49 @@ globalEvents.onerror = () => {
     console.warn('SSE отвалился, браузер попробует переподключиться автоматически...');
 };
 
+}
+
+const progressCancelBtn = document.getElementById('progress-cancel-btn');
+const progressRetryBtn = document.getElementById('progress-retry-btn');
+
+if (progressCancelBtn) {
+    progressCancelBtn.addEventListener('click', async () => {
+        if (!currentBroadcastId) return;
+        progressCancelBtn.disabled = true;
+        try {
+            const resp = await fetch('/api/broadcast/cancel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: currentBroadcastId }),
+            });
+            const data = await resp.json();
+            if (data.success) showStatus('✅ Рассылка отменяется', 'success', 6000);
+            else showStatus('❌ ' + data.error, 'error', 8000);
+        } catch (err) { showStatus('❌ Нет соединения с сервером', 'error'); }
+        progressCancelBtn.disabled = false;
+    });
+}
+
+if (progressRetryBtn) {
+    progressRetryBtn.addEventListener('click', async () => {
+        if (!currentBroadcastId) return;
+        progressRetryBtn.disabled = true;
+        try {
+            const resp = await fetch('/api/broadcast/retry', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: currentBroadcastId }),
+            });
+            const data = await resp.json();
+            if (data.success) {
+                showStatus(`✅ Повтор запущен (${data.retried} чатов)`, 'success', 6000);
+                progressRetryBtn.style.display = 'none';
+            } else {
+                showStatus('❌ ' + data.error, 'error', 8000);
+            }
+        } catch (err) { showStatus('❌ Нет соединения с сервером', 'error'); }
+        progressRetryBtn.disabled = false;
+    });
 }
 
 async function runTask(url, payload) {
@@ -966,6 +1029,12 @@ async function runTask(url, payload) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
     });
+
+    if (!resp.ok) {
+        let data = {};
+        try { data = await resp.json(); } catch (e) { /* ignore */ }
+        return { success: false, error: data.error || `HTTP ${resp.status}` };
+    }
     return resp.json();
 }
 
@@ -981,21 +1050,28 @@ scheduleToggle.addEventListener('change', () => {
     }
 });
 
-async function scheduleMessage(chatId, text, names, sizes, type, scheduledAtValue) {
+async function scheduleMessage(chatId, text, names, sizes, type, hashes, scheduledAtValue) {
     const delay = parseInt(localStorage.getItem('defaultDelay')) || 1000;
-    const data = { chatid: chatId, text, names, sizes, types: type, scheduled_at: scheduledAtValue, delay: delay };
+    const data = { chatid: chatId, text, names, sizes, types: type, hashes: hashes || [], scheduled_at: scheduledAtValue, delay: delay };
 
     sendButton.disabled = true; selectAllBtn.disabled = true;
     try {
         const resp = await fetch('/api/schedule-message', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
         const result = await resp.json();
-        if (result.success) {
-            showStatus(`✅ Запланировано на ${result.scheduled_at}`, 'success', 6000);
+        if (resp.ok && result.success) {
+            const when = result.scheduled_at ? new Date(result.scheduled_at).toLocaleString('ru-RU') : '';
+            showStatus(`✅ Запланировано на ${when} (${result.count} чатов)`, 'success', 6000);
             scheduledAt.value = ''; scheduleToggle.checked = false; scheduleInput.classList.add('hidden');
             loadScheduledList();
         } else { showStatus('❌ ' + result.error, 'error', 8000); }
     } catch (err) { showStatus('❌ Нет соединения с сервером', 'error'); }
     sendButton.disabled = false; selectAllBtn.disabled = false;
+}
+
+function formatScheduledAt(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    return isNaN(date.getTime()) ? value : date.toLocaleString('ru-RU');
 }
 
 async function loadScheduledList() {
@@ -1039,7 +1115,7 @@ function renderScheduledList(items) {
         // ОБОРАЧИВАЕМ СТАТУС В ПЛАШКУ С КЛАССОМ
         div.innerHTML = `
             <div style="flex:1; cursor: default;">
-                <div style="font-weight:600; font-size:13px;">${escapeHtml(item.scheduled_at)}</div>
+                <div style="font-weight:600; font-size:13px;">${escapeHtml(formatScheduledAt(item.scheduled_at))}</div>
                 <div style="font-size:12px; color:var(--text-secondary);">${escapeHtml(preview)}</div>
                 <div class="schedule-status ${['pending','sending','sent','error'].includes(item.status) ? item.status : 'error'}">
                     ${statusMap[item.status] || escapeHtml(item.status)} • чатов: ${count}
@@ -1303,8 +1379,8 @@ sendButton.addEventListener('click', () => {
     else if (!message) { showStatus('Введите сообщение', 'error'); }
     else if (scheduleToggle.checked) {
         if (!scheduledAt.value) return showStatus('Укажите дату и время отправки', 'error');
-        scheduleMessage(chatId, message, names, sizes, type, scheduledAt.value);
-    } else { sendMessage(chatId, message, names, sizes, type); }
+        scheduleMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles), scheduledAt.value);
+    } else { sendMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles)); }
 });
 
 editSendButton.addEventListener('click', () => {

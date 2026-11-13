@@ -10,8 +10,11 @@ import (
 	"time"
 
 	"EHO_Center/auth"
+	database "EHO_Center/database_module"
 	"EHO_Center/ratelimit"
 	"EHO_Center/util"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 var loginLimiter = ratelimit.New(15 * time.Minute)
@@ -71,4 +74,64 @@ func LogoutAPI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	util.WriteJSON(w, map[string]any{"success": true}, http.StatusOK)
+}
+
+// ChangePassword — обработчик смены пароля.
+func ChangePassword(w http.ResponseWriter, r *http.Request) {
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+
+	var reqBody struct {
+		OldPassword string `json:"old_password"`
+		NewPassword string `json:"new_password"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка чтения данных"}, http.StatusBadRequest)
+		return
+	}
+
+	if reqBody.OldPassword == "" || reqBody.NewPassword == "" {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Заполните все поля"}, http.StatusBadRequest)
+		return
+	}
+	if len(reqBody.NewPassword) < 8 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Новый пароль должен быть не короче 8 символов"}, http.StatusBadRequest)
+		return
+	}
+	if reqBody.OldPassword == reqBody.NewPassword {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Новый пароль должен отличаться от текущего"}, http.StatusBadRequest)
+		return
+	}
+
+	db := database.GetDB()
+	var currentHash string
+	if err := db.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, user.ID).Scan(&currentHash); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка базы данных"}, http.StatusInternalServerError)
+		return
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(currentHash), []byte(reqBody.OldPassword)); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Неверный текущий пароль"}, http.StatusBadRequest)
+		return
+	}
+
+	newHash, err := bcrypt.GenerateFromPassword([]byte(reqBody.NewPassword), bcrypt.DefaultCost)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка шифрования"}, http.StatusInternalServerError)
+		return
+	}
+
+	currentToken := ""
+	if cookie, err := r.Cookie("session_token"); err == nil {
+		currentToken = cookie.Value
+	}
+	if err := database.UpdateUserPassword(user.ID, string(newHash), currentToken); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка сохранения в БД"}, http.StatusInternalServerError)
+		return
+	}
+
+	util.WriteJSON(w, map[string]any{"success": true, "message": "Пароль успешно изменен"}, http.StatusOK)
 }

@@ -1,3 +1,8 @@
+// Package progress — шина событий прогресса долгих операций.
+//
+// Каждая задача идентифицируется task_id. Подписчики (SSE-обработчики)
+// получают события через канал. Издатели (обработчики API) шлют события
+// через Publish, не блокируясь, если подписчик не успевает.
 package progress
 
 import (
@@ -5,13 +10,16 @@ import (
 	"sync"
 )
 
-// Event — универсальное событие.
+// Event — одно событие прогресса.
 type Event struct {
-	Type    string `json:"type"`           // "progress" | "done" | "error" | "notification"
+	Type    string `json:"type"`           // "progress" | "done" | "error" | "notice"
 	Task    string `json:"task,omitempty"` // "send", "edit", "delete", "schedule"
-	Current int    `json:"current,omitempty"`
-	Total   int    `json:"total,omitempty"`
-	Message string `json:"message,omitempty"`
+	ID      int64  `json:"id,omitempty"`   // идентификатор рассылки в очереди
+	Current int    `json:"current"`        // сколько обработано
+	Total   int    `json:"total"`          // всего
+	Failed  int    `json:"failed,omitempty"`
+	Status  string `json:"status,omitempty"` // итоговый статус рассылки
+	Message string `json:"message"`          // текст для уведомления
 }
 
 // Broker — реестр подписчиков.

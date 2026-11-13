@@ -333,6 +333,11 @@ function get_array_files_unic_id(files) {
     return unic_id;
 }
 
+/** Возвращает массив SHA-256 загруженных файлов. */
+function get_array_files_hashes(files) {
+    return files.map(file => file.hash || '').filter(Boolean);
+}
+
 function clearEditCard() {
     document.querySelectorAll('.unique-item.active').forEach(item => { if (item) item.classList.remove('active') });
     editCard.style.display = 'none';
@@ -970,7 +975,8 @@ async function uploadFile() {
                         name: trans_name,
                         size: file.size,
                         preview: preview,
-                        file: file
+                        file: file,
+                        hash: result.hash || ''
                     });
                     console.log('Файл загружен', result);
                 } else {
@@ -1077,7 +1083,8 @@ async function uploadEditFile() {
                         name: trans_name,
                         size: file.size,
                         preview: preview,
-                        file: file
+                        file: file,
+                        hash: result.hash || ''
                     });
                     console.log('Файл загружен', result);
                 } else {
@@ -1187,13 +1194,14 @@ function exportExcelFile() {
    9. ОТПРАВКА / РЕДАКТИРОВАНИЕ СООБЩЕНИЙ
    ============================================================ */
 
-async function sendMessage(chatId, text, names, sizes, type) {
+async function sendMessage(chatId, text, names, sizes, type, hashes) {
     const data = {
         chatid: chatId,
         text: text,
         names: names,
         sizes: sizes,
-        types: type
+        types: type,
+        hashes: hashes || []
     };
     console.log(data);
 
@@ -1205,19 +1213,9 @@ async function sendMessage(chatId, text, names, sizes, type) {
         console.log(result);
 
         if (result.success) {
-            showStatus('✅ Сообщения отправлены успешно', 'success');
+            showStatus(`✅ Рассылка запущена (${result.count} чатов)`, 'success', 6000);
         } else {
-            showStatus('❌ ' + result.error, 'error', 600000);
-
-            // Подсветить чаты, куда не ушло
-            let error_send = [];
-            result.status.forEach(chat => {
-                if (chat.error) {
-                    if (chat.error == `Chat not found`) { error_send.push(chat.chatid) };
-                }
-            });
-
-            loadEditSearchChats(error_send);
+            showStatus('❌ ' + result.error, 'error', 30000);
         }
     } catch (error) {
         showStatus('❌ Нет соединения с сервером', 'error');
@@ -1404,7 +1402,7 @@ globalEvents.onmessage = (e) => {
         if (ev.task === 'schedule') loadScheduledList();
     } else if (ev.type === 'error') {
         updateProgress(ev);
-        hideProgress();
+        hideProgress(Number(ev.failed) > 0 ? 30000 : 2000);
         if (ev.task === 'schedule') loadScheduledList();
     } else if (ev.type === 'notice') {
         showStatus(ev.message)
@@ -1423,10 +1421,29 @@ function showProgress() {
 }
 
 /** Скрывает прогресс-бокс через небольшую задержку. */
-function hideProgress() {
+function hideProgress(delay = 2000) {
     setTimeout(() => {
         document.getElementById('progress-box').style.display = 'none';
-    }, 2000);
+    }, delay);
+}
+
+let currentBroadcastId = 0;
+
+/** Показывает кнопки отмены/повтора для активной рассылки. */
+function renderProgressActions(ev) {
+    const cancelBtn = document.getElementById('progress-cancel-btn');
+    const retryBtn = document.getElementById('progress-retry-btn');
+    if (!cancelBtn || !retryBtn) return;
+
+    const isBroadcast = ev.task === 'send' || ev.task === 'schedule';
+    const finished = ev.type === 'done' || ev.type === 'error';
+    const failed = Number(ev.failed) || 0;
+
+    const showCancel = isBroadcast && !finished && currentBroadcastId > 0;
+    const showRetry = isBroadcast && finished && currentBroadcastId > 0 && failed > 0;
+
+    cancelBtn.style.display = showCancel ? 'inline-flex' : 'none';
+    retryBtn.style.display = showRetry ? 'inline-flex' : 'none';
 }
 
 /**
@@ -1434,14 +1451,17 @@ function hideProgress() {
  * @param {{type:string,current:number,total:number,message:string}} ev
  */
 function updateProgress(ev) {
+    if (ev.id) currentBroadcastId = Number(ev.id);
+
     const msg = document.getElementById('progress-message');
     const bar = document.getElementById('progress-bar');
     const counter = document.getElementById('progress-counter');
 
     msg.textContent = ev.message || 'Обработка...';
-    counter.textContent = `${ev.current} / ${ev.total}`;
+    counter.textContent = `${ev.current || 0} / ${ev.total || 0}`;
     bar.style.width = (ev.total > 0 ? (ev.current / ev.total) * 100 : 0) + '%';
     bar.style.background = ev.type === 'error' ? '#e53935' : '#4CAF50';
+    renderProgressActions(ev);
 }
 
 /**
@@ -1461,7 +1481,60 @@ async function runTask(url, payload) {
         body: JSON.stringify(payload),
     });
 
+    if (!resp.ok) {
+        let data = {};
+        try { data = await resp.json(); } catch (e) { /* ignore */ }
+        return { success: false, error: data.error || `HTTP ${resp.status}` };
+    }
+
     return resp.json();
+}
+
+const progressCancelBtn = document.getElementById('progress-cancel-btn');
+const progressRetryBtn = document.getElementById('progress-retry-btn');
+
+if (progressCancelBtn) {
+    progressCancelBtn.addEventListener('click', async () => {
+        if (!currentBroadcastId) return;
+        progressCancelBtn.disabled = true;
+        try {
+            const resp = await fetch('/api/broadcast/cancel', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: currentBroadcastId }),
+            });
+            const data = await resp.json();
+            if (data.success) showStatus('✅ Рассылка отменяется', 'success', 6000);
+            else showStatus('❌ ' + data.error, 'error', 8000);
+        } catch (err) {
+            showStatus('❌ Нет соединения с сервером', 'error');
+        }
+        progressCancelBtn.disabled = false;
+    });
+}
+
+if (progressRetryBtn) {
+    progressRetryBtn.addEventListener('click', async () => {
+        if (!currentBroadcastId) return;
+        progressRetryBtn.disabled = true;
+        try {
+            const resp = await fetch('/api/broadcast/retry', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ id: currentBroadcastId }),
+            });
+            const data = await resp.json();
+            if (data.success) {
+                showStatus(`✅ Повтор запущен (${data.retried} чатов)`, 'success', 6000);
+                progressRetryBtn.style.display = 'none';
+            } else {
+                showStatus('❌ ' + data.error, 'error', 8000);
+            }
+        } catch (err) {
+            showStatus('❌ Нет соединения с сервером', 'error');
+        }
+        progressRetryBtn.disabled = false;
+    });
 }
 
 /* ============================================================
@@ -1483,13 +1556,14 @@ scheduleToggle.addEventListener('change', () => {
 /**
  * Планирует рассылку на сервере.
  */
-async function scheduleMessage(chatId, text, names, sizes, type, scheduledAtValue) {
+async function scheduleMessage(chatId, text, names, sizes, type, hashes, scheduledAtValue) {
     const data = {
         chatid: chatId,
         text,
         names,
         sizes,
         types: type,
+        hashes: hashes || [],
         scheduled_at: scheduledAtValue,
     };
 
@@ -1504,8 +1578,9 @@ async function scheduleMessage(chatId, text, names, sizes, type, scheduledAtValu
         });
         const result = await resp.json();
 
-        if (result.success) {
-            showStatus(`✅ Запланировано на ${result.scheduled_at} (${result.count} чатов)`, 'success', 6000);
+        if (resp.ok && result.success) {
+            const when = result.scheduled_at ? new Date(result.scheduled_at).toLocaleString('ru-RU') : '';
+            showStatus(`✅ Запланировано на ${when} (${result.count} чатов)`, 'success', 6000);
             scheduledAt.value = '';
             scheduleToggle.checked = false;
             scheduleInput.classList.add('hidden');
@@ -1519,6 +1594,13 @@ async function scheduleMessage(chatId, text, names, sizes, type, scheduledAtValu
 
     sendButton.disabled = false;
     selectAllBtn.disabled = false;
+}
+
+/** Переводит UTC-время из БД в локальное представление. */
+function formatScheduledAt(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    return isNaN(date.getTime()) ? value : date.toLocaleString('ru-RU');
 }
 
 /**
@@ -1570,7 +1652,7 @@ function renderScheduledList(items) {
         div.className = 'scheduled-item';
         div.innerHTML = `
             <div style="flex:1;">
-                <div style="font-weight:600; font-size:13px;">${escapeHtml(item.scheduled_at)}</div>
+                <div style="font-weight:600; font-size:13px;">${escapeHtml(formatScheduledAt(item.scheduled_at))}</div>
                 <div style="font-size:12px; color:var(--text-secondary);">${escapeHtml(preview)}</div>
                 <div style="font-size:11px; color:var(--text-secondary); margin-top:2px;">
                     ${escapeHtml(statusMap[item.status] || item.status)} • чатов: ${count}
@@ -1850,9 +1932,9 @@ sendButton.addEventListener('click', () => {
             showStatus('Укажите дату и время отправки', 'error');
             return;
         }
-        scheduleMessage(chatId, message, names, sizes, type, scheduledAt.value);
+        scheduleMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles), scheduledAt.value);
     } else {
-        sendMessage(chatId, message, names, sizes, type);
+        sendMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles));
     }
 });
 

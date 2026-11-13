@@ -14,9 +14,12 @@ import (
 type Event struct {
 	Type    string `json:"type"`           // "progress" | "done" | "error" | "notice"
 	Task    string `json:"task,omitempty"` // "send", "edit", "delete", "schedule"
+	ID      int64  `json:"id,omitempty"`   // идентификатор рассылки в очереди
 	Current int    `json:"current"`        // сколько обработано
 	Total   int    `json:"total"`          // всего
-	Message string `json:"message"`        // текст для уведомления
+	Failed  int    `json:"failed,omitempty"`
+	Status  string `json:"status,omitempty"` // итоговый статус рассылки
+	Message string `json:"message"`          // текст для уведомления
 }
 
 // Broker — реестр подписчиков.

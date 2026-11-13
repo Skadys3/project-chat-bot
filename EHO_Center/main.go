@@ -1,23 +1,30 @@
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"embed"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
+	"syscall"
+	"time"
 
 	"EHO_Center/auth"
 	database "EHO_Center/database_module"
 	"EHO_Center/handlers"
 	"EHO_Center/internal/config"
 	"EHO_Center/internal/logging"
+	"EHO_Center/internal/maxapi"
+	"EHO_Center/internal/queue"
 	"EHO_Center/internal/security"
 	"EHO_Center/scheduler"
 )
@@ -73,7 +80,8 @@ func main() {
 	}
 	auth.ConfigureSession(cfg.SessionTTL, cfg.CookieSecure)
 	security.Configure(cfg.CookieSecure)
-	handlers.ConfigureRuntime(cfg.MaxBotToken, cfg.MaxUploadMB)
+	apiClient := maxapi.New(cfg.MaxBotToken)
+	handlers.ConfigureRuntime(apiClient, cfg.MaxUploadMB)
 
 	staticFS, err := fs.Sub(staticFiles, "static")
 	if err != nil {
@@ -98,9 +106,14 @@ func main() {
 		slog.Warn("generated first administrator password; retrieve it from the local bootstrap file and change it immediately", "file", ".admin-bootstrap-password", "must_change_password", true)
 	}
 
-	go scheduler.Start(cfg.SchedulerInterval, cfg.SendConcurrency)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	broadcastQueue := queue.New(ctx, apiClient, cfg.SendConcurrency)
+	handlers.ConfigureQueue(broadcastQueue)
+	broadcastQueue.Start()
+	go scheduler.New(broadcastQueue, cfg.SchedulerInterval).Start(ctx)
 	auth.StartSessionCleanup()
-	defer database.GetDB().Close()
 
 	http.HandleFunc("/", auth.RequireAuth(servePage(staticFiles, "index.html")))
 	http.HandleFunc("/login", servePage(staticFiles, "index1.html"))
@@ -122,15 +135,51 @@ func main() {
 	http.HandleFunc("/api/export/excel", auth.RequireAuth(handlers.ExportExcel))
 	http.HandleFunc("/api/import/excel", auth.RequireAuth(handlers.ImportExcel))
 	http.HandleFunc("/api/change-password", auth.RequireAuth(handlers.ChangePassword))
+	http.HandleFunc("/api/broadcast/cancel", auth.RequireAuth(handlers.CancelBroadcast))
+	http.HandleFunc("/api/broadcast/retry", auth.RequireAuth(handlers.RetryBroadcast))
+	http.HandleFunc("/api/broadcast/status", auth.RequireAuth(handlers.GetBroadcastStatus))
 
+	server := &http.Server{
+		Addr:              cfg.ListenAddr,
+		Handler:           security.Middleware(http.DefaultServeMux),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Minute,
+		// SSE-поток живёт долго; EventSource переподключается после таймаута.
+		WriteTimeout: 30 * time.Minute,
+		IdleTimeout:  120 * time.Second,
+	}
+
+	serverErr := make(chan error, 1)
 	go func() {
 		slog.Info("HTTP server started", "listen_addr", cfg.ListenAddr)
-		if err := http.ListenAndServe(cfg.ListenAddr, security.Middleware(http.DefaultServeMux)); err != nil {
-			slog.Error("HTTP server stopped", "error", err)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
 		}
 	}()
 	openBrowser("http://" + cfg.ListenAddr)
-	select {}
+
+	select {
+	case err := <-serverErr:
+		slog.Error("HTTP server failed", "error", err)
+		stop()
+	case <-ctx.Done():
+		slog.Info("shutdown signal received")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		slog.Error("HTTP server shutdown failed", "error", err)
+	}
+	if err := broadcastQueue.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("broadcast queue shutdown incomplete", "error", err)
+	}
+	if db := database.GetDB(); db != nil {
+		if err := db.Close(); err != nil {
+			slog.Warn("database close failed", "error", err)
+		}
+	}
 }
 
 func servePage(fsys fs.FS, name string) http.HandlerFunc {

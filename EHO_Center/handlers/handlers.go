@@ -1,274 +1,219 @@
 package handlers
 
 import (
-	"bytes"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"mime"
 	"mime/multipart"
-	"net"
 	"net/http"
-	"net/textproto"
-	"regexp"
+	"os"
+	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 
 	"EHO_Center/auth"
 	database "EHO_Center/database_module"
+	"EHO_Center/internal/maxapi"
+	"EHO_Center/internal/queue"
 	"EHO_Center/progress"
+	"EHO_Center/ratelimit"
 	"EHO_Center/util"
-
-	"golang.org/x/crypto/bcrypt"
 )
-
-const BASE_URL = "https://platform-api2.max.ru"
 
 var (
-	httpClient     *http.Client
-	httpClientOnce sync.Once
-	maxBotToken    string
-	maxUploadBytes int64 = 32 << 20
+	maxAPI         *maxapi.Client
+	broadcastQueue *queue.Manager
+	maxUploadBytes int64 = 250 << 20
 )
 
-func ConfigureRuntime(botToken string, maxUploadMB int) {
-	maxBotToken = botToken
+var errMissingTokens = errors.New("не найдены токены для части вложений")
+
+// Handler сохраняет зависимости для вариантов API, которым нужен объект.
+type Handler struct {
+	DB              *database.DB
+	PasswordLimiter *ratelimit.Limiter
+	LoginLimiter    *ratelimit.Limiter
+}
+
+func NewHandler(db *database.DB) *Handler {
+	return &Handler{
+		DB:              db,
+		PasswordLimiter: ratelimit.New(15 * time.Minute),
+		LoginLimiter:    ratelimit.New(15 * time.Minute),
+	}
+}
+
+// ConfigureRuntime подключает единый клиент MAX API и общий лимит загрузки.
+func ConfigureRuntime(client *maxapi.Client, maxUploadMB int) {
+	maxAPI = client
 	if maxUploadMB > 0 {
 		maxUploadBytes = int64(maxUploadMB) << 20
 	}
 }
 
-func getHTTPClient() *http.Client {
-	httpClientOnce.Do(func() {
-		transport := http.DefaultTransport.(*http.Transport).Clone()
-		transport.DialContext = (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext
-		transport.TLSHandshakeTimeout = 30 * time.Second
-		transport.ResponseHeaderTimeout = 60 * time.Second
-		transport.IdleConnTimeout = 90 * time.Second
-		transport.ExpectContinueTimeout = 1 * time.Second
-		transport.MaxIdleConns = 100
-		transport.MaxIdleConnsPerHost = 10
-
-		httpClient = &http.Client{Transport: transport}
-	})
-	return httpClient
+// ConfigureQueue подключает фоновую очередь рассылок.
+func ConfigureQueue(manager *queue.Manager) {
+	broadcastQueue = manager
 }
 
-type MaxResponse struct {
-	Message struct {
-		Body struct {
-			Mid string `json:"mid"`
-		} `json:"body"`
-	} `json:"message"`
+func uploadLimitFor(mimeType string) int64 {
+	limit := maxUploadBytes
+	switch {
+	case strings.HasPrefix(mimeType, "image/"):
+		limit = 50 << 20
+	case strings.HasPrefix(mimeType, "video/"):
+		limit = 250 << 20
+	case strings.HasPrefix(mimeType, "audio/"):
+		limit = 256 << 20
+	}
+	if limit > maxUploadBytes {
+		limit = maxUploadBytes
+	}
+	return limit
 }
 
-type UploadResponse struct {
-	URL   string `json:"url"`
-	Token string `json:"token"`
-}
-
-func UploadToMax(fileBuffer []byte, fileName, mimeType string) (string, error) {
-	fileType := util.GetFileTypeFromMime(mimeType)
-	url := fmt.Sprintf("%s/uploads?type=%s", BASE_URL, fileType)
-
-	token := maxBotToken
-	req, err := http.NewRequest(http.MethodPost, url, nil)
-	if err != nil {
-		return "", fmt.Errorf("create upload-url request: %w", err)
-	}
-	req.Header.Set("Authorization", token)
-
-	resp, err := getHTTPClient().Do(req)
-	if err != nil {
-		return "", fmt.Errorf("fetch upload url: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("fetch upload url: status %d, body %s", resp.StatusCode, body)
-	}
-
-	var data UploadResponse
-	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		return "", fmt.Errorf("decode upload-url response: %w", err)
-	}
-
-	var buf bytes.Buffer
-	writer := multipart.NewWriter(&buf)
-	header := make(textproto.MIMEHeader)
-	header.Set("Content-Disposition",
-		fmt.Sprintf(`form-data; name="data"; filename="%s"`, escapeQuotes(fileName)))
-	header.Set("Content-Type", mimeType)
-
-	part, err := writer.CreatePart(header)
-	if err != nil {
-		return "", fmt.Errorf("create form part: %w", err)
-	}
-	if _, err := part.Write(fileBuffer); err != nil {
-		return "", fmt.Errorf("write file to form: %w", err)
-	}
-	if err := writer.Close(); err != nil {
-		return "", fmt.Errorf("close multipart writer: %w", err)
-	}
-
-	uploadReq, err := http.NewRequest(http.MethodPost, data.URL, &buf)
-	if err != nil {
-		return "", fmt.Errorf("create upload request: %w", err)
-	}
-	uploadReq.Header.Set("Content-Type", writer.FormDataContentType())
-	uploadReq.Header.Set("Authorization", token)
-
-	uploadResp, err := getHTTPClient().Do(uploadReq)
-	if err != nil {
-		return "", fmt.Errorf("upload file: %w", err)
-	}
-	defer uploadResp.Body.Close()
-
-	body, err := io.ReadAll(uploadResp.Body)
-	if err != nil {
-		return "", fmt.Errorf("read upload response: %w", err)
-	}
-
-	tokenID := data.Token
-
-	if tokenID == "" {
-		if fileType == "image" {
-			var respJSON map[string]any
-			if err := json.Unmarshal(body, &respJSON); err != nil {
-				return "", fmt.Errorf("decode image response: %w", err)
-			}
-			photosJSON, err := json.Marshal(respJSON["photos"])
-			if err != nil {
-				return "", fmt.Errorf("marshal photos: %w", err)
-			}
-
-			re := regexp.MustCompile(`\{"token":\s*"([^"]+)"\}`)
-			match := re.FindSubmatch(photosJSON)
-			if len(match) < 2 {
-				return "", fmt.Errorf("token not found in image response")
-			}
-			tokenID = string(match[1])
-		} else {
-			var respJSON struct {
-				Token string `json:"token"`
-			}
-			if err := json.Unmarshal(body, &respJSON); err != nil {
-				return "", fmt.Errorf("decode response: %w", err)
-			}
-			tokenID = respJSON.Token
-		}
-	}
-
-	return tokenID, nil
-}
-
-func escapeQuotes(s string) string {
-	s = strings.ReplaceAll(s, `\`, `\\`)
-	s = strings.ReplaceAll(s, `"`, `\"`)
-	return s
-}
-
+// UploadFile принимает файл потоком, считает SHA-256, проверяет тип по
+// сигнатуре и загружает в MAX без буферизации всего файла в памяти.
 func UploadFile(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+
+	reader, err := r.MultipartReader()
+	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка парсинга формы"}, http.StatusBadRequest)
 		return
 	}
 
-	file, header, err := r.FormFile("file")
-	if err != nil {
+	var part *multipart.Part
+	for {
+		next, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка чтения формы"}, http.StatusBadRequest)
+			return
+		}
+		if next.FormName() == "file" {
+			part = next
+			break
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(next, 1<<20))
+		_ = next.Close()
+	}
+	if part == nil {
 		util.WriteJSON(w, map[string]any{"success": false, "file": "Нет файла"}, http.StatusBadRequest)
 		return
 	}
-	defer file.Close()
+	defer part.Close()
 
-	buf, err := io.ReadAll(file)
+	tmp, err := os.CreateTemp("", "eho-upload-*")
 	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка подготовки файла"}, http.StatusInternalServerError)
+		return
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	defer tmp.Close()
+
+	head := make([]byte, 512)
+	n, err := io.ReadFull(part, head)
+	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
 		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка чтения файла"}, http.StatusBadRequest)
 		return
 	}
+	head = head[:n]
 
-	mimeType := header.Header.Get("Content-Type")
-	if mimeType == "" {
-		mimeType = http.DetectContentType(buf)
+	sniffed := http.DetectContentType(head)
+	declared := part.Header.Get("Content-Type")
+	if parsed, _, parseErr := mime.ParseMediaType(declared); parseErr == nil {
+		declared = parsed
+	}
+	if declared == "" || declared == "application/octet-stream" {
+		declared = sniffed
+	}
+	if strings.HasPrefix(sniffed, "image/") || strings.HasPrefix(sniffed, "video/") || strings.HasPrefix(sniffed, "audio/") {
+		declared = sniffed
 	}
 
-	fileName := header.Filename
-	fileSize := int64(len(buf))
-	fileType := util.GetFileTypeFromMime(mimeType)
-	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
+	limit := uploadLimitFor(declared)
+	hasher := sha256.New()
+	if _, err := tmp.Write(head); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка записи файла"}, http.StatusInternalServerError)
+		return
+	}
+	_, _ = hasher.Write(head)
 
-	tokens, err := database.GetTokensFromTempStorage([]string{fileName}, []int64{fileSize}, []string{fileType})
+	written, err := io.Copy(tmp, io.LimitReader(part, limit-int64(len(head))+1))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			util.WriteJSON(w, map[string]any{"success": false, "file": "Файл превышает допустимый размер"}, http.StatusRequestEntityTooLarge)
+			return
+		}
+		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка чтения файла"}, http.StatusBadRequest)
+		return
+	}
+	total := int64(len(head)) + written
+	if total > limit {
+		util.WriteJSON(w, map[string]any{"success": false, "file": "Файл превышает допустимый размер"}, http.StatusRequestEntityTooLarge)
+		return
+	}
+
+	hash := hex.EncodeToString(hasher.Sum(nil))
+
+	fileName := filepath.Base(strings.ReplaceAll(part.FileName(), "\\", "/"))
+	if fileName == "" || fileName == "." {
+		fileName = "upload"
+	}
+	fileType := util.GetFileTypeFromMime(declared)
+
+	token, err := database.GetTokenByHash(hash)
+	if err == nil && token != "" {
+		util.WriteJSON(w, map[string]any{"success": true, "file": "Уже загружен", "hash": hash}, http.StatusOK)
+		return
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка проверки temp_storage"}, http.StatusInternalServerError)
 		return
 	}
-	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
-	if len(tokens) > 0 {
-		util.WriteJSON(w, map[string]any{"success": true, "file": "Уже загружен"}, http.StatusOK)
+	if maxAPI == nil {
+		util.WriteJSON(w, map[string]any{"success": false, "file": "Клиент MAX не настроен"}, http.StatusInternalServerError)
+		return
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка подготовки файла"}, http.StatusInternalServerError)
 		return
 	}
 
-	fileID, err := UploadToMax(buf, fileName, mimeType)
+	fileID, err := maxAPI.Upload(r.Context(), tmp, fileName, declared)
 	if err != nil {
+		slog.Error("failed to upload file to MAX", "file_type", fileType, "size", total, "error", err)
 		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка отправки в MAX"}, http.StatusInternalServerError)
 		return
 	}
-
 	if fileID == "" {
 		util.WriteJSON(w, map[string]any{"success": false, "file": "Данный тип файла не поддерживается"}, http.StatusOK)
 		return
 	}
 
-	if err := database.AddTempStorage(fileName, fileSize, fileID, fileType); err != nil {
+	if err := database.AddTempStorage(fileName, total, fileID, fileType, hash); err != nil {
+		if existing, lookupErr := database.GetTokenByHash(hash); lookupErr == nil && existing != "" {
+			util.WriteJSON(w, map[string]any{"success": true, "file": "Уже загружен", "hash": hash}, http.StatusOK)
+			return
+		}
+		slog.Error("failed to save temporary upload", "error", err)
 		util.WriteJSON(w, map[string]any{"success": false, "file": "Ошибка записи в temp_storage"}, http.StatusInternalServerError)
 		return
 	}
-	slog.Debug("legacy diagnostic suppressed to protect sensitive data")
 
-	util.WriteJSON(w, map[string]any{"success": true, "file": "Отправлено"}, http.StatusOK)
-}
-
-func oneMessageToMax(data map[string]interface{}, chatID string) (map[string]interface{}, error) {
-	url := fmt.Sprintf("%s/messages?chat_id=%s", BASE_URL, chatID)
-	jsonData, err := json.Marshal(data)
-	if err != nil {
-		return map[string]any{"success": false, "error": fmt.Sprintf("ошибка кодирования JSON: %v", err)}, err
-	}
-
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
-	if err != nil {
-		return map[string]any{"success": false, "error": fmt.Sprintf("ошибка создания запроса: %v", err)}, err
-	}
-
-	token := maxBotToken
-	req.Header.Set("Authorization", token)
-	req.Header.Set("Content-Type", "application/json")
-
-	client := &http.Client{}
-	resp, err := client.Do(req)
-	if err != nil {
-		return map[string]any{"success": false, "error": fmt.Sprintf("ошибка запроса: %v", err)}, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return map[string]any{"success": false, "error": fmt.Sprint("Cтатус отправки: ", resp.StatusCode)}, nil
-	}
-	body, _ := io.ReadAll(resp.Body)
-
-	var maxResp MaxResponse
-	if err := json.Unmarshal(body, &maxResp); err != nil {
-		return map[string]any{"success": false, "error": fmt.Sprintf("ошибка парсинга ответа: %v", err)}, err
-	}
-
-	return map[string]any{"success": true, "message": "Отправлено", "mid": maxResp.Message.Body.Mid}, nil
+	util.WriteJSON(w, map[string]any{"success": true, "file": "Отправлено", "hash": hash}, http.StatusOK)
 }
 
 // ============================ SSE-СОБЫТИЯ ============================
@@ -322,258 +267,177 @@ func EventsStream(w http.ResponseWriter, r *http.Request) {
 
 // ============================ ОТПРАВКА СООБЩЕНИЙ ============================
 
-// SendBroadcast — общая логика рассылки.
-func SendBroadcast(userID int64, text string, chatIDs, names []string, sizes []int64, types []string, customTokens []string, taskName string, delayMs int) (map[string]any, int) {
-	var data map[string]interface{}
-	var tokens []string
-	sendSuccess := false
-	sendError := false
-
-	if len(sizes) != 0 && len(names) != 0 && len(types) != 0 {
-		if len(customTokens) > 0 {
-			tokens = customTokens
-		} else {
-			var err error
-			tokens, err = database.GetTokensFromTempStorage(names, sizes, types)
-			if err != nil {
-				return map[string]any{"success": false, "error": "Ошибка получения токенов из temp_storage"}, http.StatusInternalServerError
-			}
-			if len(tokens) < len(types) {
-				return map[string]any{"success": false, "error": "Не найдены токены для части вложений"}, http.StatusBadRequest
-			}
-		}
-
-		attachments := []map[string]interface{}{}
-		for i, token := range tokens {
-			attachments = append(attachments, map[string]interface{}{
-				"type": types[i],
-				"payload": map[string]interface{}{
-					"token": token,
-				},
-			})
-		}
-
-		data = map[string]interface{}{
-			"text":        text,
-			"attachments": attachments,
-		}
-	} else {
-		data = map[string]interface{}{
-			"text": text,
-		}
-	}
-
-	data["format"] = "markdown"
-
-	var status []map[string]interface{}
-	var midArray []string
-	total := len(chatIDs)
-
-	for i, chatID := range chatIDs {
-		sendRes, err := oneMessageToMax(data, chatID)
-
-		if err == nil {
-			if ok, _ := sendRes["success"].(bool); ok {
-				sendSuccess = true
-				if mid, ok := sendRes["mid"].(string); ok {
-					midArray = append(midArray, mid)
-				}
-				delete(sendRes, "mid")
-			} else {
-				sendError = true
-			}
-		} else {
-			sendError = true
-		}
-
-		sendRes["chatid"] = chatID
-		status = append(status, sendRes)
-
-		if userID != 0 {
-			msg := fmt.Sprintf("Отправка: %d из %d", i+1, total)
-			if taskName == "schedule" {
-				msg = fmt.Sprintf("Запланированная: %d из %d", i+1, total)
-			}
-			progress.Default.Publish(userID, progress.Event{
-				Type:    "progress",
-				Task:    taskName,
-				Current: i + 1,
-				Total:   total,
-				Message: msg,
-			})
-		}
-
-		if delayMs > 0 {
-			time.Sleep(time.Duration(delayMs) * time.Millisecond)
-		}
-	}
-
-	respToClient := map[string]interface{}{}
-
-	attFlag := 0
-	if len(tokens) > 0 {
-		attFlag = 1
-	}
-
-	if sendSuccess && !sendError {
-		respToClient["success"] = true
-		respToClient["status"] = status
-
-		if len(names) > 0 && len(sizes) > 0 && len(types) > 0 {
-			if err := database.CleanTempFiles(names, sizes, types); err != nil {
-				respToClient["cleantemp"] = false
-			} else {
-				respToClient["cleantemp"] = true
-			}
-		} else {
-			respToClient["cleantemp"] = true
-		}
-
-		_, err := database.AddNewMessagesInf(midArray, text, names, sizes, tokens, types, attFlag)
+func resolveTokens(hashes, names []string, sizes []int64, types []string) ([]string, error) {
+	if len(hashes) > 0 {
+		tokens, err := database.GetTokensByHashes(hashes)
 		if err != nil {
-			respToClient["add"] = false
-			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
-
-		} else {
-			respToClient["add"] = true
-			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
-
+			return nil, err
 		}
-
-		if userID != 0 {
-			progress.Default.Publish(userID, progress.Event{
-				Type: "done", Task: taskName, Current: total, Total: total,
-				Message: "Все сообщения отправлены",
-			})
+		if len(tokens) != len(hashes) {
+			return nil, errMissingTokens
 		}
-
-	} else if sendSuccess && sendError {
-		respToClient["success"] = false
-		respToClient["error"] = fmt.Sprintf("%d сообщений не отправлены", total-len(midArray))
-		respToClient["status"] = status
-
-		if len(names) > 0 && len(sizes) > 0 && len(types) > 0 {
-			if err := database.CleanTempFiles(names, sizes, types); err != nil {
-				respToClient["cleantemp"] = false
-			} else {
-				respToClient["cleantemp"] = true
-			}
-		} else {
-			respToClient["cleantemp"] = true
-		}
-
-		_, err := database.AddNewMessagesInf(midArray, text, names, sizes, tokens, types, attFlag)
-		if err != nil {
-			respToClient["add"] = false
-			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
-
-		} else {
-			respToClient["add"] = true
-			slog.Debug("legacy diagnostic suppressed to protect sensitive data")
-
-		}
-
-		if userID != 0 {
-			progress.Default.Publish(userID, progress.Event{
-				Type: "done", Task: taskName, Current: total, Total: total,
-				Message: fmt.Sprintf("%d сообщений не отправлено", total-len(midArray)),
-			})
-		}
-
-	} else {
-		respToClient["success"] = false
-		respToClient["error"] = "Сообщения не отправлены"
-		respToClient["status"] = status
-		respToClient["cleantemp"] = false
-		respToClient["add"] = false
-
-		if userID != 0 {
-			progress.Default.Publish(userID, progress.Event{
-				Type: "error", Task: taskName, Current: total, Total: total,
-				Message: "Сообщения не отправлены",
-			})
-		}
+		return tokens, nil
 	}
-
-	return respToClient, http.StatusOK
+	if len(names) == 0 && len(sizes) == 0 && len(types) == 0 {
+		return nil, nil
+	}
+	if len(names) != len(sizes) || len(names) != len(types) {
+		return nil, errors.New("несовпадение длины массивов вложений")
+	}
+	tokens, err := database.GetTokensFromTempStorage(names, sizes, types)
+	if err != nil {
+		return nil, err
+	}
+	if len(tokens) < len(types) {
+		return nil, errMissingTokens
+	}
+	return tokens, nil
 }
 
+func buildAttachments(tokens, types []string) []queue.Attachment {
+	attachments := make([]queue.Attachment, 0, len(tokens))
+	for i, token := range tokens {
+		attachmentType := "file"
+		if i < len(types) && types[i] != "" {
+			attachmentType = types[i]
+		}
+		attachments = append(attachments, queue.Attachment{Type: attachmentType, Token: token})
+	}
+	return attachments
+}
+
+func sendErrorStatus(err error) int {
+	if errors.Is(err, errMissingTokens) {
+		return http.StatusBadRequest
+	}
+	return http.StatusInternalServerError
+}
+
+func cleanUploadedFiles(hashes, names []string, sizes []int64, types []string) {
+	// Записи с hash — это кеш «SHA-256 → токен MAX». Их удаляет
+	// периодическая очистка по created_at, иначе повторная отправка
+	// того же файла из UI требовала бы загрузки заново.
+	if len(hashes) > 0 {
+		return
+	}
+	if len(names) > 0 {
+		if err := database.CleanTempFiles(names, sizes, types); err != nil {
+			slog.Warn("failed to clean temporary uploads", "error", err)
+		}
+	}
+}
+
+// SendMessages ставит рассылку в очередь и сразу возвращает её id.
 func SendMessages(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 	var reqBody struct {
 		Text   string   `json:"text"`
 		ChatID []string `json:"chatid"`
 		Names  []string `json:"names"`
 		Sizes  []int64  `json:"sizes"`
 		Types  []string `json:"types"`
+		Hashes []string `json:"hashes"`
 		Delay  int      `json:"delay"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
 		return
 	}
-
-	if len(reqBody.ChatID) == 0 || reqBody.Text == "" {
+	if len(reqBody.ChatID) == 0 || strings.TrimSpace(reqBody.Text) == "" {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет chatID или text"}, http.StatusBadRequest)
 		return
 	}
+	if broadcastQueue == nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Очередь рассылок не настроена"}, http.StatusInternalServerError)
+		return
+	}
 
-	user, _ := auth.UserFromContext(r.Context())
-	resp, status := SendBroadcast(user.ID, reqBody.Text, reqBody.ChatID, reqBody.Names, reqBody.Sizes, reqBody.Types, nil, "send", reqBody.Delay)
-	util.WriteJSON(w, resp, status)
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+
+	tokens, err := resolveTokens(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токенов вложений"}, sendErrorStatus(err))
+		return
+	}
+
+	message := queue.Message{
+		Text:        reqBody.Text,
+		ChatIDs:     reqBody.ChatID,
+		Names:       reqBody.Names,
+		Sizes:       reqBody.Sizes,
+		Types:       reqBody.Types,
+		Attachments: buildAttachments(tokens, reqBody.Types),
+		Delay:       clampDelay(reqBody.Delay),
+	}
+
+	id, err := broadcastQueue.Create(user.ID, "send", message, 0)
+	if err != nil {
+		slog.Error("failed to create broadcast", "error", err)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка создания рассылки"}, http.StatusInternalServerError)
+		return
+	}
+	cleanUploadedFiles(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
+
+	util.WriteJSON(w, map[string]any{
+		"success": true,
+		"id":      id,
+		"count":   len(reqBody.ChatID),
+	}, http.StatusOK)
 }
 
+// ScheduleMessages — сохраняет рассылку в очередь отложенных задач.
 func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 	var reqBody struct {
 		Text        string   `json:"text"`
 		ChatID      []string `json:"chatid"`
 		Names       []string `json:"names"`
 		Sizes       []int64  `json:"sizes"`
 		Types       []string `json:"types"`
+		Hashes      []string `json:"hashes"`
 		ScheduledAt string   `json:"scheduled_at"`
 		Delay       int      `json:"delay"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
 		return
 	}
-
-	if len(reqBody.ChatID) == 0 || reqBody.Text == "" {
+	if len(reqBody.ChatID) == 0 || strings.TrimSpace(reqBody.Text) == "" {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет chatID или text"}, http.StatusBadRequest)
 		return
 	}
-
 	if reqBody.ScheduledAt == "" {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Не указана дата и время"}, http.StatusBadRequest)
 		return
 	}
 
+	// Пользователь вводит локальное время; в БД храним только UTC.
 	t, err := time.ParseInLocation("2006-01-02T15:04", reqBody.ScheduledAt, time.Local)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Неверный формат даты/времени"}, http.StatusBadRequest)
 		return
 	}
-
 	if t.Before(time.Now()) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Указанное время уже прошло"}, http.StatusBadRequest)
 		return
 	}
 
-	user, _ := auth.UserFromContext(r.Context())
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
 
-	var tokens []string
-	if len(reqBody.Names) > 0 && len(reqBody.Sizes) > 0 && len(reqBody.Types) > 0 {
-		var err error
-		tokens, err = database.GetTokensFromTempStorage(reqBody.Names, reqBody.Sizes, reqBody.Types)
-		if err != nil {
-			util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токенов: " + err.Error()}, http.StatusInternalServerError)
-			return
-		}
-		if len(tokens) < len(reqBody.Types) {
-			util.WriteJSON(w, map[string]any{"success": false, "error": "Не найдены токены для части вложений"}, http.StatusBadRequest)
-			return
-		}
+	tokens, err := resolveTokens(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токенов вложений"}, sendErrorStatus(err))
+		return
 	}
 
 	payload := map[string]any{
@@ -583,7 +447,7 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		"sizes":  reqBody.Sizes,
 		"types":  reqBody.Types,
 		"tokens": tokens,
-		"delay":  reqBody.Delay,
+		"delay":  clampDelay(reqBody.Delay),
 	}
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
@@ -591,18 +455,45 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id, err := database.AddScheduledMessage(user.ID, t.Format("2006-01-02 15:04:05"), string(payloadJSON))
+	scheduledAt := t.UTC().Format(time.RFC3339)
+	id, err := database.AddScheduledMessage(user.ID, scheduledAt, string(payloadJSON))
 	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка БД: " + err.Error()}, http.StatusInternalServerError)
+		slog.Error("failed to store scheduled message", "error", err)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка БД"}, http.StatusInternalServerError)
 		return
 	}
+	cleanUploadedFiles(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
 
 	util.WriteJSON(w, map[string]any{
 		"success":      true,
 		"id":           id,
-		"scheduled_at": t.Format("2006-01-02 15:04:05"),
+		"scheduled_at": scheduledAt,
 		"count":        len(reqBody.ChatID),
 	}, http.StatusOK)
+}
+
+func clampDelay(delay int) int {
+	if delay < 0 {
+		return 0
+	}
+	if delay > 60000 {
+		return 60000
+	}
+	return delay
+}
+
+// extractScheduledPreview оставляет для UI только безопасные поля payload.
+func extractScheduledPreview(payload string) string {
+	var data map[string]any
+	if err := json.Unmarshal([]byte(payload), &data); err != nil {
+		return payload
+	}
+	delete(data, "tokens")
+	cleaned, err := json.Marshal(data)
+	if err != nil {
+		return payload
+	}
+	return string(cleaned)
 }
 
 func GetScheduledList(w http.ResponseWriter, r *http.Request) {
@@ -615,6 +506,9 @@ func GetScheduledList(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusInternalServerError)
 		return
+	}
+	for i := range list {
+		list[i].Payload = extractScheduledPreview(list[i].Payload)
 	}
 	util.WriteJSON(w, map[string]any{"success": true, "scheduled": list}, http.StatusOK)
 }
@@ -629,7 +523,7 @@ func DeleteScheduled(w http.ResponseWriter, r *http.Request) {
 		ID int64 `json:"id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
 		return
 	}
 	if reqBody.ID == 0 {
@@ -639,7 +533,7 @@ func DeleteScheduled(w http.ResponseWriter, r *http.Request) {
 
 	deleted, err := database.DeleteScheduledMessage(reqBody.ID, user.ID)
 	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка БД"}, http.StatusInternalServerError)
 		return
 	}
 	if deleted == 0 {
@@ -649,9 +543,132 @@ func DeleteScheduled(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSON(w, map[string]any{"success": true}, http.StatusOK)
 }
 
+// ============================ УПРАВЛЕНИЕ РАССЫЛКОЙ ============================
+
+func CancelBroadcast(w http.ResponseWriter, r *http.Request) {
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+	var reqBody struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
+		return
+	}
+	if reqBody.ID == 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет id"}, http.StatusBadRequest)
+		return
+	}
+	if _, err := database.GetBroadcastForUser(reqBody.ID, user.ID); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Рассылка не найдена"}, http.StatusNotFound)
+		return
+	}
+
+	cancelled, err := database.CancelBroadcast(reqBody.ID, user.ID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка отмены"}, http.StatusInternalServerError)
+		return
+	}
+	if !cancelled {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Рассылка уже завершена"}, http.StatusOK)
+		return
+	}
+	if broadcastQueue != nil {
+		broadcastQueue.Cancel(reqBody.ID)
+	}
+	util.WriteJSON(w, map[string]any{"success": true}, http.StatusOK)
+}
+
+func RetryBroadcast(w http.ResponseWriter, r *http.Request) {
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+	var reqBody struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
+		return
+	}
+	if reqBody.ID == 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет id"}, http.StatusBadRequest)
+		return
+	}
+
+	retried, err := database.RetryFailedBroadcast(reqBody.ID, user.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Рассылка не найдена"}, http.StatusNotFound)
+		return
+	}
+	if errors.Is(err, database.ErrBroadcastActive) {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Рассылка ещё выполняется"}, http.StatusConflict)
+		return
+	}
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка повтора"}, http.StatusInternalServerError)
+		return
+	}
+	if retried == 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет неуспешных адресатов"}, http.StatusOK)
+		return
+	}
+	if broadcastQueue == nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Очередь рассылок не настроена"}, http.StatusInternalServerError)
+		return
+	}
+	broadcastQueue.Enqueue(reqBody.ID)
+	util.WriteJSON(w, map[string]any{"success": true, "retried": retried}, http.StatusOK)
+}
+
+func GetBroadcastStatus(w http.ResponseWriter, r *http.Request) {
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+	var reqBody struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil || reqBody.ID == 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет id"}, http.StatusBadRequest)
+		return
+	}
+	broadcast, err := database.GetBroadcastForUser(reqBody.ID, user.ID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Рассылка не найдена"}, http.StatusNotFound)
+		return
+	}
+	targets, err := database.GetBroadcastTargets(reqBody.ID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка БД"}, http.StatusInternalServerError)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "broadcast": broadcast, "targets": targets}, http.StatusOK)
+}
+
 // ============================ РЕДАКТИРОВАНИЕ И УДАЛЕНИЕ ============================
 
+func sleepOrCancel(r *http.Request, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-r.Context().Done():
+		return false
+	}
+}
+
 func EditMessages(w http.ResponseWriter, r *http.Request) {
+	if maxAPI == nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Клиент MAX не настроен"}, http.StatusInternalServerError)
+		return
+	}
 	var reqBody struct {
 		Text       string   `json:"text"`
 		UnicID     int64    `json:"unic_id"`
@@ -662,7 +679,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
 		return
 	}
 
@@ -681,20 +698,22 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 
 	var newTokens, newNames, newTypes, oldTokens []string
 	var newSizes []int64
-	var data map[string]interface{}
 	sendSuccess := false
 	sendError := false
 	sendErrorCount := 0
 
 	hasAttachments := len(sizes) > 0 && len(names) > 0 && len(types) > 0 && len(fileUnicIDs) > 0
+	if hasAttachments && (len(names) != len(types) || len(sizes) != len(types) || len(fileUnicIDs) != len(types)) {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Несовпадение длины массивов вложений"}, http.StatusBadRequest)
+		return
+	}
 
+	var attachments []map[string]any
 	if hasAttachments {
-		attachments := []map[string]interface{}{}
-
+		attachments = make([]map[string]any, 0, len(types))
 		for i, typeOne := range types {
 			var token string
-
-			if i < len(fileUnicIDs) && fileUnicIDs[i] != 0 {
+			if fileUnicIDs[i] != 0 {
 				t, err := database.GetTokenFromAttachments(names[i], sizes[i], typeOne, fileUnicIDs[i])
 				if err != nil {
 					util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токена из attachments"}, http.StatusInternalServerError)
@@ -714,102 +733,41 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 				newSizes = append(newSizes, sizes[i])
 				newTypes = append(newTypes, typeOne)
 			}
-
-			attachments = append(attachments, map[string]interface{}{
+			attachments = append(attachments, map[string]any{
 				"type": typeOne,
-				"payload": map[string]interface{}{
+				"payload": map[string]any{
 					"token": token,
 				},
 			})
 		}
-		data = map[string]interface{}{"text": text, "attachments": attachments}
-	} else {
-		data = map[string]interface{}{"text": text, "attachments": []map[string]interface{}{}}
+	}
+	if attachments == nil {
+		attachments = []map[string]any{}
 	}
 
-	data["format"] = "markdown"
+	data := map[string]any{
+		"text":        text,
+		"format":      "markdown",
+		"attachments": attachments,
+	}
 
-	status := []map[string]interface{}{}
+	status := []map[string]any{}
 	messagesIDs, err := database.GetMidFromAllMessages(unicID)
 	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": fmt.Sprintf("Ошибка получения mid: %v", err)}, http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения mid"}, http.StatusInternalServerError)
 		return
 	}
 
-	jsonData, err := json.Marshal(data)
-	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": fmt.Sprintf("ошибка кодирования JSON: %v", err)}, http.StatusInternalServerError)
-		return
-	}
-
-	token := maxBotToken
 	total := len(messagesIDs)
-
 	for i, id := range messagesIDs {
-		url := fmt.Sprintf("%s/messages?message_id=%s", BASE_URL, id)
-
-		req, err := http.NewRequest(http.MethodPut, url, bytes.NewBuffer(jsonData))
-		if err != nil {
-			sendRes := map[string]interface{}{"success": false, "error": fmt.Sprintf("ошибка создания запроса: %v", err)}
+		if err := maxAPI.EditMessage(r.Context(), id, data); err != nil {
 			sendError = true
 			sendErrorCount++
-			sendRes["messages"] = id
-			status = append(status, sendRes)
-
-			if user.ID != 0 {
-				progress.Default.Publish(user.ID, progress.Event{
-					Type: "progress", Task: "edit", Current: i + 1, Total: total,
-					Message: fmt.Sprintf("Редактирование: %d из %d", i+1, total),
-				})
-			}
-			time.Sleep(700 * time.Millisecond)
-			continue
-		}
-
-		req.Header.Set("Authorization", token)
-		req.Header.Set("Content-Type", "application/json")
-
-		resp, err := getHTTPClient().Do(req)
-		if err != nil {
-			sendRes := map[string]interface{}{"success": false, "error": fmt.Sprintf("ошибка запроса: %v", err)}
-			sendError = true
-			sendErrorCount++
-			sendRes["messages"] = id
-			status = append(status, sendRes)
-
-			if user.ID != 0 {
-				progress.Default.Publish(user.ID, progress.Event{
-					Type: "progress", Task: "edit", Current: i + 1, Total: total,
-					Message: fmt.Sprintf("Редактирование: %d из %d", i+1, total),
-				})
-			}
-			time.Sleep(700 * time.Millisecond)
-			continue
-		}
-
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-
-		var sendRes map[string]interface{}
-		if resp.StatusCode != http.StatusOK {
-			var errResp struct {
-				Message string `json:"message"`
-			}
-			_ = json.Unmarshal(body, &errResp)
-			errMsg := errResp.Message
-			if errMsg == "" {
-				errMsg = fmt.Sprintf("Ошибка %d", resp.StatusCode)
-			}
-			sendRes = map[string]interface{}{"success": false, "error": errMsg}
-			sendError = true
-			sendErrorCount++
+			status = append(status, map[string]any{"success": false, "error": err.Error(), "messages": id})
 		} else {
-			sendRes = map[string]interface{}{"success": true, "message": "Отредактировано"}
 			sendSuccess = true
+			status = append(status, map[string]any{"success": true, "message": "Отредактировано", "messages": id})
 		}
-
-		sendRes["messages"] = id
-		status = append(status, sendRes)
 
 		if user.ID != 0 {
 			progress.Default.Publish(user.ID, progress.Event{
@@ -817,38 +775,48 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 				Message: fmt.Sprintf("Редактирование: %d из %d", i+1, total),
 			})
 		}
-		time.Sleep(700 * time.Millisecond)
+		if !sleepOrCancel(r, 700*time.Millisecond) {
+			break
+		}
 	}
 
-	respToClient := map[string]interface{}{}
+	respToClient := map[string]any{}
 	attFlag := 0
 	if len(newTokens) > 0 || len(oldTokens) > 0 {
 		attFlag = 1
 	}
+	dbFailed := false
 
-	if sendSuccess && !sendError {
+	if sendSuccess {
+		if err := database.UpdateUnicMessage(text, attFlag, unicID); err != nil {
+			dbFailed = true
+			slog.Error("failed to update message record", "error", err)
+		}
+		if err := database.NotDeleteOldAttachments(oldTokens, unicID); err != nil {
+			dbFailed = true
+			slog.Error("failed to refresh attachments", "error", err)
+		}
+		if len(newTokens) > 0 {
+			if err := database.AddNewAttachments(newTokens, newNames, newSizes, newTypes, unicID); err != nil {
+				dbFailed = true
+				slog.Error("failed to add new attachments", "error", err)
+			}
+		}
+	}
+
+	if sendSuccess && !sendError && !dbFailed {
 		respToClient["success"] = true
 		respToClient["status"] = status
-		database.UpdateUnicMessage(text, attFlag, unicID)
-		database.NotDeleteOldAttachments(oldTokens, unicID)
-		if len(newTokens) > 0 {
-			database.AddNewAttachments(newTokens, newNames, newSizes, newTypes, unicID)
-		}
 		if user.ID != 0 {
 			progress.Default.Publish(user.ID, progress.Event{
 				Type: "done", Task: "edit", Current: total, Total: total,
 				Message: "Все сообщения отредактированы",
 			})
 		}
-	} else if sendSuccess && sendError {
+	} else if sendSuccess {
 		respToClient["success"] = false
 		respToClient["error"] = fmt.Sprintf("%d сообщений не отредактированы", sendErrorCount)
 		respToClient["status"] = status
-		database.UpdateUnicMessage(text, attFlag, unicID)
-		database.NotDeleteOldAttachments(oldTokens, unicID)
-		if len(newTokens) > 0 {
-			database.AddNewAttachments(newTokens, newNames, newSizes, newTypes, unicID)
-		}
 		if user.ID != 0 {
 			progress.Default.Publish(user.ID, progress.Event{
 				Type: "done", Task: "edit", Current: total, Total: total,
@@ -871,99 +839,46 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 func DeleteMessages(w http.ResponseWriter, r *http.Request) {
+	if maxAPI == nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Клиент MAX не настроен"}, http.StatusInternalServerError)
+		return
+	}
 	var reqBody struct {
 		UnicID int64 `json:"unic_id"`
 	}
-
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
 		return
 	}
 
 	user, _ := auth.UserFromContext(r.Context())
 	unicID := reqBody.UnicID
-
 	if unicID == 0 {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет unic_ID"}, http.StatusBadRequest)
 		return
 	}
 
-	delitMessages := []string{}
-	status := []map[string]interface{}{}
+	deletedMessages := []string{}
+	status := []map[string]any{}
 	sendSuccess := false
 	sendError := false
 
 	messagesIDs, err := database.GetMidFromAllMessages(unicID)
 	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": fmt.Sprintf("Ошибка получения mid: %v", err)}, http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения mid"}, http.StatusInternalServerError)
 		return
 	}
 
-	token := maxBotToken
 	total := len(messagesIDs)
-
 	for i, id := range messagesIDs {
-		url := fmt.Sprintf("%s/messages?message_id=%s", BASE_URL, id)
-
-		req, err := http.NewRequest(http.MethodDelete, url, nil)
-		if err != nil {
-			sendRes := map[string]interface{}{"success": false, "error": fmt.Sprintf("ошибка создания запроса: %v", err)}
+		if err := maxAPI.DeleteMessage(r.Context(), id); err != nil {
 			sendError = true
-			sendRes["messages"] = id
-			status = append(status, sendRes)
-
-			if user.ID != 0 {
-				progress.Default.Publish(user.ID, progress.Event{
-					Type: "progress", Task: "delete", Current: i + 1, Total: total,
-					Message: fmt.Sprintf("Удаление: %d из %d", i+1, total),
-				})
-			}
-			time.Sleep(700 * time.Millisecond)
-			continue
-		}
-
-		req.Header.Set("Authorization", token)
-
-		resp, err := getHTTPClient().Do(req)
-		if err != nil {
-			sendRes := map[string]interface{}{"success": false, "error": fmt.Sprintf("ошибка запроса: %v", err)}
-			sendError = true
-			sendRes["messages"] = id
-			status = append(status, sendRes)
-
-			if user.ID != 0 {
-				progress.Default.Publish(user.ID, progress.Event{
-					Type: "progress", Task: "delete", Current: i + 1, Total: total,
-					Message: fmt.Sprintf("Удаление: %d из %d", i+1, total),
-				})
-			}
-			time.Sleep(700 * time.Millisecond)
-			continue
-		}
-
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-
-		var sendRes map[string]interface{}
-		if resp.StatusCode != http.StatusOK {
-			var errResp struct {
-				Message string `json:"message"`
-			}
-			_ = json.Unmarshal(body, &errResp)
-			errMsg := errResp.Message
-			if errMsg == "" {
-				errMsg = fmt.Sprintf("Ошибка %d", resp.StatusCode)
-			}
-			sendRes = map[string]interface{}{"success": false, "error": errMsg}
-			sendError = true
+			status = append(status, map[string]any{"success": false, "error": err.Error(), "messages": id})
 		} else {
-			sendRes = map[string]interface{}{"success": true, "message": "Удалено"}
 			sendSuccess = true
-			delitMessages = append(delitMessages, id)
+			deletedMessages = append(deletedMessages, id)
+			status = append(status, map[string]any{"success": true, "message": "Удалено", "messages": id})
 		}
-
-		sendRes["messages"] = id
-		status = append(status, sendRes)
 
 		if user.ID != 0 {
 			progress.Default.Publish(user.ID, progress.Event{
@@ -971,25 +886,33 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 				Message: fmt.Sprintf("Удаление: %d из %d", i+1, total),
 			})
 		}
-		time.Sleep(700 * time.Millisecond)
+		if !sleepOrCancel(r, 700*time.Millisecond) {
+			break
+		}
 	}
 
-	respToClient := map[string]interface{}{}
+	respToClient := map[string]any{}
 	if sendSuccess && !sendError {
 		respToClient["success"] = true
 		respToClient["status"] = status
-		database.DeleteMessagesInfByUnicID(unicID)
+		if _, err := database.DeleteMessagesInfByUnicID(unicID); err != nil {
+			slog.Error("failed to delete message records", "error", err)
+			respToClient["success"] = false
+			respToClient["error"] = "Сообщения удалены, но история не очищена"
+		}
 		if user.ID != 0 {
 			progress.Default.Publish(user.ID, progress.Event{
 				Type: "done", Task: "delete", Current: total, Total: total,
 				Message: "Все сообщения удалены",
 			})
 		}
-	} else if sendSuccess && sendError {
+	} else if sendSuccess {
 		respToClient["success"] = false
-		respToClient["error"] = fmt.Sprintf("%d сообщений не удалено", len(messagesIDs)-len(delitMessages))
+		respToClient["error"] = fmt.Sprintf("%d сообщений не удалено", len(messagesIDs)-len(deletedMessages))
 		respToClient["status"] = status
-		database.DeleteAllMessages(unicID, delitMessages)
+		if _, err := database.DeleteAllMessages(unicID, deletedMessages); err != nil {
+			slog.Error("failed to delete message links", "error", err)
+		}
 		if user.ID != 0 {
 			progress.Default.Publish(user.ID, progress.Event{
 				Type: "done", Task: "delete", Current: total, Total: total,
@@ -1061,23 +984,23 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 
 	if reqBody.ChatID == "" || reqBody.Street == "" || reqBody.Address == "" || reqBody.House == "" || reqBody.Uk == "" {
 		util.WriteJSON(w, map[string]any{"success": false, "add": false, "error": "Не хватает всех даных"}, http.StatusBadRequest)
-	} else {
-		chatid_in_db, err := database.LookForChatID(reqBody.ChatID)
-		if err != nil {
-			util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка поиска в Chats: %v", err)}, http.StatusBadRequest)
-			return
-		}
-
-		if chatid_in_db {
-			util.WriteJSON(w, map[string]any{"success": true, "add": false}, http.StatusOK)
-		} else {
-			if err := database.AddChat(reqBody.ChatID, reqBody.Address, reqBody.Street, reqBody.House, reqBody.Uk); err != nil {
-				util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка поиска в Chats: %v", err)}, http.StatusBadRequest)
-			} else {
-				util.WriteJSON(w, map[string]any{"success": true, "add": true}, http.StatusOK)
-			}
-		}
+		return
 	}
+
+	chatIDInDB, err := database.LookForChatID(reqBody.ChatID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка поиска в Chats: %v", err)}, http.StatusBadRequest)
+		return
+	}
+	if chatIDInDB {
+		util.WriteJSON(w, map[string]any{"success": true, "add": false}, http.StatusOK)
+		return
+	}
+	if err := database.AddChat(reqBody.ChatID, reqBody.Address, reqBody.Street, reqBody.House, reqBody.Uk); err != nil {
+		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка добавления в Chats: %v", err)}, http.StatusBadRequest)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "add": true}, http.StatusOK)
 }
 
 func DeleteChatToDb(w http.ResponseWriter, r *http.Request) {
@@ -1162,69 +1085,4 @@ func EditChatToDb(w http.ResponseWriter, r *http.Request) {
 			"error":   "ID чата не найден",
 		}, http.StatusOK)
 	}
-}
-
-// ChangePassword — обработчик смены пароля.
-func ChangePassword(w http.ResponseWriter, r *http.Request) {
-	user, ok := auth.UserFromContext(r.Context())
-	if !ok {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
-		return
-	}
-
-	var reqBody struct {
-		OldPassword string `json:"old_password"`
-		NewPassword string `json:"new_password"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка чтения данных"}, http.StatusBadRequest)
-		return
-	}
-
-	if reqBody.OldPassword == "" || reqBody.NewPassword == "" {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Заполните все поля"}, http.StatusBadRequest)
-		return
-	}
-
-	// 1. Получаем текущий хеш из БД
-	db := database.GetDB()
-	var currentHash string
-	if len(reqBody.NewPassword) < 8 {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Новый пароль должен быть не короче 8 символов"}, http.StatusBadRequest)
-		return
-	}
-	if reqBody.OldPassword == reqBody.NewPassword {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Новый пароль должен отличаться от текущего"}, http.StatusBadRequest)
-		return
-	}
-	err := db.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, user.ID).Scan(&currentHash)
-	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка базы данных"}, http.StatusInternalServerError)
-		return
-	}
-
-	// 2. Сверяем старый пароль
-	if err := bcrypt.CompareHashAndPassword([]byte(currentHash), []byte(reqBody.OldPassword)); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Неверный текущий пароль"}, http.StatusBadRequest)
-		return
-	}
-
-	// 3. Хешируем и сохраняем новый
-	newHash, err := bcrypt.GenerateFromPassword([]byte(reqBody.NewPassword), bcrypt.DefaultCost)
-	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка шифрования"}, http.StatusInternalServerError)
-		return
-	}
-
-	currentToken := ""
-	if cookie, err := r.Cookie("session_token"); err == nil {
-		currentToken = cookie.Value
-	}
-	if err := database.UpdateUserPassword(user.ID, string(newHash), currentToken); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка сохранения в БД"}, http.StatusInternalServerError)
-		return
-	}
-
-	util.WriteJSON(w, map[string]any{"success": true, "message": "Пароль успешно изменен"}, http.StatusOK)
 }

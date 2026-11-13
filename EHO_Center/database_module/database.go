@@ -35,12 +35,43 @@ type Config struct {
 // ScheduledMessage — запланированная рассылка.
 type ScheduledMessage struct {
 	ID          int64  `json:"id"`
-	UserID      int64  `json:"user_id"` // <-- ДОБАВИЛИ
+	UserID      int64  `json:"user_id"`
 	ScheduledAt string `json:"scheduled_at"`
 	Payload     string `json:"payload"`
 	Status      string `json:"status"`
 	CreatedAt   string `json:"created_at"`
 	SentAt      string `json:"sent_at,omitempty"`
+	BroadcastID int64  `json:"broadcast_id,omitempty"`
+	StartedAt   string `json:"started_at,omitempty"`
+}
+
+// Broadcast — задание очереди рассылки.
+type Broadcast struct {
+	ID          int64  `json:"id"`
+	UserID      int64  `json:"user_id"`
+	Kind        string `json:"kind"`
+	Payload     string `json:"payload"`
+	Status      string `json:"status"`
+	Total       int    `json:"total"`
+	Sent        int    `json:"sent"`
+	Failed      int    `json:"failed"`
+	ScheduledID int64  `json:"scheduled_id,omitempty"`
+	HistoryID   int64  `json:"history_id,omitempty"`
+	CreatedAt   string `json:"created_at"`
+	StartedAt   string `json:"started_at,omitempty"`
+	FinishedAt  string `json:"finished_at,omitempty"`
+}
+
+// BroadcastTarget — результат отправки в конкретный чат.
+type BroadcastTarget struct {
+	ID          int64  `json:"id"`
+	BroadcastID int64  `json:"broadcast_id"`
+	ChatID      string `json:"chat_id"`
+	Status      string `json:"status"`
+	Mid         string `json:"mid,omitempty"`
+	Error       string `json:"error,omitempty"`
+	Attempts    int    `json:"attempts"`
+	UpdatedAt   string `json:"updated_at,omitempty"`
 }
 
 type Chat struct {
@@ -101,7 +132,9 @@ var schema = []string{
 		name TEXT NOT NULL,
 		size INTEGER NOT NULL,
 		token TEXT NOT NULL,
-		type TEXT NOT NULL
+		type TEXT NOT NULL,
+		hash TEXT NOT NULL DEFAULT '',
+		created_at TEXT NOT NULL DEFAULT ''
 	)`,
 	`CREATE TABLE IF NOT EXISTS attachments(
 		name TEXT NOT NULL,
@@ -128,12 +161,40 @@ var schema = []string{
 	)`,
 	`CREATE TABLE IF NOT EXISTS scheduled_messages(
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		user_id INTEGER, -- <-- ДОБАВИЛИ ЭТО
+		user_id INTEGER,
 		scheduled_at TEXT NOT NULL,
 		payload TEXT NOT NULL,
 		status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sending','sent','error')),
 		created_at TEXT NOT NULL,
-		sent_at TEXT
+		sent_at TEXT,
+		broadcast_id INTEGER,
+		started_at TEXT
+	)`,
+	`CREATE TABLE IF NOT EXISTS broadcasts(
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		user_id INTEGER NOT NULL,
+		kind TEXT NOT NULL DEFAULT 'send',
+		payload TEXT NOT NULL,
+		status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','completed','partial','failed','cancelled')),
+		total INTEGER NOT NULL DEFAULT 0,
+		sent INTEGER NOT NULL DEFAULT 0,
+		failed INTEGER NOT NULL DEFAULT 0,
+		scheduled_id INTEGER,
+		history_id INTEGER,
+		created_at TEXT NOT NULL,
+		started_at TEXT,
+		finished_at TEXT
+	)`,
+	`CREATE TABLE IF NOT EXISTS broadcast_targets(
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		broadcast_id INTEGER NOT NULL,
+		chat_id TEXT NOT NULL,
+		status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','error','cancelled')),
+		mid TEXT NOT NULL DEFAULT '',
+		error TEXT NOT NULL DEFAULT '',
+		attempts INTEGER NOT NULL DEFAULT 0,
+		updated_at TEXT NOT NULL DEFAULT '',
+		FOREIGN KEY (broadcast_id) REFERENCES broadcasts(id) ON DELETE CASCADE
 	)`,
 }
 
@@ -189,7 +250,7 @@ func Open(cfg Config) (*DB, error) {
 	return &DB{DB: sqlDB, path: cfg.Path}, nil
 }
 
-// applySchema создаёт все таблицы в одной транзакции.
+// applySchema создаёт все таблицы и применяет лёгкие миграции в одной транзакции.
 func applySchema(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
@@ -203,36 +264,116 @@ func applySchema(db *sql.DB) error {
 		}
 	}
 
-	rows, err := tx.Query(`PRAGMA table_info(users)`)
-	if err != nil {
-		return fmt.Errorf("storage: inspect users schema: %w", err)
+	migrations := []struct {
+		table  string
+		column string
+		ddl    string
+	}{
+		{"users", "must_change_password", `ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`},
+		{"temp_storage", "hash", `ALTER TABLE temp_storage ADD COLUMN hash TEXT NOT NULL DEFAULT ''`},
+		{"temp_storage", "created_at", `ALTER TABLE temp_storage ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`},
+		{"scheduled_messages", "broadcast_id", `ALTER TABLE scheduled_messages ADD COLUMN broadcast_id INTEGER`},
+		{"scheduled_messages", "started_at", `ALTER TABLE scheduled_messages ADD COLUMN started_at TEXT`},
 	}
-	hasMustChangePassword := false
+	for _, migration := range migrations {
+		exists, err := columnExists(tx, migration.table, migration.column)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := tx.Exec(migration.ddl); err != nil {
+				return fmt.Errorf("storage: migrate %s.%s: %w", migration.table, migration.column, err)
+			}
+		}
+	}
+
+	indexes := []string{
+		`CREATE INDEX IF NOT EXISTS idx_broadcasts_status ON broadcasts(status, created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_broadcast_targets_broadcast ON broadcast_targets(broadcast_id, status)`,
+		`CREATE INDEX IF NOT EXISTS idx_scheduled_status_time ON scheduled_messages(status, scheduled_at)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_temp_storage_hash ON temp_storage(hash) WHERE hash <> ''`,
+	}
+	for _, stmt := range indexes {
+		if _, err := tx.Exec(stmt); err != nil {
+			return fmt.Errorf("storage: create index: %w", err)
+		}
+	}
+
+	if err := migrateScheduledToUTC(tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(
+		`UPDATE temp_storage SET created_at = ? WHERE created_at = ''`,
+		time.Now().UTC().Format(time.RFC3339)); err != nil {
+		return fmt.Errorf("storage: backfill temp_storage.created_at: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: commit: %w", err)
+	}
+	return nil
+}
+
+func columnExists(tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.Query(`PRAGMA table_info(` + table + `)`)
+	if err != nil {
+		return false, fmt.Errorf("storage: inspect %s schema: %w", table, err)
+	}
+	defer rows.Close()
+
 	for rows.Next() {
 		var cid, notNull, primaryKey int
 		var name, columnType string
 		var defaultValue sql.NullString
 		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
-			rows.Close()
-			return fmt.Errorf("storage: inspect users schema: %w", err)
+			return false, fmt.Errorf("storage: inspect %s schema: %w", table, err)
 		}
-		if name == "must_change_password" {
-			hasMustChangePassword = true
+		if name == column {
+			return true, nil
 		}
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
-		return fmt.Errorf("storage: inspect users schema: %w", err)
+		return false, fmt.Errorf("storage: inspect %s schema: %w", table, err)
 	}
-	rows.Close()
-	if !hasMustChangePassword {
-		if _, err := tx.Exec(`ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`); err != nil {
-			return fmt.Errorf("storage: migrate users.must_change_password: %w", err)
-		}
+	return false, nil
+}
+
+// migrateScheduledToUTC переводит старые локальные значения scheduled_at
+// в RFC3339 UTC. Новые записи сразу пишутся в UTC.
+func migrateScheduledToUTC(tx *sql.Tx) error {
+	rows, err := tx.Query(`SELECT id, scheduled_at FROM scheduled_messages WHERE scheduled_at NOT LIKE '%T%'`)
+	if err != nil {
+		return fmt.Errorf("storage: inspect scheduled timestamps: %w", err)
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("storage: commit: %w", err)
+	type legacy struct {
+		id    int64
+		value string
+	}
+	var pending []legacy
+	for rows.Next() {
+		var item legacy
+		if err := rows.Scan(&item.id, &item.value); err != nil {
+			rows.Close()
+			return fmt.Errorf("storage: inspect scheduled timestamps: %w", err)
+		}
+		pending = append(pending, item)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("storage: inspect scheduled timestamps: %w", err)
+	}
+	rows.Close()
+
+	for _, item := range pending {
+		parsed, err := time.ParseInLocation("2006-01-02 15:04:05", item.value, time.Local)
+		if err != nil {
+			continue
+		}
+		if _, err := tx.Exec(`UPDATE scheduled_messages SET scheduled_at = ? WHERE id = ?`,
+			parsed.UTC().Format(time.RFC3339), item.id); err != nil {
+			return fmt.Errorf("storage: migrate scheduled timestamp: %w", err)
+		}
 	}
 	return nil
 }
@@ -694,15 +835,94 @@ func DeleteAllMessages(unicID int64, delitMessages []string) (int64, error) {
 
 //=================TEMP STOREGE===================
 
-func AddTempStorage(name string, size int64, token, typeStr string) error {
+func AddTempStorage(name string, size int64, token, typeStr, hash string) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {
 		return fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
 	}
 	_, err := d.Exec(
-		`INSERT INTO temp_storage(name, size, token, type) VALUES(?, ?, ?, ?)`,
-		name, size, token, typeStr)
+		`INSERT INTO temp_storage(name, size, token, type, hash, created_at) VALUES(?, ?, ?, ?, ?, ?)`,
+		name, size, token, typeStr, hash, time.Now().UTC().Format(time.RFC3339))
 	return err
+}
+
+// GetTokenByHash возвращает токен ранее загруженного файла по SHA-256.
+func GetTokenByHash(hash string) (string, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return "", fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
+	}
+	var token string
+	err := d.QueryRow(`SELECT token FROM temp_storage WHERE hash = ? LIMIT 1`, hash).Scan(&token)
+	return token, err
+}
+
+// GetTokensByHashes возвращает токены в порядке переданных hash-значений.
+func GetTokensByHashes(hashes []string) ([]string, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
+	}
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	hashesJSON, err := json.Marshal(hashes)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.Query(
+		`SELECT t.token
+		 FROM json_each(?) h
+		 JOIN temp_storage t ON t.hash = h.value
+		 ORDER BY h.key`, string(hashesJSON))
+	if err != nil {
+		return nil, fmt.Errorf("ошибка при получении токенов по hash: %w", err)
+	}
+	defer rows.Close()
+
+	var tokens []string
+	for rows.Next() {
+		var token string
+		if err := rows.Scan(&token); err != nil {
+			return nil, err
+		}
+		tokens = append(tokens, token)
+	}
+	return tokens, rows.Err()
+}
+
+// CleanTempFilesByHash удаляет из temp_storage записи по SHA-256.
+func CleanTempFilesByHash(hashes []string) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: соединение не инициализировано")
+	}
+	if len(hashes) == 0 {
+		return nil
+	}
+	hashesJSON, err := json.Marshal(hashes)
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(
+		`DELETE FROM temp_storage WHERE hash IN (SELECT value FROM json_each(?))`,
+		string(hashesJSON))
+	return err
+}
+
+// CleanOldTempFiles удаляет записи temp_storage старше cutoff.
+func CleanOldTempFiles(cutoff time.Time) (int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database: соединение не инициализировано")
+	}
+	res, err := d.Exec(
+		`DELETE FROM temp_storage WHERE created_at <> '' AND created_at < ?`,
+		cutoff.UTC().Format(time.RFC3339))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 func GetTokensFromTempStorage(names []string, sizes []int64, types []string) ([]string, error) {
@@ -840,7 +1060,10 @@ func AddNewAttachments(tokens []string, names []string, sizes []int64, types []s
 	}
 	defer tx.Rollback()
 
-	for i, _ := range tokens {
+	for i := range tokens {
+		if i >= len(names) || i >= len(sizes) || i >= len(types) {
+			break
+		}
 		if _, err := tx.Exec(
 			`INSERT INTO attachments(name, size, token, type, unic_id, date) VALUES(?, ?, ?, ?, ?, ?)`,
 			names[i], sizes[i], tokens[i], types[i], unicID, date); err != nil {
@@ -853,48 +1076,128 @@ func AddNewAttachments(tokens []string, names []string, sizes []int64, types []s
 // ============================ SCHEDULED ============================
 
 // AddScheduledMessage сохраняет новую запланированную рассылку.
+// scheduledAt должен быть в RFC3339 UTC.
 func AddScheduledMessage(userID int64, scheduledAt, payload string) (int64, error) {
 	d := defaultDB
 	if d == nil || d.DB == nil {
 		return 0, fmt.Errorf("database: соединение не инициализировано")
 	}
 
-	today := time.Now().Format("2006-01-02 15:04:05")
+	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := d.Exec(
 		`INSERT INTO scheduled_messages(user_id, scheduled_at, payload, status, created_at) VALUES(?, ?, ?, 'pending', ?)`,
-		userID, scheduledAt, payload, today)
+		userID, scheduledAt, payload, now)
 	if err != nil {
 		return 0, err
 	}
 	return res.LastInsertId()
 }
 
-// GetDueScheduledMessages возвращает все pending-задачи, время которых уже наступило.
-func GetDueScheduledMessages() ([]ScheduledMessage, error) {
+// ClaimDueScheduledMessages атомарно помечает созревшие задачи как sending.
+func ClaimDueScheduledMessages(now time.Time, limit int) ([]ScheduledMessage, error) {
 	d := defaultDB
 	if d == nil || d.DB == nil {
 		return nil, fmt.Errorf("database: соединение не инициализировано")
 	}
+	if limit <= 0 {
+		limit = 100
+	}
 
-	rows, err := d.Query(
-		`SELECT id, user_id, scheduled_at, payload, status, created_at, COALESCE(sent_at, '')
-		 FROM scheduled_messages
-		 WHERE status = 'pending' AND scheduled_at <= datetime('now','localtime')
-		 ORDER BY scheduled_at ASC`)
+	tx, err := d.Begin()
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
+	defer tx.Rollback()
 
-	var result []ScheduledMessage
+	rows, err := tx.Query(
+		`SELECT id, user_id, scheduled_at, payload, status, created_at,
+		        COALESCE(sent_at, ''), COALESCE(broadcast_id, 0), COALESCE(started_at, '')
+		 FROM scheduled_messages
+		 WHERE status = 'pending' AND scheduled_at <= ?
+		 ORDER BY scheduled_at ASC
+		 LIMIT ?`, now.UTC().Format(time.RFC3339), limit)
+	if err != nil {
+		return nil, err
+	}
+
+	var candidates []ScheduledMessage
 	for rows.Next() {
 		var m ScheduledMessage
-		if err := rows.Scan(&m.ID, &m.UserID, &m.ScheduledAt, &m.Payload, &m.Status, &m.CreatedAt, &m.SentAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.UserID, &m.ScheduledAt, &m.Payload, &m.Status,
+			&m.CreatedAt, &m.SentAt, &m.BroadcastID, &m.StartedAt); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		result = append(result, m)
+		candidates = append(candidates, m)
 	}
-	return result, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	startedAt := now.UTC().Format(time.RFC3339)
+	var claimed []ScheduledMessage
+	for _, m := range candidates {
+		res, err := tx.Exec(
+			`UPDATE scheduled_messages SET status = 'sending', started_at = ? WHERE id = ? AND status = 'pending'`,
+			startedAt, m.ID)
+		if err != nil {
+			return nil, err
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			m.Status = "sending"
+			m.StartedAt = startedAt
+			claimed = append(claimed, m)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return claimed, nil
+}
+
+// RecoverScheduledMessages чинит строки, застрявшие в sending после
+// предыдущего запуска процесса. Если связанная рассылка уже завершена,
+// статус синхронизируется с её результатом; если рассылки нет — задача
+// возвращается в pending. Активные рассылки не трогаем: очередь сама
+// выставит итоговый статус.
+func RecoverScheduledMessages(now time.Time) (int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database: соединение не инициализировано")
+	}
+
+	// Синхронизируем задачи, чья рассылка уже завершилась.
+	if _, err := d.Exec(
+		`UPDATE scheduled_messages
+		 SET status = CASE WHEN (SELECT b.status FROM broadcasts b WHERE b.id = scheduled_messages.broadcast_id) = 'completed'
+		                   THEN 'sent' ELSE 'error' END,
+		     sent_at = CASE WHEN (SELECT b.status FROM broadcasts b WHERE b.id = scheduled_messages.broadcast_id) = 'completed'
+		                    THEN ? ELSE sent_at END,
+		     started_at = CASE WHEN (SELECT b.status FROM broadcasts b WHERE b.id = scheduled_messages.broadcast_id) = 'completed'
+		                       THEN started_at ELSE NULL END
+		 WHERE status = 'sending'
+		   AND broadcast_id IS NOT NULL AND broadcast_id <> 0
+		   AND EXISTS (
+		       SELECT 1 FROM broadcasts b
+		       WHERE b.id = scheduled_messages.broadcast_id
+		         AND b.status NOT IN ('pending','running')
+		   )`, now.UTC().Format(time.RFC3339)); err != nil {
+		return 0, fmt.Errorf("database: reconcile scheduled messages: %w", err)
+	}
+
+	// Задачи без связанной рассылки безопасно вернуть в очередь.
+	res, err := d.Exec(
+		`UPDATE scheduled_messages SET status = 'pending', started_at = NULL
+		 WHERE status = 'sending'
+		   AND (broadcast_id IS NULL OR broadcast_id = 0
+		        OR NOT EXISTS (SELECT 1 FROM broadcasts b WHERE b.id = scheduled_messages.broadcast_id))`)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // GetScheduledMessages возвращает все запланированные рассылки (для UI).
@@ -905,7 +1208,8 @@ func GetScheduledMessages(userID int64) ([]ScheduledMessage, error) {
 	}
 
 	rows, err := d.Query(
-		`SELECT id, user_id, scheduled_at, payload, status, created_at, COALESCE(sent_at, '')
+		`SELECT id, user_id, scheduled_at, payload, status, created_at,
+		        COALESCE(sent_at, ''), COALESCE(broadcast_id, 0), COALESCE(started_at, '')
 		 FROM scheduled_messages WHERE user_id = ?
 		 ORDER BY scheduled_at ASC`, userID)
 	if err != nil {
@@ -916,7 +1220,8 @@ func GetScheduledMessages(userID int64) ([]ScheduledMessage, error) {
 	var result []ScheduledMessage
 	for rows.Next() {
 		var m ScheduledMessage
-		if err := rows.Scan(&m.ID, &m.UserID, &m.ScheduledAt, &m.Payload, &m.Status, &m.CreatedAt, &m.SentAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.UserID, &m.ScheduledAt, &m.Payload, &m.Status,
+			&m.CreatedAt, &m.SentAt, &m.BroadcastID, &m.StartedAt); err != nil {
 			return nil, err
 		}
 		result = append(result, m)
@@ -936,11 +1241,21 @@ func MarkScheduledStatus(id int64, status string) error {
 
 	if status == "sent" {
 		_, err := d.Exec(
-			`UPDATE scheduled_messages SET status = ?, sent_at = datetime('now','localtime') WHERE id = ?`,
-			status, id)
+			`UPDATE scheduled_messages SET status = ?, sent_at = ? WHERE id = ?`,
+			status, time.Now().UTC().Format(time.RFC3339), id)
 		return err
 	}
-	_, err := d.Exec(`UPDATE scheduled_messages SET status = ? WHERE id = ?`, status, id)
+	_, err := d.Exec(`UPDATE scheduled_messages SET status = ?, started_at = NULL WHERE id = ?`, status, id)
+	return err
+}
+
+// SetScheduledBroadcast связывает задачу расписания с заданием очереди.
+func SetScheduledBroadcast(id, broadcastID int64) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: соединение не инициализировано")
+	}
+	_, err := d.Exec(`UPDATE scheduled_messages SET broadcast_id = ? WHERE id = ?`, broadcastID, id)
 	return err
 }
 
@@ -957,6 +1272,350 @@ func DeleteScheduledMessage(id, userID int64) (int64, error) {
 		return 0, err
 	}
 	return res.RowsAffected()
+}
+
+// ============================ BROADCAST QUEUE ============================
+
+// CreateBroadcast создаёт задание и список адресатов в одной транзакции.
+func CreateBroadcast(userID int64, kind, payload string, chatIDs []string, scheduledID int64) (int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database: соединение не инициализировано")
+	}
+	if len(chatIDs) == 0 {
+		return 0, errors.New("broadcast: пустой список чатов")
+	}
+
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := tx.Exec(
+		`INSERT INTO broadcasts(user_id, kind, payload, status, total, scheduled_id, created_at)
+		 VALUES(?, ?, ?, 'pending', ?, NULLIF(?, 0), ?)`,
+		userID, kind, payload, len(chatIDs), scheduledID, now)
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+
+	for _, chatID := range chatIDs {
+		if _, err := tx.Exec(
+			`INSERT INTO broadcast_targets(broadcast_id, chat_id, status, updated_at) VALUES(?, ?, 'pending', ?)`,
+			id, chatID, now); err != nil {
+			return 0, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+func scanBroadcast(scanner interface{ Scan(...any) error }) (*Broadcast, error) {
+	var b Broadcast
+	err := scanner.Scan(&b.ID, &b.UserID, &b.Kind, &b.Payload, &b.Status, &b.Total,
+		&b.Sent, &b.Failed, &b.ScheduledID, &b.HistoryID, &b.CreatedAt, &b.StartedAt, &b.FinishedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &b, nil
+}
+
+const broadcastColumns = `id, user_id, kind, payload, status, total, sent, failed,
+	COALESCE(scheduled_id, 0), COALESCE(history_id, 0), created_at,
+	COALESCE(started_at, ''), COALESCE(finished_at, '')`
+
+// GetBroadcast возвращает задание по id.
+func GetBroadcast(id int64) (*Broadcast, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: соединение не инициализировано")
+	}
+	return scanBroadcast(d.QueryRow(`SELECT `+broadcastColumns+` FROM broadcasts WHERE id = ?`, id))
+}
+
+// GetBroadcastForUser возвращает задание, только если оно принадлежит пользователю.
+func GetBroadcastForUser(id, userID int64) (*Broadcast, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: соединение не инициализировано")
+	}
+	return scanBroadcast(d.QueryRow(
+		`SELECT `+broadcastColumns+` FROM broadcasts WHERE id = ? AND user_id = ?`, id, userID))
+}
+
+// GetPendingTargets возвращает адресатов, ожидающих отправки.
+func GetPendingTargets(broadcastID int64) ([]BroadcastTarget, error) {
+	return getTargets(broadcastID, `status = 'pending'`)
+}
+
+// GetBroadcastTargets возвращает всех адресатов задания.
+func GetBroadcastTargets(broadcastID int64) ([]BroadcastTarget, error) {
+	return getTargets(broadcastID, `1 = 1`)
+}
+
+func getTargets(broadcastID int64, condition string) ([]BroadcastTarget, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: соединение не инициализировано")
+	}
+	rows, err := d.Query(
+		`SELECT id, broadcast_id, chat_id, status, mid, error, attempts, updated_at
+		 FROM broadcast_targets WHERE broadcast_id = ? AND `+condition+` ORDER BY id`,
+		broadcastID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var targets []BroadcastTarget
+	for rows.Next() {
+		var t BroadcastTarget
+		if err := rows.Scan(&t.ID, &t.BroadcastID, &t.ChatID, &t.Status, &t.Mid,
+			&t.Error, &t.Attempts, &t.UpdatedAt); err != nil {
+			return nil, err
+		}
+		targets = append(targets, t)
+	}
+	return targets, rows.Err()
+}
+
+// MarkBroadcastRunning переводит задание из pending в running.
+func MarkBroadcastRunning(id int64) (bool, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return false, fmt.Errorf("database: соединение не инициализировано")
+	}
+	res, err := d.Exec(
+		`UPDATE broadcasts SET status = 'running', started_at = ?
+		 WHERE id = ? AND status = 'pending'`,
+		time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return false, err
+	}
+	affected, _ := res.RowsAffected()
+	return affected > 0, nil
+}
+
+// UpdateBroadcastTarget сохраняет результат отправки в конкретный чат.
+func UpdateBroadcastTarget(targetID int64, status, mid, errMessage string, attempts int) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: соединение не инициализировано")
+	}
+	_, err := d.Exec(
+		`UPDATE broadcast_targets SET status = ?, mid = ?, error = ?, attempts = ?, updated_at = ?
+		 WHERE id = ?`,
+		status, mid, errMessage, attempts, time.Now().UTC().Format(time.RFC3339), targetID)
+	return err
+}
+
+// FinalizeBroadcast фиксирует итоговый статус и пересчитывает счётчики.
+func FinalizeBroadcast(id int64, status string) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: соединение не инициализировано")
+	}
+	_, err := d.Exec(
+		`UPDATE broadcasts SET
+			status = ?,
+			sent = (SELECT COUNT(*) FROM broadcast_targets WHERE broadcast_id = ? AND status = 'sent'),
+			failed = (SELECT COUNT(*) FROM broadcast_targets WHERE broadcast_id = ? AND status = 'error'),
+			finished_at = ?
+		 WHERE id = ?`,
+		status, id, id, time.Now().UTC().Format(time.RFC3339), id)
+	return err
+}
+
+// SetBroadcastHistory связывает задание с записью истории сообщений.
+func SetBroadcastHistory(id, unicID int64) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: соединение не инициализировано")
+	}
+	_, err := d.Exec(`UPDATE broadcasts SET history_id = ? WHERE id = ?`, unicID, id)
+	return err
+}
+
+// CancelBroadcast отменяет задание владельца и помечает неотправленные цели.
+func CancelBroadcast(id, userID int64) (bool, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return false, fmt.Errorf("database: соединение не инициализировано")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(
+		`UPDATE broadcasts SET status = 'cancelled', finished_at = ?
+		 WHERE id = ? AND user_id = ? AND status IN ('pending','running')`,
+		time.Now().UTC().Format(time.RFC3339), id, userID)
+	if err != nil {
+		return false, err
+	}
+	affected, _ := res.RowsAffected()
+	if affected == 0 {
+		return false, nil
+	}
+	if _, err := tx.Exec(
+		`UPDATE broadcast_targets SET status = 'cancelled', updated_at = ?
+		 WHERE broadcast_id = ? AND status = 'pending'`,
+		time.Now().UTC().Format(time.RFC3339), id); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ErrBroadcastActive возвращается, когда задание ещё выполняется.
+var ErrBroadcastActive = errors.New("broadcast is still running")
+
+// RetryFailedBroadcast возвращает ошибочные цели в pending и перезапускает задание.
+func RetryFailedBroadcast(id, userID int64) (int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database: соединение не инициализировано")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var owner int64
+	var status string
+	if err := tx.QueryRow(`SELECT user_id, status FROM broadcasts WHERE id = ?`, id).Scan(&owner, &status); err != nil {
+		return 0, err
+	}
+	if owner != userID {
+		return 0, sql.ErrNoRows
+	}
+	if status != "partial" && status != "failed" && status != "completed" && status != "cancelled" {
+		return 0, ErrBroadcastActive
+	}
+
+	res, err := tx.Exec(
+		`UPDATE broadcast_targets SET status = 'pending', error = '', updated_at = ?
+		 WHERE broadcast_id = ? AND status = 'error'`,
+		time.Now().UTC().Format(time.RFC3339), id)
+	if err != nil {
+		return 0, err
+	}
+	count, _ := res.RowsAffected()
+	if count == 0 {
+		return 0, nil
+	}
+	if _, err := tx.Exec(
+		`UPDATE broadcasts SET status = 'pending', finished_at = NULL WHERE id = ?`, id); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// GetPendingBroadcasts возвращает задания, поставленные в очередь, но ещё
+// не запущенные. Используется для восстановления после перезапуска.
+func GetPendingBroadcasts() ([]int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: соединение не инициализировано")
+	}
+	rows, err := d.Query(`SELECT id FROM broadcasts WHERE status = 'pending' ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// RecoverRunningBroadcasts возвращает все задания, оставшиеся в running
+// после предыдущего запуска процесса, обратно в pending. При старте
+// процесса других исполнителей нет, поэтому ждать таймаут не нужно.
+func RecoverRunningBroadcasts(now time.Time) ([]int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: соединение не инициализировано")
+	}
+
+	rows, err := d.Query(
+		`SELECT id FROM broadcasts
+		 WHERE status = 'running' AND started_at IS NOT NULL AND started_at <> '' AND started_at < ?`,
+		now.UTC().Format(time.RFC3339))
+	if err != nil {
+		return nil, err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if _, err := d.Exec(
+		`UPDATE broadcasts SET status = 'pending', started_at = NULL
+		 WHERE status = 'running' AND started_at IS NOT NULL AND started_at <> '' AND started_at < ?`,
+		now.UTC().Format(time.RFC3339)); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// AppendMidsToUnic добавляет mid к существующей записи истории.
+func AppendMidsToUnic(unicID int64, mids []string) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: соединение не инициализировано")
+	}
+	if len(mids) == 0 {
+		return nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, mid := range mids {
+		if _, err := tx.Exec(
+			`INSERT INTO all_messages(unic_id, self_id) VALUES(?, ?)`, unicID, mid); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // UpdateUserPassword обновляет хеш пароля пользователя по его ID.

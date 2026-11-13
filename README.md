@@ -22,6 +22,19 @@ Use `EHO_Center` instead for the frontend copy. Both copies read `DB_PATH` and r
 
 The root `.env.example` contains placeholders. Both copies require `MAX_BOT_TOKEN` and `DB_PASSWORD`; the other settings have validated defaults. `ADMIN_USERNAME` defaults to `admin`. If `ADMIN_PASSWORD` is unset or left as `CHANGE_ME`, startup creates a random password in the ignored local file `.admin-bootstrap-password` and requires changing it before using other APIs. Read that file locally and delete it after changing the password. Do not commit or share `.env` files.
 
+## Broadcast queue and reliability
+
+Both copies use the same delivery pipeline:
+
+- `POST /api/send-message` stores the broadcast and its per-chat targets in the encrypted database and returns `{ "success": true, "id": <broadcast id>, "count": <chats> }` immediately. Messages are then sent by a background worker pool sized by `SEND_CONCURRENCY`.
+- `POST /api/schedule-message` validates the local date/time, stores it in UTC (`RFC3339`), and queues the broadcast when the scheduler claims it. The scheduler runs every `SCHEDULER_INTERVAL`, recovers jobs stuck in `sending`/`running`, and never sends messages itself.
+- `POST /api/broadcast/cancel` stops an active broadcast, `POST /api/broadcast/retry` re-queues only targets that failed, and `POST /api/broadcast/status` returns the broadcast with its per-chat results. All three accept `{ "id": <broadcast id> }` and enforce ownership.
+- Progress is pushed over `/api/events` (SSE) with `id`, `current`, `total`, `failed`, and `status`; the frontend shows «Отменить» and «Повторить ошибки» buttons for the active broadcast.
+- MAX API calls go through one `internal/maxapi` client with request timeouts, retries with exponential backoff and jitter for `429/500/502/503/504`, `Retry-After` support, and `context.Context` cancellation.
+- Uploads are streamed to a temporary file, hashed with SHA-256, deduplicated through `temp_storage.hash`, checked against per-type limits and content sniffing, then streamed to MAX. Stale temporary uploads expire after 7 days; upload responses include the `hash`, which clients send back in `hashes` when creating a broadcast.
+
+The HTTP server uses read-header, read, write, and idle timeouts and shuts down gracefully on `SIGINT`/`SIGTERM`: the listener closes first, then the broadcast queue and database. Scheduled times are stored in UTC and rendered in the browser's local time.
+
 ## Database and backups
 
 The database is stored at `DB_PATH` (default `db/eho.db`). Git ignores `db/` and `*.db`. Stop the application before copying the database to a protected backup location. Store the SQLCipher password separately in a secrets manager; an encrypted database backup cannot be restored without it.
