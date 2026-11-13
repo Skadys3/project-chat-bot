@@ -18,6 +18,7 @@ import (
 	"EHO_Center/handlers"
 	"EHO_Center/internal/config"
 	"EHO_Center/internal/logging"
+	"EHO_Center/internal/security"
 	"EHO_Center/scheduler"
 )
 
@@ -71,6 +72,7 @@ func main() {
 		os.Exit(1)
 	}
 	auth.ConfigureSession(cfg.SessionTTL, cfg.CookieSecure)
+	security.Configure(cfg.CookieSecure)
 	handlers.ConfigureRuntime(cfg.MaxBotToken, cfg.MaxUploadMB)
 
 	staticFS, err := fs.Sub(staticFiles, "static")
@@ -97,6 +99,7 @@ func main() {
 	}
 
 	go scheduler.Start(cfg.SchedulerInterval, cfg.SendConcurrency)
+	auth.StartSessionCleanup()
 	defer database.GetDB().Close()
 
 	http.HandleFunc("/", auth.RequireAuth(servePage(staticFiles, "index.html")))
@@ -122,7 +125,7 @@ func main() {
 
 	go func() {
 		slog.Info("HTTP server started", "listen_addr", cfg.ListenAddr)
-		if err := http.ListenAndServe(cfg.ListenAddr, nil); err != nil {
+		if err := http.ListenAndServe(cfg.ListenAddr, security.Middleware(http.DefaultServeMux)); err != nil {
 			slog.Error("HTTP server stopped", "error", err)
 		}
 	}()

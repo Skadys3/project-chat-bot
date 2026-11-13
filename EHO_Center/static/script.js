@@ -5,6 +5,22 @@
 /* ============================================================
    1. DOM-ЭЛЕМЕНТЫ
    ============================================================ */
+function escapeHtml(value) {
+    return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+
+const nativeFetch = window.fetch.bind(window);
+const csrfTokenPromise = nativeFetch('/api/csrf', { credentials: 'same-origin' }).then(r => r.json()).then(data => data.csrf_token);
+window.fetch = async (input, init = {}) => {
+    const method = String(init.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
+    if (['POST', 'PUT', 'DELETE'].includes(method)) {
+        const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+        headers.set('X-CSRF-Token', await csrfTokenPromise);
+        init = { ...init, headers, credentials: init.credentials || 'same-origin' };
+    }
+    return nativeFetch(input, init);
+};
+
 const exitbtn = document.getElementById('exitbtn');
 const fileInput = document.getElementById('fileInput');
 const filesInfo = document.getElementById('filesInfo');
@@ -171,7 +187,7 @@ setupDropZone('dropZoneImport', 'ImportFileInput');
 function showStatus(message, type = 'info', duration = 4000) {
     const toastEl = document.createElement('div');
     toastEl.className = `toast ${type}`;
-    toastEl.innerHTML = `<span>${message}</span><button class="toast-close">&times;</button>`;
+    toastEl.innerHTML = `<span>${escapeHtml(message)}</span><button class="toast-close">&times;</button>`;
     if (!toastContainer) return;
     toastContainer.appendChild(toastEl);
     toastEl.querySelector('.toast-close').addEventListener('click', () => {
@@ -254,9 +270,9 @@ function renderFilesList(listEl, infoEl, filesArray, removeCallback) {
         const infoDiv = document.createElement('div');
         infoDiv.className = 'file-name-wrapper';
         infoDiv.innerHTML = `
-            <span class="file-name" title="${file.name}">${file.name}</span>
+            <span class="file-name" title="${escapeHtml(file.name)}">${escapeHtml(file.name)}</span>
             <div class="file-meta">
-                <span class="file-type">${file.type || 'file'}</span>
+                <span class="file-type">${escapeHtml(file.type || 'file')}</span>
                 <span class="file-size">${sizeText}</span>
             </div>
         `;
@@ -315,13 +331,13 @@ function renderChatsList(chats) {
 
         const html = `<label style="display: flex; align-items: center; justify-content: space-between; flex: 1; margin: 5px 6px; cursor: pointer;">
                     <div style="display: flex; align-items: center">
-                        <input type="checkbox" value="${chat.id}" class="chat-checkbox" title="Поставить галочку">
+                        <input type="checkbox" value="${escapeHtml(chat.id)}" class="chat-checkbox" title="Поставить галочку">
                         <div style="display: flex; align-items: flex-start; flex-direction: column;">
-                            <span style="padding: 4px 0px">${chat.address}</span>
-                            <p style="margin: 0px; padding: 5px 0px; font-size: 10px; font-weight: 600; border-top: solid var(--border-color) 1px">${chat.uk}</p>
+                            <span style="padding: 4px 0px">${escapeHtml(chat.address)}</span>
+                            <p style="margin: 0px; padding: 5px 0px; font-size: 10px; font-weight: 600; border-top: solid var(--border-color) 1px">${escapeHtml(chat.uk)}</p>
                         </div>
                     </div>
-                    <small style="color: #999;">(${chat.id})</small>
+                    <small style="color: #999;">(${escapeHtml(chat.id)})</small>
                 </label>`
 
         div.innerHTML = html;
@@ -358,14 +374,14 @@ function renderEditChatsList(chats, error = []) {
             div.innerHTML = `<div style="display: flex; align-items: center; justify-content: space-between; flex: 1; margin: 5px 6px;">
                         <div style="display: flex; align-items: center">
                             <div style="display: flex; align-items: flex-start; flex-direction: column;">
-                                <span style="padding: 4px 0px">${chat.address}</span>
-                                <p style="margin: 0px; padding: 5px 0px; font-size: 10px; font-weight: 600; border-top: solid var(--border-color) 1px">${chat.uk}</p>
-                                <small style="color: #999;">(${chat.id})</small>
+                                <span style="padding: 4px 0px">${escapeHtml(chat.address)}</span>
+                                <p style="margin: 0px; padding: 5px 0px; font-size: 10px; font-weight: 600; border-top: solid var(--border-color) 1px">${escapeHtml(chat.uk)}</p>
+                                <small style="color: #999;">(${escapeHtml(chat.id)})</small>
                             </div>
                         </div>
                         <div style="display: flex; align-items: flex-start; flex-direction: column;">
-                            <button class="btn btn-danger delete-chat-btn" data-id="${chat.id}" title="Удалить этот чат" style="padding:4px 12px; margin: 4px; font-size:12px;">Удалить</button>
-                            <a href="https://web.max.ru/${chat.id}" target="_blank" class="btn btn-outline" title="Открыть чат в MAX" style="padding:4px 12px; margin: 4px; font-size:12px;">Перейти</a>
+                            <button class="btn btn-danger delete-chat-btn" data-id="${escapeHtml(chat.id)}" title="Удалить этот чат" style="padding:4px 12px; margin: 4px; font-size:12px;">Удалить</button>
+                            <a href="https://web.max.ru/${encodeURIComponent(chat.id)}" target="_blank" class="btn btn-outline" title="Открыть чат в MAX" style="padding:4px 12px; margin: 4px; font-size:12px;">Перейти</a>
                         </div>
                     </div>`
 
@@ -381,15 +397,15 @@ function renderEditChatsList(chats, error = []) {
             div.innerHTML = `<div style="display: flex; align-items: center; justify-content: space-between; flex: 1; padding: 5px 6px; border-left: 3px solid #c32c29; border-radius: 6px;">
                         <div style="display: flex; align-items: center;">
                             <div style="display: flex; align-items: flex-start; flex-direction: column;">
-                                <span style="padding: 4px 0px">${chat.address}</span>
-                                <p style="margin: 0px; padding: 5px 0px; font-size: 10px; font-weight: 600; border-top: solid var(--border-color) 1px">${chat.uk}</p>
-                                <small style="color: #999;">(${chat.id})</small>
+                                <span style="padding: 4px 0px">${escapeHtml(chat.address)}</span>
+                                <p style="margin: 0px; padding: 5px 0px; font-size: 10px; font-weight: 600; border-top: solid var(--border-color) 1px">${escapeHtml(chat.uk)}</p>
+                                <small style="color: #999;">(${escapeHtml(chat.id)})</small>
                                 <small style="color: #c32c29;">Бота нет в чате</small>
                             </div>
                         </div>
                         <div style="display: flex; align-items: flex-start; flex-direction: column;">
-                            <button class="btn btn-danger delete-chat-btn" data-id="${chat.id}" title="Удалить этот чат" style="padding:4px 12px; margin: 4px; font-size:12px;">Удалить</button>
-                            <a href="https://web.max.ru/${chat.id}" target="_blank" class="btn btn-outline" title="Открыть чат в MAX" style="padding:4px 12px; margin: 4px; font-size:12px;">Перейти</a>
+                            <button class="btn btn-danger delete-chat-btn" data-id="${escapeHtml(chat.id)}" title="Удалить этот чат" style="padding:4px 12px; margin: 4px; font-size:12px;">Удалить</button>
+                            <a href="https://web.max.ru/${encodeURIComponent(chat.id)}" target="_blank" class="btn btn-outline" title="Открыть чат в MAX" style="padding:4px 12px; margin: 4px; font-size:12px;">Перейти</a>
                         </div>
                     </div>`
 
@@ -460,16 +476,16 @@ function renderMessagesList(messages) {
 
         let html = `<div style="display:flex; justify-content:space-between; align-items:flex-start;">
             <div style="flex:1; margin-right:12px;">
-                <div style="font-weight:500; margin-bottom:4px;">${msg.text}</div>`;
+                <div style="font-weight:500; margin-bottom:4px;">${escapeHtml(msg.text)}</div>`;
         if (msg.attachments && msg.attachments.length > 0) {
-            html += `<div style="font-size:12px; color:var(--text-secondary);">📎 Вложений: ${msg.attachments.length} (${msg.attachments.map(a => a.name).join(', ')})</div>`;
+            html += `<div style="font-size:12px; color:var(--text-secondary);">📎 Вложений: ${msg.attachments.length} (${msg.attachments.map(a => escapeHtml(a.name)).join(', ')})</div>`;
         } else {
             html += `<div style="font-size:12px; color:var(--text-secondary);">Без вложений</div>`;
         }
-        html += `<div style="font-size:11px; color:var(--text-secondary); margin-top:4px;">Создано: ${msg.date}</div>
+        html += `<div style="font-size:11px; color:var(--text-secondary); margin-top:4px;">Создано: ${escapeHtml(msg.date)}</div>
             </div>
             <div style="display:flex; gap:8px; flex-shrink:0;">
-                <button class="btn btn-danger delete-unique-btn" data-id="${msg.unic_id}" title="Удалить это сообщение из всех чатов" style="padding:4px 12px; font-size:12px;">Удалить</button>
+                <button class="btn btn-danger delete-unique-btn" data-id="${escapeHtml(msg.unic_id)}" title="Удалить это сообщение из всех чатов" style="padding:4px 12px; font-size:12px;">Удалить</button>
             </div>
         </div>`;
         div.innerHTML = html;
@@ -789,23 +805,20 @@ async function editMessage(message, names, sizes, type, unic_id, file_unic_id) {
 /* ============================================================
    10. ПРЕДПРОСМОТР
    ============================================================ */
-const underlineExtension = {
-    name: 'underline', level: 'inline',
-    start(src) { return src.indexOf('++'); },
+marked.use({ extensions: [{
+    name: 'underline', level: 'inline', start(src) { return src.indexOf('++'); },
     tokenizer(src) {
-        const rule = /^\+\+(.+?)\+\+/;
-        const match = rule.exec(src);
+        const match = /^\+\+(.+?)\+\+/.exec(src);
         if (match) return { type: 'underline', raw: match[0], text: match[1] };
     },
     renderer(token) { return `<u>${token.text}</u>`; }
-};
-marked.use({ extensions: [underlineExtension] });
+}] });
 
 function renderMessageText(text) {
     if (markdownToggle && markdownToggle.checked) {
-        try { return marked.parse(text || ''); } catch (e) { return text || ''; }
+        return DOMPurify.sanitize(marked.parse(text || ''));
     }
-    return text || '';
+    return escapeHtml(text || '').replace(/\r?\n/g, '<br>');
 }
 
 function showPreview(message_text, message_files) {
@@ -1026,14 +1039,14 @@ function renderScheduledList(items) {
         // ОБОРАЧИВАЕМ СТАТУС В ПЛАШКУ С КЛАССОМ
         div.innerHTML = `
             <div style="flex:1; cursor: default;">
-                <div style="font-weight:600; font-size:13px;">${item.scheduled_at}</div>
-                <div style="font-size:12px; color:var(--text-secondary);">${preview}</div>
-                <div class="schedule-status ${item.status}">
-                    ${statusMap[item.status] || item.status} • чатов: ${count}
+                <div style="font-weight:600; font-size:13px;">${escapeHtml(item.scheduled_at)}</div>
+                <div style="font-size:12px; color:var(--text-secondary);">${escapeHtml(preview)}</div>
+                <div class="schedule-status ${['pending','sending','sent','error'].includes(item.status) ? item.status : 'error'}">
+                    ${statusMap[item.status] || escapeHtml(item.status)} • чатов: ${count}
                 </div>
             </div>
             ${(item.status === 'pending' || item.status === 'error')
-                ? `<button class="btn btn-danger del-sched-btn" data-id="${item.id}" title="Удалить эту задачу из расписания" style="padding:4px 10px; font-size:12px; position:relative; z-index:10;">
+                ? `<button class="btn btn-danger del-sched-btn" data-id="${escapeHtml(item.id)}" title="Удалить эту задачу из расписания" style="padding:4px 10px; font-size:12px; position:relative; z-index:10;">
                      <icon name="x"></icon>
                    </button>`
                 : ''}

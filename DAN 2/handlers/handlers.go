@@ -718,7 +718,12 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 
 // GetScheduledList — POST /db/get_scheduled. Возвращает список задач для UI.
 func GetScheduledList(w http.ResponseWriter, r *http.Request) {
-	list, err := database.GetScheduledMessages()
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+	list, err := database.GetScheduledMessages(user.ID)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusInternalServerError)
 		return
@@ -728,6 +733,11 @@ func GetScheduledList(w http.ResponseWriter, r *http.Request) {
 
 // DeleteScheduled — POST /db/delete_scheduled. Удаляет pending/error задачу по id.
 func DeleteScheduled(w http.ResponseWriter, r *http.Request) {
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
 	var reqBody struct {
 		ID int64 `json:"id"`
 	}
@@ -740,7 +750,7 @@ func DeleteScheduled(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	deleted, err := database.DeleteScheduledMessage(reqBody.ID)
+	deleted, err := database.DeleteScheduledMessage(reqBody.ID, user.ID)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusInternalServerError)
 		return

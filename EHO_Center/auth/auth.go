@@ -2,6 +2,7 @@ package auth
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
 	"errors"
@@ -123,12 +124,26 @@ func Login(w http.ResponseWriter, r *http.Request, username, password string) er
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true, // JS не должен читать токен
-		Secure:   cookieSecure || r.TLS != nil,
+		Secure:   cookieSecure || r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
 		SameSite: http.SameSiteLaxMode, // защита от CSRF
 		Expires:  expiresAt,
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
 	return nil
+}
+
+func ValidateCSRF(cookieToken, headerToken string) bool {
+	return cookieToken != "" && headerToken != "" && subtle.ConstantTimeCompare([]byte(cookieToken), []byte(headerToken)) == 1
+}
+
+func StartSessionCleanup() {
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for range ticker.C {
+			_, _ = database.GetDB().Exec(`DELETE FROM sessions WHERE expires_at <= ?`, time.Now().UTC().Format(time.RFC3339))
+		}
+	}()
 }
 
 // Logout удаляет сессию и сбрасывает cookie.
@@ -146,6 +161,8 @@ func Logout(w http.ResponseWriter, r *http.Request) error {
 		Path:     "/",
 		HttpOnly: true,
 		MaxAge:   -1,
+		Secure:   cookieSecure || r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+		SameSite: http.SameSiteLaxMode,
 	})
 	return nil
 }
@@ -185,6 +202,15 @@ func UserFromRequest(r *http.Request) (*User, error) {
 	}
 
 	return &u, nil
+}
+
+func UserByUsername(username string) (*User, error) {
+	var user User
+	err := database.GetDB().QueryRow(`SELECT id, username, must_change_password FROM users WHERE username = ?`, username).Scan(&user.ID, &user.Username, &user.MustChangePassword)
+	if err != nil {
+		return nil, fmt.Errorf("auth: load user after login: %w", err)
+	}
+	return &user, nil
 }
 
 // newToken — 32 байта случайности в hex.

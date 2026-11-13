@@ -898,16 +898,16 @@ func GetDueScheduledMessages() ([]ScheduledMessage, error) {
 }
 
 // GetScheduledMessages возвращает все запланированные рассылки (для UI).
-func GetScheduledMessages() ([]ScheduledMessage, error) {
+func GetScheduledMessages(userID int64) ([]ScheduledMessage, error) {
 	d := defaultDB
 	if d == nil || d.DB == nil {
 		return nil, fmt.Errorf("database: соединение не инициализировано")
 	}
 
 	rows, err := d.Query(
-		`SELECT id, scheduled_at, payload, status, created_at, COALESCE(sent_at, '')
-		 FROM scheduled_messages
-		 ORDER BY scheduled_at ASC`)
+		`SELECT id, user_id, scheduled_at, payload, status, created_at, COALESCE(sent_at, '')
+		 FROM scheduled_messages WHERE user_id = ?
+		 ORDER BY scheduled_at ASC`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -916,7 +916,7 @@ func GetScheduledMessages() ([]ScheduledMessage, error) {
 	var result []ScheduledMessage
 	for rows.Next() {
 		var m ScheduledMessage
-		if err := rows.Scan(&m.ID, &m.ScheduledAt, &m.Payload, &m.Status, &m.CreatedAt, &m.SentAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.UserID, &m.ScheduledAt, &m.Payload, &m.Status, &m.CreatedAt, &m.SentAt); err != nil {
 			return nil, err
 		}
 		result = append(result, m)
@@ -946,13 +946,13 @@ func MarkScheduledStatus(id int64, status string) error {
 
 // DeleteScheduledMessage удаляет задачу по id.
 // Разрешает удалять только pending и error.
-func DeleteScheduledMessage(id int64) (int64, error) {
+func DeleteScheduledMessage(id, userID int64) (int64, error) {
 	d := defaultDB
 	if d == nil || d.DB == nil {
 		return 0, fmt.Errorf("database: соединение не инициализировано")
 	}
 	res, err := d.Exec(
-		`DELETE FROM scheduled_messages WHERE id = ? AND status IN ('pending','error')`, id)
+		`DELETE FROM scheduled_messages WHERE id = ? AND user_id = ? AND status IN ('pending','error')`, id, userID)
 	if err != nil {
 		return 0, err
 	}
@@ -960,11 +960,21 @@ func DeleteScheduledMessage(id int64) (int64, error) {
 }
 
 // UpdateUserPassword обновляет хеш пароля пользователя по его ID.
-func UpdateUserPassword(userID int64, newHash string) error {
+func UpdateUserPassword(userID int64, newHash, currentToken string) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {
 		return fmt.Errorf("database: соединение не инициализировано")
 	}
-	_, err := d.Exec(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`, newHash, userID)
-	return err
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`, newHash, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND token != ?`, userID, currentToken); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

@@ -606,7 +606,12 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 func GetScheduledList(w http.ResponseWriter, r *http.Request) {
-	list, err := database.GetScheduledMessages()
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+	list, err := database.GetScheduledMessages(user.ID)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusInternalServerError)
 		return
@@ -615,6 +620,11 @@ func GetScheduledList(w http.ResponseWriter, r *http.Request) {
 }
 
 func DeleteScheduled(w http.ResponseWriter, r *http.Request) {
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
 	var reqBody struct {
 		ID int64 `json:"id"`
 	}
@@ -627,7 +637,7 @@ func DeleteScheduled(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	deleted, err := database.DeleteScheduledMessage(reqBody.ID)
+	deleted, err := database.DeleteScheduledMessage(reqBody.ID, user.ID)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusInternalServerError)
 		return
@@ -1207,7 +1217,11 @@ func ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := database.UpdateUserPassword(user.ID, string(newHash)); err != nil {
+	currentToken := ""
+	if cookie, err := r.Cookie("session_token"); err == nil {
+		currentToken = cookie.Value
+	}
+	if err := database.UpdateUserPassword(user.ID, string(newHash), currentToken); err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка сохранения в БД"}, http.StatusInternalServerError)
 		return
 	}

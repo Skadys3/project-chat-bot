@@ -3,11 +3,18 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
+	"net"
 	"net/http"
+	"strings"
+	"time"
 
 	"EHO_Center/auth"
+	"EHO_Center/ratelimit"
 	"EHO_Center/util"
 )
+
+var loginLimiter = ratelimit.New(15 * time.Minute)
 
 // LoginPage отдаёт HTML-страницу логина.
 // func LoginPage(w http.ResponseWriter, r *http.Request) {
@@ -22,10 +29,17 @@ func LoginAPI(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		util.WriteJSON(w, map[string]any{
-			"error":   "Некорректный JSON",
-			"details": err.Error(),
-		}, http.StatusBadRequest)
+		slog.Warn("rejected malformed login request", "error", err)
+		util.WriteJSON(w, map[string]any{"error": "Некорректный JSON"}, http.StatusBadRequest)
+		return
+	}
+	clientIP, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		clientIP = r.RemoteAddr
+	}
+	if !loginLimiter.Allow(strings.ToLower(clientIP)+"|"+strings.ToLower(strings.TrimSpace(body.Username)), 5) {
+		w.Header().Set("Retry-After", "900")
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Слишком много попыток входа", "code": "TOO_MANY_ATTEMPTS"}, http.StatusTooManyRequests)
 		return
 	}
 
@@ -37,14 +51,12 @@ func LoginAPI(w http.ResponseWriter, r *http.Request) {
 			}, http.StatusUnauthorized)
 			return
 		}
-		util.WriteJSON(w, map[string]any{
-			"error":   "Ошибка входа",
-			"details": err.Error(),
-		}, http.StatusInternalServerError)
+		slog.Error("login failed", "error", err)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка входа"}, http.StatusInternalServerError)
 		return
 	}
 
-	user, err := auth.UserFromRequest(r)
+	user, err := auth.UserByUsername(body.Username)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось получить состояние сессии"}, http.StatusInternalServerError)
 		return

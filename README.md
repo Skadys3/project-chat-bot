@@ -35,3 +35,8 @@ docker build -f .\EHO_Center\Dockerfile -t eho-center .\EHO_Center
 ```
 
 Pass runtime secrets through environment variables or a secrets mechanism supported by the deployment platform. Do not bake them into the image.
+
+The embedded frontend vendors Marked 18.2.0 and DOMPurify 3.4.17 under each copy's `static/vendor/`; their license texts are included beside the assets. Markdown preview output is sanitized before insertion into the document.
+### Модель доступа
+
+У каждого пользователя свои отложенные рассылки: чтение и удаление ограничены `user_id` владельца. История сообщений и список чатов хранятся в общей базе и доступны всем аутентифицированным пользователям приложения.

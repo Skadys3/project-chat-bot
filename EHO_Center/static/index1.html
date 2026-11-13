@@ -80,42 +80,7 @@
         <div class="err" id="err"></div>
     </form>
 
-    <script>
-        const form = document.getElementById('loginForm');
-        const errEl = document.getElementById('err');
-        const btn = document.getElementById('submitBtn');
-
-        form.addEventListener('submit', async (e) => {
-            e.preventDefault();
-            errEl.textContent = '';
-            btn.disabled = true;
-
-            try {
-                const resp = await fetch('/api/login', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                        username: form.username.value,
-                        password: form.password.value,
-                    }),
-                });
-
-                const data = await resp.json().catch(() => ({}));
-
-                if (!resp.ok) {
-                    errEl.textContent = data.error || 'Ошибка входа';
-                    return;
-                }
-
-                // Успех — уходим на главную.
-                window.location.href = data.must_change_password ? '/?must_change_password=1' : '/';
-            } catch (err) {
-                errEl.textContent = 'Сетевая ошибка: ' + err.message;
-            } finally {
-                btn.disabled = false;
-            }
-        });
-    </script>
+    <script src="/static/login.js" defer></script>
 </body>
 
 </html>
