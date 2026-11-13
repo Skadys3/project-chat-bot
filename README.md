@@ -39,6 +39,20 @@ The HTTP server uses read-header, read, write, and idle timeouts and shuts down 
 
 The database is stored at `DB_PATH` (default `db/eho.db`). Git ignores `db/` and `*.db`. Stop the application before copying the database to a protected backup location. Store the SQLCipher password separately in a secrets manager; an encrypted database backup cannot be restored without it.
 
+### Schema migrations, WAL, and pooling
+
+- Schema changes live in `migrations/*.sql` and are embedded into the binary. On startup each file is applied in its own transaction and recorded in `schema_migrations(version, applied_at)`; already applied files are skipped. `0001_init.sql` is the baseline, `0002_alter_legacy_columns.sql` adds `scheduled_messages.user_id` (and other legacy columns) through `ALTER TABLE`, and later files add indexes, backfills, and the relaxed `chats.id` check.
+- The connection uses `journal_mode=WAL`, `synchronous=NORMAL`, `busy_timeout=5000`, and `foreign_keys=ON`. The pool stays at one connection on purpose: SQLCipher plus the scheduler and broadcast queue rely on a single writer to avoid lock contention. This is documented in `database.Open`; raise it to 2–4 only after load testing read concurrency.
+- WAL creates `*.db-wal` and `*.db-shm` files next to the database; both are git-ignored. Back up the encrypted database together with these files, or checkpoint before copying.
+- `chats.id` is validated in Go by `database.NormalizeChatID`: 1–64 characters, no spaces or control characters. The database `CHECK` only enforces the same length range.
+
+### Pagination, import, and export
+
+- `GET /db/get_messages?limit=&offset=&date_from=&date_to=` returns `{ messages, total, limit, offset }`; dates use `YYYY-MM-DD`. `limit` defaults to 50 (max 500). The frontend loads 50 at a time and appends pages with «Показать ещё».
+- `GET /db/get_search?limit=&offset=` (also accepts the legacy `POST` filters) returns `{ chats, total, limit, offset }` and defaults to 1000 rows (max 5000), so the select-all UI keeps working.
+- Excel import validates the whole sheet before writing: row numbers and messages are returned in `errors`, duplicate IDs inside the file are detected, and row contents are never logged. Writes use an upsert inside one transaction and report `added` and `updated` counts.
+- Excel export requires `table=chats` or `table=messages`; any other value returns HTTP 400. The messages sheet contains `unic_id`, text, date, and a compact attachment list.
+
 ## Docker
 
 The `EHO_Center/` Dockerfile excludes `.env`, databases, and local binaries from its build context. Build the image from the repository root:

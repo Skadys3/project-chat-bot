@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -937,35 +938,136 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 // ============================ ЧАТЫ ============================
 
 func GetSearch(w http.ResponseWriter, r *http.Request) {
-	var reqBody struct {
-		ID     string `json:"id"`
-		Street string `json:"street"`
-		House  string `json:"house"`
-		Uk     string `json:"uk"`
+	// POST с фильтрами остаётся для совместимости, GET с limit/offset —
+	// основной способ постраничной загрузки.
+	var body map[string]any
+	if r.Method == http.MethodPost && r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка декодирования запроса: %v", err)}, http.StatusBadRequest)
+			return
+		}
 	}
 
-	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка декодирования запроса: %v", err)}, http.StatusBadRequest)
+	limit, offset, err := pageParams(r, 1000, 5000)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"error": err.Error()}, http.StatusBadRequest)
 		return
 	}
 
-	respToClient, err := database.GetChats(reqBody.ID, reqBody.Street, reqBody.House, reqBody.Uk)
+	id := stringParam(r, body, "chatid", "id")
+	street := stringParam(r, body, "street")
+	house := stringParam(r, body, "house")
+	uk := stringParam(r, body, "uk")
+
+	chats, total, err := database.GetChatsPage(id, street, house, uk, limit, offset)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка поиска в базе даных chats: %v", err)}, http.StatusBadRequest)
 		return
 	}
 
-	util.WriteJSON(w, map[string]any{"chats": respToClient}, http.StatusOK)
+	util.WriteJSON(w, map[string]any{
+		"chats":  chats,
+		"total":  total,
+		"limit":  limit,
+		"offset": offset,
+	}, http.StatusOK)
 }
 
 func GetMessages(w http.ResponseWriter, r *http.Request) {
-	respToClient, err := database.GetMessagesDB()
+	limit, offset, err := pageParams(r, 50, 500)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"error": err.Error()}, http.StatusBadRequest)
+		return
+	}
+
+	dateFrom, err := dateParam(r, "date_from")
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"error": err.Error()}, http.StatusBadRequest)
+		return
+	}
+	dateTo, err := dateParam(r, "date_to")
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"error": err.Error()}, http.StatusBadRequest)
+		return
+	}
+	if dateFrom != "" && dateTo != "" && dateFrom > dateTo {
+		util.WriteJSON(w, map[string]any{"error": "date_from не может быть позже date_to"}, http.StatusBadRequest)
+		return
+	}
+
+	messages, total, err := database.GetMessagesPage(limit, offset, dateFrom, dateTo)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка поиска в базе даных Messages: %v", err)}, http.StatusBadRequest)
 		return
 	}
 
-	util.WriteJSON(w, map[string]any{"messages": respToClient}, http.StatusOK)
+	util.WriteJSON(w, map[string]any{
+		"messages": messages,
+		"total":    total,
+		"limit":    limit,
+		"offset":   offset,
+	}, http.StatusOK)
+}
+
+// pageParams читает limit/offset из query. limit=0 означает значение по
+// умолчанию, слишком большое значение обрезается до maxLimit.
+func pageParams(r *http.Request, defaultLimit, maxLimit int) (limit, offset int, err error) {
+	limit, err = nonNegativeQuery(r, "limit", defaultLimit)
+	if err != nil {
+		return 0, 0, err
+	}
+	if limit == 0 {
+		limit = defaultLimit
+	}
+	if limit > maxLimit {
+		limit = maxLimit
+	}
+
+	offset, err = nonNegativeQuery(r, "offset", 0)
+	if err != nil {
+		return 0, 0, err
+	}
+	return limit, offset, nil
+}
+
+func nonNegativeQuery(r *http.Request, name string, fallback int) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return fallback, nil
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 0 {
+		return 0, fmt.Errorf("параметр %s должен быть неотрицательным числом", name)
+	}
+	return value, nil
+}
+
+func dateParam(r *http.Request, name string) (string, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get(name))
+	if raw == "" {
+		return "", nil
+	}
+	if _, err := time.Parse("2006-01-02", raw); err != nil {
+		return "", fmt.Errorf("параметр %s должен быть в формате YYYY-MM-DD", name)
+	}
+	return raw, nil
+}
+
+// stringParam берёт значение сначала из query, затем из JSON-тела.
+// Нестроковые значения (например, false от старого фронтенда) игнорируются.
+func stringParam(r *http.Request, body map[string]any, names ...string) string {
+	for _, name := range names {
+		if value := strings.TrimSpace(r.URL.Query().Get(name)); value != "" {
+			return value
+		}
+		if body == nil {
+			continue
+		}
+		if value, ok := body[name].(string); ok && strings.TrimSpace(value) != "" {
+			return strings.TrimSpace(value)
+		}
+	}
+	return ""
 }
 
 func AddChatToDb(w http.ResponseWriter, r *http.Request) {
@@ -981,6 +1083,13 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка декодирования запроса: %v", err)}, http.StatusBadRequest)
 		return
 	}
+
+	chatID, err := database.NormalizeChatID(reqBody.ChatID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "add": false, "error": err.Error()}, http.StatusBadRequest)
+		return
+	}
+	reqBody.ChatID = chatID
 
 	if reqBody.ChatID == "" || reqBody.Street == "" || reqBody.Address == "" || reqBody.House == "" || reqBody.Uk == "" {
 		util.WriteJSON(w, map[string]any{"success": false, "add": false, "error": "Не хватает всех даных"}, http.StatusBadRequest)
@@ -1016,13 +1125,12 @@ func DeleteChatToDb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if reqBody.ChatID == "" {
-		util.WriteJSON(w, map[string]any{
-			"success": false,
-			"error":   "Нет Chat ID",
-		}, http.StatusBadRequest)
+	chatID, err := database.NormalizeChatID(reqBody.ChatID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusBadRequest)
 		return
 	}
+	reqBody.ChatID = chatID
 
 	deleted, err := database.DeleteChat(reqBody.ChatID)
 	if err != nil {
@@ -1059,6 +1167,13 @@ func EditChatToDb(w http.ResponseWriter, r *http.Request) {
 		}, http.StatusBadRequest)
 		return
 	}
+
+	chatID, err := database.NormalizeChatID(reqBody.ChatID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusBadRequest)
+		return
+	}
+	reqBody.ChatID = chatID
 
 	if reqBody.ChatID == "" || reqBody.Street == "" || reqBody.Address == "" || reqBody.House == "" || reqBody.Uk == "" {
 		util.WriteJSON(w, map[string]any{

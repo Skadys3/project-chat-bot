@@ -2,17 +2,32 @@
 package handlers
 
 import (
+	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
-	"strconv"
 	"strings"
 
 	database "EHO_Center/database_module"
 	"EHO_Center/util"
 
 	"github.com/xuri/excelize/v2"
-	"log/slog"
 )
+
+// importRowError — ошибка конкретной строки Excel.
+type importRowError struct {
+	Row   int    `json:"row"`
+	Error string `json:"error"`
+}
+
+// importRow — уже проверенная строка, готовая к записи.
+type importRow struct {
+	id      string
+	address string
+	street  string
+	house   string
+	uk      string
+}
 
 func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	// Ограничиваем размер загружаемого файла
@@ -30,7 +45,6 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	// excelize.OpenReader читает xlsx из потока
 	f, err := excelize.OpenReader(file)
 	if err != nil {
 		util.WriteJSON(w, "не удалось открыть Excel: "+err.Error(), http.StatusBadRequest)
@@ -38,87 +52,149 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	}
 	defer f.Close()
 
-	sheet := f.GetSheetName(0) // первый лист
-	rows, err := f.Rows(sheet) // потоковый итератор
+	sheet := f.GetSheetName(0)
+	rows, err := f.Rows(sheet)
 	if err != nil {
 		util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	defer rows.Close()
 
-	// Транзакция: либо все строки, либо ни одной
-	tx, err := database.GetDB().Begin()
+	records, rowErrors, err := readImportRows(rows)
 	if err != nil {
 		util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	defer tx.Rollback()
-
-	const insertSQL = `INSERT OR REPLACE INTO chats(id, address, street, house, uk)
-	                   VALUES (?, ?, ?, ?, ?)`
-
-	rowNum := 0
-	importCount := 0
-	for rows.Next() {
-		cols, err := rows.Columns()
-		if err != nil {
-			util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		rowNum++
-		slog.Debug("legacy diagnostic suppressed to protect sensitive data")
-
-		// 1. Пропускаем заголовок
-		if rowNum == 1 {
-			continue
-		}
-		// 2. Пропускаем полностью пустые строки (частый хвост Excel)
-		if isEmptyRow(cols) {
-			continue
-		}
-		// 3. Теперь проверяем количество колонок
-		if len(cols) < 5 {
-			util.WriteJSON(w,
-				fmt.Sprintf("строка %d: нужно 5 колонок, найдено %d", rowNum, len(cols)),
-				http.StatusBadRequest)
-			return
-		}
-
-		importCount++
-
-		_, err = tx.Exec(insertSQL,
-			strings.TrimSpace(cols[0]),
-			strings.TrimSpace(cols[1]),
-			strings.TrimSpace(cols[2]),
-			strings.TrimSpace(cols[3]),
-			strings.TrimSpace(cols[4]),
-		)
-		if err != nil {
-			util.WriteJSON(w,
-				"строка "+itoa(rowNum)+": "+err.Error(),
-				http.StatusInternalServerError)
-			return
-		}
-	}
-	if err := rows.Error(); err != nil {
-		util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+	if len(rowErrors) > 0 {
+		// Ничего не пишем, пока в файле есть ошибки: импорт атомарен.
+		util.WriteJSON(w, map[string]any{
+			"success": false,
+			"error":   "импорт отменён: в файле есть ошибки",
+			"errors":  rowErrors,
+			"rows":    0,
+		}, http.StatusBadRequest)
 		return
 	}
 
-	if err := tx.Commit(); err != nil {
-		util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+	added, updated, err := saveImportRows(records)
+	if err != nil {
+		util.WriteJSON(w, "ошибка сохранения: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
 
 	util.WriteJSON(w, map[string]any{
 		"success": true,
-		"rows":    importCount,
+		"rows":    len(records),
+		"added":   added,
+		"updated": updated,
 		"file":    header.Filename,
 	}, http.StatusOK)
 }
 
-func itoa(n int) string { return strconv.Itoa(n) }
+// readImportRows читает и валидирует все строки, не обращаясь к БД.
+// Содержимое строк не логируется.
+func readImportRows(rows *excelize.Rows) ([]importRow, []importRowError, error) {
+	var (
+		records   []importRow
+		rowErrors []importRowError
+		seen      = make(map[string]int)
+		rowNum    int
+	)
+
+	for rows.Next() {
+		cols, err := rows.Columns()
+		if err != nil {
+			return nil, nil, err
+		}
+
+		rowNum++
+		if rowNum == 1 { // заголовок
+			continue
+		}
+		if isEmptyRow(cols) { // пустой хвост Excel
+			continue
+		}
+		if len(cols) < 5 {
+			rowErrors = append(rowErrors, importRowError{
+				Row:   rowNum,
+				Error: fmt.Sprintf("нужно 5 колонок, найдено %d", len(cols)),
+			})
+			continue
+		}
+
+		id, err := database.NormalizeChatID(cols[0])
+		if err != nil {
+			rowErrors = append(rowErrors, importRowError{Row: rowNum, Error: err.Error()})
+			continue
+		}
+		if first, ok := seen[id]; ok {
+			rowErrors = append(rowErrors, importRowError{
+				Row:   rowNum,
+				Error: fmt.Sprintf("дубликат ID (впервые встречается в строке %d)", first),
+			})
+			continue
+		}
+		seen[id] = rowNum
+
+		records = append(records, importRow{
+			id:      id,
+			address: strings.TrimSpace(cols[1]),
+			street:  strings.TrimSpace(cols[2]),
+			house:   strings.TrimSpace(cols[3]),
+			uk:      strings.TrimSpace(cols[4]),
+		})
+	}
+	if err := rows.Error(); err != nil {
+		return nil, nil, err
+	}
+	return records, rowErrors, nil
+}
+
+// saveImportRows пишет проверенные строки одной транзакцией и считает,
+// сколько чатов добавлено, а сколько обновлено.
+func saveImportRows(records []importRow) (added, updated int, err error) {
+	db := database.GetDB()
+	if db == nil || db.DB == nil {
+		return 0, 0, errors.New("соединение с БД не инициализировано")
+	}
+
+	tx, err := db.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+
+	const upsertSQL = `INSERT INTO chats(id, address, street, house, uk)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			address = excluded.address,
+			street  = excluded.street,
+			house   = excluded.house,
+			uk      = excluded.uk`
+
+	for _, record := range records {
+		var exists int
+		err := tx.QueryRow(`SELECT 1 FROM chats WHERE id = ?`, record.id).Scan(&exists)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			added++
+		case err != nil:
+			return 0, 0, err
+		default:
+			updated++
+		}
+
+		if _, err := tx.Exec(upsertSQL,
+			record.id, record.address, record.street, record.house, record.uk); err != nil {
+			return 0, 0, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return added, updated, nil
+}
 
 func isEmptyRow(cols []string) bool {
 	for _, c := range cols {

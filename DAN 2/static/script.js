@@ -105,6 +105,14 @@ let uploadedFiles = JSON.parse(localStorage.getItem('uploadedFiles') || '[]');
 /** Список файлов для формы редактирования (в localStorage не сохраняется). */
 let editUploadedFiles = [];
 
+/* Постраничная история рассылок и список чатов. */
+let messages = [];
+let messagesTotal = 0;
+let messagesLoading = false;
+let chats = [];
+const MESSAGES_PAGE_SIZE = 50;
+const CHATS_PAGE_SIZE = 1000;
+
 // --- Черновик текста ---
 const savedText = localStorage.getItem('draftText');
 if (savedText) messageInput.value = savedText;
@@ -653,7 +661,7 @@ function renderMessagesList(messages) {
                         loadMessages()
                         clearEditCard()
                     } else {
-                        showStatus('❌ ' + result.error, 'error');
+                        showStatus('❌ ' + data.error, 'error');
                     }
                 } catch (err) {
                     showStatus('❌ Ошибка сети', 'error');
@@ -662,6 +670,15 @@ function renderMessagesList(messages) {
 
         });
     });
+
+    if (messages.length < messagesTotal) {
+        const moreBtn = document.createElement('button');
+        moreBtn.className = 'btn btn-secondary';
+        moreBtn.style.cssText = 'display:block; margin:16px auto 4px; padding:8px 20px;';
+        moreBtn.textContent = 'Показать ещё';
+        moreBtn.addEventListener('click', () => loadMessages(false));
+        messagesList.appendChild(moreBtn);
+    }
 }
 
 /** Удаляет файл из основного черновика по индексу. */
@@ -684,36 +701,32 @@ function removeUploadedEditFile(index) {
 /** Загружает все чаты. */
 async function loadChats() {
     try {
-        const response = await fetch('/db/get_search', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ok: true })
-        });
+        const response = await fetch(`/db/get_search?limit=${CHATS_PAGE_SIZE}&offset=0`);
         const data = await response.json();
-        console.log('DATA: ', data);
         chats = data.chats || [];
         renderChatsList(chats);
     } catch (error) {
         chatsList.innerHTML = '<div style="color: red; text-align: center; padding: 20px;">Ошибка загрузки чатов</div>';
-        console.log("ERROR :", error);
     }
 }
 
-/** Загружает историю рассылок. */
-async function loadMessages() {
+/** Загружает историю рассылок постранично. */
+async function loadMessages(reset = true) {
+    if (messagesLoading) return;
+    messagesLoading = true;
     try {
-        const response = await fetch('/db/get_messages', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ok: true })
-        });
+        const offset = reset ? 0 : messages.length;
+        const response = await fetch(`/db/get_messages?limit=${MESSAGES_PAGE_SIZE}&offset=${offset}`);
         const data = await response.json();
-        console.log('DATA: ', data);
-        messages = data.messages || [];
+        if (!response.ok) throw new Error(data.error || 'Ошибка загрузки сообщений');
+        const page = data.messages || [];
+        messagesTotal = Number(data.total) || 0;
+        messages = reset ? page : messages.concat(page);
         renderMessagesList(messages);
     } catch (error) {
         messagesList.innerHTML = '<div style="color: red; text-align: center; padding: 20px;">Ошибка загрузки сообщений</div>';
-        console.log("ERROR :", error);
+    } finally {
+        messagesLoading = false;
     }
 }
 
@@ -1904,6 +1917,8 @@ editFileInput.addEventListener('change', uploadEditFile);
 //Импорт экспорт
 ImportFileInput.addEventListener('change', importExcelFile);
 exportBdBtn.addEventListener('click', exportExcelFile);
+const exportMessagesBtn = document.getElementById('exportMessagesBtn');
+if (exportMessagesBtn) exportMessagesBtn.addEventListener('click', () => { window.location.href = '/api/export/excel?table=messages'; });
 
 //Отправка сообщения
 // Отправка сообщения (мгновенная или отложенная)

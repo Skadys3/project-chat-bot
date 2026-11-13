@@ -9,8 +9,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"EHO_Center/migrations"
 
 	_ "github.com/mutecomm/go-sqlcipher/v4"
 )
@@ -106,98 +111,6 @@ type UnicMessage struct {
 
 var defaultDB *DB
 
-// схемы таблиц. Порядок важен: chats создаётся первой.
-var schema = []string{
-	`CREATE TABLE IF NOT EXISTS chats(
-		id TEXT PRIMARY KEY CHECK (
-			length(id) = 15 AND
-			id GLOB '-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]'
-		),
-		address TEXT,
-		street TEXT,
-		house TEXT,
-		uk TEXT
-	)`,
-	`CREATE TABLE IF NOT EXISTS unic_messages(
-		unic_id INTEGER PRIMARY KEY,
-		text TEXT,
-		attachments INTEGER NOT NULL CHECK (attachments IN (0, 1)),
-		date TEXT NOT NULL CHECK (date = strftime('%Y-%m-%d', date))
-	)`,
-	`CREATE TABLE IF NOT EXISTS all_messages(
-		unic_id INTEGER,
-		self_id TEXT
-	)`,
-	`CREATE TABLE IF NOT EXISTS temp_storage(
-		name TEXT NOT NULL,
-		size INTEGER NOT NULL,
-		token TEXT NOT NULL,
-		type TEXT NOT NULL,
-		hash TEXT NOT NULL DEFAULT '',
-		created_at TEXT NOT NULL DEFAULT ''
-	)`,
-	`CREATE TABLE IF NOT EXISTS attachments(
-		name TEXT NOT NULL,
-		size INTEGER NOT NULL,
-		token TEXT NOT NULL,
-		type TEXT NOT NULL,
-		unic_id INTEGER,
-		date TEXT NOT NULL CHECK (date = strftime('%Y-%m-%d', date))
-	)`,
-	`CREATE TABLE IF NOT EXISTS users(
-		id            INTEGER PRIMARY KEY AUTOINCREMENT,
-		username      TEXT NOT NULL UNIQUE,
-		password_hash TEXT NOT NULL,
-		must_change_password INTEGER NOT NULL DEFAULT 0,
-		created_at    TEXT NOT NULL DEFAULT (datetime('now'))
-	)`,
-
-	`CREATE TABLE IF NOT EXISTS sessions(
-		token      TEXT PRIMARY KEY,
-		user_id    INTEGER NOT NULL,
-		expires_at TEXT NOT NULL,
-		created_at TEXT NOT NULL DEFAULT (datetime('now')),
-		FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-	)`,
-	`CREATE TABLE IF NOT EXISTS scheduled_messages(
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		user_id INTEGER,
-		scheduled_at TEXT NOT NULL,
-		payload TEXT NOT NULL,
-		status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sending','sent','error')),
-		created_at TEXT NOT NULL,
-		sent_at TEXT,
-		broadcast_id INTEGER,
-		started_at TEXT
-	)`,
-	`CREATE TABLE IF NOT EXISTS broadcasts(
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		user_id INTEGER NOT NULL,
-		kind TEXT NOT NULL DEFAULT 'send',
-		payload TEXT NOT NULL,
-		status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','running','completed','partial','failed','cancelled')),
-		total INTEGER NOT NULL DEFAULT 0,
-		sent INTEGER NOT NULL DEFAULT 0,
-		failed INTEGER NOT NULL DEFAULT 0,
-		scheduled_id INTEGER,
-		history_id INTEGER,
-		created_at TEXT NOT NULL,
-		started_at TEXT,
-		finished_at TEXT
-	)`,
-	`CREATE TABLE IF NOT EXISTS broadcast_targets(
-		id INTEGER PRIMARY KEY AUTOINCREMENT,
-		broadcast_id INTEGER NOT NULL,
-		chat_id TEXT NOT NULL,
-		status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','sent','error','cancelled')),
-		mid TEXT NOT NULL DEFAULT '',
-		error TEXT NOT NULL DEFAULT '',
-		attempts INTEGER NOT NULL DEFAULT 0,
-		updated_at TEXT NOT NULL DEFAULT '',
-		FOREIGN KEY (broadcast_id) REFERENCES broadcasts(id) ON DELETE CASCADE
-	)`,
-}
-
 func Init(cfg Config) error {
 	d, err := Open(cfg)
 	if err != nil {
@@ -223,7 +136,7 @@ func Open(cfg Config) (*DB, error) {
 
 	// _pragma_key применяется к каждому соединению из пула автоматически.
 	dsn := fmt.Sprintf(
-		"file:%s?_pragma_key=%s&_pragma_cipher_page_size=%d&_busy_timeout=5000&_foreign_keys=on",
+		"file:%s?_pragma_key=%s&_pragma_cipher_page_size=%d&_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL&_synchronous=NORMAL",
 		cfg.Path,
 		url.QueryEscape(cfg.Password),
 		cfg.CipherPageSize,
@@ -234,7 +147,10 @@ func Open(cfg Config) (*DB, error) {
 		return nil, fmt.Errorf("storage: sql.Open: %w", err)
 	}
 
-	// SQLite плохо переносит параллельные писатели — ограничим пул.
+	// SQLCipher и очередь рассылки требуют предсказуемого порядка записи.
+	// WAL уже включён в DSN, но пул из одного соединения оставлен осознанно:
+	// так исключены гонки между планировщиком, очередью и HTTP-обработчиками.
+	// При необходимости масштабирования чтения значение можно поднять до 2–4.
 	sqlDB.SetMaxOpenConns(1)
 
 	if err := sqlDB.Ping(); err != nil {
@@ -242,7 +158,7 @@ func Open(cfg Config) (*DB, error) {
 		return nil, fmt.Errorf("storage: ping: %w", err)
 	}
 
-	if err := applySchema(sqlDB); err != nil {
+	if err := applyMigrations(sqlDB); err != nil {
 		sqlDB.Close()
 		return nil, err
 	}
@@ -250,68 +166,127 @@ func Open(cfg Config) (*DB, error) {
 	return &DB{DB: sqlDB, path: cfg.Path}, nil
 }
 
-// applySchema создаёт все таблицы и применяет лёгкие миграции в одной транзакции.
-func applySchema(db *sql.DB) error {
+// applyMigrations применяет встроенные SQL-миграции, каждую в своей транзакции.
+// Уже применённые версии фиксируются в schema_migrations.
+func applyMigrations(db *sql.DB) error {
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations(
+		version    TEXT PRIMARY KEY,
+		applied_at TEXT NOT NULL
+	)`); err != nil {
+		return fmt.Errorf("storage: create schema_migrations: %w", err)
+	}
+
+	entries, err := migrations.FS.ReadDir(".")
+	if err != nil {
+		return fmt.Errorf("storage: read migrations: %w", err)
+	}
+
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".sql") {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		var applied int
+		if err := db.QueryRow(
+			`SELECT COUNT(1) FROM schema_migrations WHERE version = ?`, name,
+		).Scan(&applied); err != nil {
+			return fmt.Errorf("storage: check migration %s: %w", name, err)
+		}
+		if applied > 0 {
+			continue
+		}
+
+		script, err := migrations.FS.ReadFile(name)
+		if err != nil {
+			return fmt.Errorf("storage: read migration %s: %w", name, err)
+		}
+		if err := runMigration(db, name, string(script)); err != nil {
+			return err
+		}
+	}
+
+	return migrateScheduledToUTC(db)
+}
+
+func runMigration(db *sql.DB, name, script string) error {
 	tx, err := db.Begin()
 	if err != nil {
-		return fmt.Errorf("storage: begin: %w", err)
+		return fmt.Errorf("storage: begin migration %s: %w", name, err)
 	}
 	defer tx.Rollback()
 
-	for i, stmt := range schema {
-		if _, err := tx.Exec(stmt); err != nil {
-			return fmt.Errorf("storage: схема[%d]: %w", i, err)
-		}
-	}
-
-	migrations := []struct {
-		table  string
-		column string
-		ddl    string
-	}{
-		{"users", "must_change_password", `ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0`},
-		{"temp_storage", "hash", `ALTER TABLE temp_storage ADD COLUMN hash TEXT NOT NULL DEFAULT ''`},
-		{"temp_storage", "created_at", `ALTER TABLE temp_storage ADD COLUMN created_at TEXT NOT NULL DEFAULT ''`},
-		{"scheduled_messages", "broadcast_id", `ALTER TABLE scheduled_messages ADD COLUMN broadcast_id INTEGER`},
-		{"scheduled_messages", "started_at", `ALTER TABLE scheduled_messages ADD COLUMN started_at TEXT`},
-	}
-	for _, migration := range migrations {
-		exists, err := columnExists(tx, migration.table, migration.column)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			if _, err := tx.Exec(migration.ddl); err != nil {
-				return fmt.Errorf("storage: migrate %s.%s: %w", migration.table, migration.column, err)
+	for _, stmt := range splitSQLStatements(script) {
+		if table, column, ok := addColumnTarget(stmt); ok {
+			exists, err := columnExists(tx, table, column)
+			if err != nil {
+				return err
+			}
+			if exists {
+				continue
 			}
 		}
-	}
-
-	indexes := []string{
-		`CREATE INDEX IF NOT EXISTS idx_broadcasts_status ON broadcasts(status, created_at)`,
-		`CREATE INDEX IF NOT EXISTS idx_broadcast_targets_broadcast ON broadcast_targets(broadcast_id, status)`,
-		`CREATE INDEX IF NOT EXISTS idx_scheduled_status_time ON scheduled_messages(status, scheduled_at)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_temp_storage_hash ON temp_storage(hash) WHERE hash <> ''`,
-	}
-	for _, stmt := range indexes {
 		if _, err := tx.Exec(stmt); err != nil {
-			return fmt.Errorf("storage: create index: %w", err)
+			return fmt.Errorf("storage: migration %s: %w", name, err)
 		}
 	}
 
-	if err := migrateScheduledToUTC(tx); err != nil {
-		return err
-	}
 	if _, err := tx.Exec(
-		`UPDATE temp_storage SET created_at = ? WHERE created_at = ''`,
-		time.Now().UTC().Format(time.RFC3339)); err != nil {
-		return fmt.Errorf("storage: backfill temp_storage.created_at: %w", err)
+		`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`,
+		name, time.Now().UTC().Format(time.RFC3339),
+	); err != nil {
+		return fmt.Errorf("storage: record migration %s: %w", name, err)
 	}
-
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("storage: commit: %w", err)
+		return fmt.Errorf("storage: commit migration %s: %w", name, err)
 	}
 	return nil
+}
+
+// splitSQLStatements делит скрипт на отдельные выражения. Миграции не содержат
+// "--" внутри строковых литералов, поэтому построчное удаление комментариев
+// безопасно.
+func splitSQLStatements(script string) []string {
+	var cleaned strings.Builder
+	for _, line := range strings.Split(script, "\n") {
+		if idx := strings.Index(line, "--"); idx >= 0 {
+			line = line[:idx]
+		}
+		cleaned.WriteString(line)
+		cleaned.WriteString("\n")
+	}
+
+	var statements []string
+	for _, chunk := range strings.Split(cleaned.String(), ";") {
+		if stmt := strings.TrimSpace(chunk); stmt != "" {
+			statements = append(statements, stmt)
+		}
+	}
+	return statements
+}
+
+// addColumnTarget распознаёт ALTER TABLE ... ADD COLUMN, чтобы не выполнять
+// его повторно на базе, где колонка уже существует.
+func addColumnTarget(stmt string) (table, column string, ok bool) {
+	fields := strings.Fields(stmt)
+	if len(fields) < 6 {
+		return "", "", false
+	}
+	if !strings.EqualFold(fields[0], "ALTER") ||
+		!strings.EqualFold(fields[1], "TABLE") ||
+		!strings.EqualFold(fields[3], "ADD") ||
+		!strings.EqualFold(fields[4], "COLUMN") {
+		return "", "", false
+	}
+	table = strings.Trim(fields[2], "\"`")
+	column = strings.Trim(fields[5], "\"`")
+	if table == "" || column == "" {
+		return "", "", false
+	}
+	return table, column, true
 }
 
 func columnExists(tx *sql.Tx, table, column string) (bool, error) {
@@ -339,8 +314,14 @@ func columnExists(tx *sql.Tx, table, column string) (bool, error) {
 }
 
 // migrateScheduledToUTC переводит старые локальные значения scheduled_at
-// в RFC3339 UTC. Новые записи сразу пишутся в UTC.
-func migrateScheduledToUTC(tx *sql.Tx) error {
+// в RFC3339 UTC. Новые записи сразу пишутся в UTC. Функция идемпотентна.
+func migrateScheduledToUTC(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return fmt.Errorf("storage: begin scheduled timestamp migration: %w", err)
+	}
+	defer tx.Rollback()
+
 	rows, err := tx.Query(`SELECT id, scheduled_at FROM scheduled_messages WHERE scheduled_at NOT LIKE '%T%'`)
 	if err != nil {
 		return fmt.Errorf("storage: inspect scheduled timestamps: %w", err)
@@ -375,6 +356,9 @@ func migrateScheduledToUTC(tx *sql.Tx) error {
 			return fmt.Errorf("storage: migrate scheduled timestamp: %w", err)
 		}
 	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("storage: commit scheduled timestamp migration: %w", err)
+	}
 	return nil
 }
 
@@ -395,10 +379,34 @@ func GetDB() *DB { return defaultDB }
 
 //===================== CHATS ============================
 
-func GetChats(id, street, house, uk string) ([]Chat, error) {
+// MaxChatIDLength — максимальная длина ID чата, которую принимает БД.
+const MaxChatIDLength = 64
+
+// NormalizeChatID обрезает пробелы и проверяет ID чата. Формат больше не
+// фиксируется на 15 символах: важны непустота, длина до 64 символов и
+// отсутствие пробелов/управляющих символов.
+func NormalizeChatID(raw string) (string, error) {
+	id := strings.TrimSpace(raw)
+	if id == "" {
+		return "", errors.New("ID чата не может быть пустым")
+	}
+	if utf8.RuneCountInString(id) > MaxChatIDLength {
+		return "", fmt.Errorf("ID чата длиннее %d символов", MaxChatIDLength)
+	}
+	for _, r := range id {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return "", errors.New("ID чата не должен содержать пробелы и управляющие символы")
+		}
+	}
+	return id, nil
+}
+
+// GetChatsPage возвращает страницу чатов и общее количество подходящих строк.
+// limit <= 0 означает отсутствие ограничения (для внутренних вызовов).
+func GetChatsPage(id, street, house, uk string, limit, offset int) ([]Chat, int, error) {
 	d := defaultDB
 	if d == nil || d.DB == nil {
-		return nil, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
+		return nil, 0, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
 	}
 
 	var conditions []string
@@ -421,27 +429,48 @@ func GetChats(id, street, house, uk string) ([]Chat, error) {
 		params = append(params, "%"+uk+"%")
 	}
 
-	query := "SELECT id, address, street, house, uk FROM chats"
+	where := ""
 	if len(conditions) > 0 {
-		query += " WHERE " + strings.Join(conditions, " AND ")
+		where = " WHERE " + strings.Join(conditions, " AND ")
+	}
+
+	var total int
+	if err := d.QueryRow("SELECT COUNT(*) FROM chats"+where, params...).Scan(&total); err != nil {
+		return nil, 0, fmt.Errorf("ошибка при подсчёте чатов: %w", err)
+	}
+
+	query := "SELECT id, address, street, house, uk FROM chats" + where + " ORDER BY id"
+	args := append([]interface{}{}, params...)
+	if limit > 0 {
+		query += " LIMIT ? OFFSET ?"
+		args = append(args, limit, offset)
 	}
 	slog.Debug("database query", "query", query)
 
-	rows, err := d.Query(query, params...)
+	rows, err := d.Query(query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("ошибка при поиске чатов: %w", err)
+		return nil, 0, fmt.Errorf("ошибка при поиске чатов: %w", err)
 	}
 	defer rows.Close()
 
-	var chats []Chat
+	chats := []Chat{}
 	for rows.Next() {
 		var c Chat
 		if err := rows.Scan(&c.ID, &c.Address, &c.Street, &c.House, &c.UK); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		chats = append(chats, c)
 	}
-	return chats, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	return chats, total, nil
+}
+
+// GetChats оставлен для вызовов, которым нужен полный список.
+func GetChats(id, street, house, uk string) ([]Chat, error) {
+	chats, _, err := GetChatsPage(id, street, house, uk, 0, 0)
+	return chats, err
 }
 
 func AddChat(id, address, street, house, uk string) error {
@@ -571,19 +600,49 @@ func AddNewMessagesInf(mids []string, text string, names []string, sizes []int64
 	return unicID, nil
 }
 
-func GetMessagesDB() ([]UnicMessage, error) {
+// GetMessagesPage возвращает страницу истории рассылок и общее количество
+// сообщений с учётом фильтра по датам (формат YYYY-MM-DD). Вложения
+// загружаются одним запросом, без N+1.
+func GetMessagesPage(limit, offset int, dateFrom, dateTo string) ([]UnicMessage, int, error) {
 	d := defaultDB
 	if d == nil || d.DB == nil {
-		return nil, fmt.Errorf("database: соединение не инициализировано")
+		return nil, 0, fmt.Errorf("database: соединение не инициализировано")
 	}
 
-	// === Проход 1: только сообщения ===
-	rows, err := d.Query(`SELECT unic_id, text, attachments, date FROM unic_messages`)
+	var conditions []string
+	var params []interface{}
+	if dateFrom != "" {
+		conditions = append(conditions, "date >= ?")
+		params = append(params, dateFrom)
+	}
+	if dateTo != "" {
+		conditions = append(conditions, "date <= ?")
+		params = append(params, dateTo)
+	}
+	where := ""
+	if len(conditions) > 0 {
+		where = " WHERE " + strings.Join(conditions, " AND ")
+	}
+
+	var total int
+	if err := d.QueryRow("SELECT COUNT(*) FROM unic_messages"+where, params...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	query := "SELECT unic_id, text, attachments, date FROM unic_messages" + where +
+		" ORDER BY unic_id DESC"
+	args := append([]interface{}{}, params...)
+	if limit > 0 {
+		query += " LIMIT ? OFFSET ?"
+		args = append(args, limit, offset)
+	}
+
+	rows, err := d.Query(query, args...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
-	var messages []UnicMessage
+	messages := []UnicMessage{}
 	for rows.Next() {
 		var (
 			m    UnicMessage
@@ -591,42 +650,66 @@ func GetMessagesDB() ([]UnicMessage, error) {
 		)
 		if err := rows.Scan(&m.UnicID, &m.Text, &flag, &m.Date); err != nil {
 			rows.Close()
-			return nil, err
+			return nil, 0, err
 		}
 		m.Attachments = []Attachment{}
 		messages = append(messages, m)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return nil, err
+		return nil, 0, err
 	}
-	rows.Close() // ← закрываем ДО второго прохода, освобождаем соединение
+	rows.Close()
 
-	// === Проход 2: вложения для каждого сообщения ===
+	if err := loadAttachments(d, messages); err != nil {
+		return nil, 0, err
+	}
+	return messages, total, nil
+}
+
+// loadAttachments одним запросом подгружает вложения для набора сообщений.
+func loadAttachments(d *DB, messages []UnicMessage) error {
+	if len(messages) == 0 {
+		return nil
+	}
+
+	placeholders := make([]string, len(messages))
+	args := make([]interface{}, len(messages))
+	positions := make(map[int64]int, len(messages))
 	for i := range messages {
-		attRows, err := d.Query(
-			`SELECT name, size, token, type, date FROM attachments WHERE unic_id = ?`,
-			messages[i].UnicID)
-		if err != nil {
-			return nil, err
-		}
+		placeholders[i] = "?"
+		args[i] = messages[i].UnicID
+		positions[messages[i].UnicID] = i
+	}
 
-		for attRows.Next() {
-			var a Attachment
-			if err := attRows.Scan(&a.Name, &a.Size, &a.Token, &a.Type, &a.Date); err != nil {
-				attRows.Close()
-				return nil, err
-			}
+	rows, err := d.Query(
+		`SELECT unic_id, name, size, token, type, date FROM attachments WHERE unic_id IN (`+
+			strings.Join(placeholders, ",")+`) ORDER BY unic_id, name`,
+		args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			unicID int64
+			a      Attachment
+		)
+		if err := rows.Scan(&unicID, &a.Name, &a.Size, &a.Token, &a.Type, &a.Date); err != nil {
+			return err
+		}
+		if i, ok := positions[unicID]; ok {
 			messages[i].Attachments = append(messages[i].Attachments, a)
 		}
-		if err := attRows.Err(); err != nil {
-			attRows.Close()
-			return nil, err
-		}
-		attRows.Close() // ← закрываем на каждой итерации, не через defer
 	}
+	return rows.Err()
+}
 
-	return messages, nil
+// GetMessagesDB оставлен для вызовов, которым нужна вся история.
+func GetMessagesDB() ([]UnicMessage, error) {
+	messages, _, err := GetMessagesPage(0, 0, "", "")
+	return messages, err
 }
 
 func UpdateUnicMessage(text string, attachments int, unicID int64) error {
