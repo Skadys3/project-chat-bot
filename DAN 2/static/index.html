@@ -1,0 +1,714 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+    <meta charset="UTF-8">
+    <title>ЭХО Центра</title>
+    <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+    <link rel="stylesheet" href="/static/style.css">
+</head>
+
+<body>
+
+    <div class="app show" id="appContainer">
+        <header class="header">
+            <span class="header-icon"></span>
+            <h1 title="это название">ЭХО Центра</h1>
+            <div class="header-controls">
+                <span class="user-badge" id="userBadge">Разработано Центральным РЖА</span>
+                <!-- <button class="exit-btn" id="exitbtn" title="Выйти из аккаунта">Выход</button> -->
+                <button class="settings-btn" id="settingsBtn" title="Открыть настройки">⚙️</button>
+            </div>
+        </header>
+
+        <nav class="tabs" id="tabNav">
+            <button class="tab-btn active" data-tab="send" title="Создание и отправка сообщений">✉️ Отправка</button>
+            <button class="tab-btn" data-tab="messages"
+                title="История рассылок. Редактирование и удаление рассылок">📩История</button>
+            <button class="tab-btn" data-tab="editor" title="Редактирование списка чатов">✏️ Редактор</button>
+            <button class="tab-btn" data-tab="scheduled" title="Отложенные задачи">⏰ Запланированные</button>
+            <button class="tab-btn" data-tab="instruction" title="Инструкция по использованию">📖 Инструкция</button>
+        </nav>
+
+        <!-- ===== ВКЛАДКА: ОТПРАВКА ===== -->
+        <div class="tab-content active" id="tab-send">
+            <section class="card">
+                <div class="card-title">
+                    <span class="emoji">📝</span> Сообщение
+                </div>
+                <label style="font-weight:500; font-size:14px; display:block; margin-bottom:4px;">Текст</label>
+                <textarea id="message" rows="3" placeholder="Введите текст сообщения..."
+                    title="Основной текст сообщения. Можно использовать Markdown, если включено ниже."></textarea>
+
+                <div class="markdown-toggle">
+                    <input type="checkbox" id="markdownToggle" checked style="display:none;"
+                        title="Включить форматирование Markdown (жирный, курсив, списки, ссылки)" />
+                    <span class="markdown-hint"># заголовок > цитата *курсив* **жирный** ~~зачеркнутый~~
+                        ++подчеркнутый++</span>
+                </div>
+
+                <label
+                    style="font-weight:500; font-size:14px; display:block; margin-top:14px; margin-bottom:4px;">Вложения
+                    (до 10 файлов)</label>
+                <div class="drop-zone" id="dropZoneSend" title="Перетащите файлы сюда или кликните для выбора">
+                    <div class="drop-zone-content">
+                        <span class="drop-icon">📎</span>
+                        <span class="drop-text">Перетащите файлы сюда или <strong>нажмите</strong> для выбора</span>
+                        <span class="drop-hint">Максимум 12: фото - 50 МБ и видео - 250 МБ каждый</span>
+                        <span class="drop-hint">Максимум 1: файл - 4 ГБ, аудио - 256 МБ</span>
+                    </div>
+                </div>
+                <input type="file" id="fileInput" style="display: none;" multiple />
+
+
+                <div class="progress" id="uploadProgress">
+                    <span>⏳ Загружено <span id="uploadedCount">0</span> из <span id="totalCount">0</span></span>
+                    <div class="bar" id="uploadBar" style="width:0%"></div>
+                </div>
+
+                <div class="files-info" id="filesInfo">
+                    <strong>Загруженные файлы</strong>
+                    <ul id="filesList"></ul>
+                    <button class="btn btn-outline" id="clearFilesBtn" style="margin-top:6px;"
+                        title="Удалить все загруженные файлы">Очистить все</button>
+                </div>
+
+            </section>
+
+            <div style="margin: 30px 5px;"></div>
+
+            <section class="card">
+
+                <div class="card-title">
+                    <span class="emoji">📋</span> Чаты
+                    <span class="chat-counter" id="selectedCounter">(отправить в 0 чатов)</span>
+                </div>
+
+                <div class="add-chat-form">
+                    <input type="text" id="searchChatAddress" style="flex:5;" title="Поиск по фрагменту из адреса"
+                        placeholder="Адресс">
+                    <input type="text" id="searchChatUk" style="flex:5;"
+                        title="Поиск по фрагменту из управляющей компании" placeholder="УК">
+                    <button class="btn btn-success" style="flex:1;" title="Поиск чатов соответствующих критериям"
+                        id="searchChatBtn">Поиск</button>
+                </div>
+                <div class="add-chat-form">
+                    <input type="text" id="searchChatHouse" style="flex:1;" title="Строгий поиск по номеру дома"
+                        placeholder="Номер дома">
+                    <input type="text" id="searchChatId" style="flex:5;" title="Строгий поиск по айди чата"
+                        placeholder="ID чата (например -12345678901234)">
+                </div>
+
+                <div class="chat-list" id="chatsList">
+                    <div style="color: #999; text-align: center; padding: 20px;">Загрузка чатов...</div>
+                </div>
+
+                <button class="btn btn-primary" title="Выбрать все | Сбросить все" id="selectAllBtn">Выбрать
+                    все</button>
+
+            </section>
+
+            <div style="margin: 30px 5px;"></div>
+
+            <section class="card">
+
+                <div class="card-title">
+                    <span class="emoji">✉️</span> Отправка
+                </div>
+
+                <div class="schedule-toggle">
+                    <input type="checkbox" id="scheduleToggle" class="hidden" />
+                    <label for="scheduleToggle" class="schedule-label">
+                        <span class="schedule-check"></span>
+                        ⏰ Отложенная отправка
+                    </label>
+                </div>
+
+                <div class="schedule-input hidden" id="scheduleInput">
+                    <label class="field-label">Дата и время отправки</label>
+                    <input type="datetime-local" id="scheduledAt"
+                        title="Выберите дату и время (локальное время сервера)">
+                </div>
+
+                <!-- <div class="scheduled-info hidden" id="scheduledInfo">
+                    <strong>Запланированные рассылки</strong>
+                    <ul id="scheduledList" class="scheduled-list"></ul>
+                </div> -->
+
+                <div id="timeEstimate" class="time-estimate" style="display:none;"></div>
+
+                <div id="progressIndicator" class="progress-indicator">
+                    <div class="progress-text">
+                        <span id="progressLabel">Отправка...</span>
+                        <span id="progressPercent">0%</span>
+                    </div>
+                    <div class="progress-bar">
+                        <div class="progress-fill" id="progressFill" style="width:0%;"></div>
+                    </div>
+                </div>
+
+                <div class="flex-row" style="margin-top:16px; max-width: 400px;">
+                    <button class="btn btn-primary" id="sendButton" style="flex:1;"
+                        title="Отправить сообщение во все выбранные чаты">🚀 Отправить</button>
+                    <button class="btn btn-outline" id="previewButton" style="flex:1;"
+                        title="Показать предпросмотр сообщения с форматированием">👁️ Предпросмотр</button>
+                </div>
+                <div class="status" id="status"></div>
+            </section>
+        </div>
+
+        <!-- ===== ВКЛАДКА: СООБЩЕНИЯ ===== -->
+        <div class="tab-content" id="tab-messages">
+            <section class="card">
+                <div class="card-title">
+                    <span class="emoji">📩</span> История рассылок
+                </div>
+
+                <div class="unique-list" id="messagesList">
+                    <div style="color: #999; text-align: center; padding: 20px;">Загрузка сообщений...</div>
+                </div>
+            </section>
+
+            <div style="margin: 30px 5px;"></div>
+
+            <section class="card" style="display: none;" id="editCard">
+                <div class="card-title">
+                    <span class="emoji">✏️</span> Редактор сообщения
+                </div>
+
+                <label style="font-weight:500; font-size:14px; display:block; margin-top:10px;">Новый текст</label>
+                <input type="text" style="display: none;" id="unicid" placeholder="Уникальный ID сообщение">
+                <textarea id="editText" rows="2" placeholder="Введите новый текст..."
+                    title="Новый текст для сообщения"></textarea>
+
+                <label style="font-weight:500; font-size:14px; display:block; margin-top:14px;">Новые вложения (заменят
+                    старые)</label>
+                <div class="drop-zone" id="dropZoneEdit" title="Перетащите файлы для замены вложений в сообщении">
+                    <div class="drop-zone-content">
+                        <span class="drop-icon">📎</span>
+                        <span class="drop-text">Перетащите файлы сюда или <strong>нажмите</strong> для выбора</span>
+                        <span class="drop-hint">Максимум 12: фото - 50 МБ и видео - 250 МБ каждый</span>
+                        <span class="drop-hint">Максимум 1: файл - 4 ГБ, аудио - 256 МБ</span>
+                    </div>
+                    <input type="file" id="editFileInput" multiple style="display:none;" />
+                </div>
+                <div class="progress" id="editUploadProgress">
+                    <span>⏳ Загружено <span id="editUploadedCount">0</span> из <span id="editTotalCount">0</span></span>
+                    <div class="bar" id="editUploadBar" style="width:0%"></div>
+                </div>
+                <div class="files-info" id="editFilesInfo">
+                    <strong>Файлы для редактирования</strong>
+                    <ul id="editFilesList"></ul>
+                    <button class="btn btn-outline" id="editClearFilesBtn" style="margin-top:6px;"
+                        title="Очистить файлы для редактирования">Очистить</button>
+                </div>
+
+                <div class="flex-row" style="margin-top:16px; max-width: 600px;">
+                    <button class="btn btn-primary" id="editSendButton" style="flex:1;"
+                        title="Отправить изменения в сообщение">✏️ Редактировать</button>
+                    <button class="btn btn-danger" id="editCancleButton" style="flex:1;"
+                        title="Отменить редактирование">❌ Отмена</button>
+                    <button class="btn btn-outline" id="editpreviewButton" style="flex:1;"
+                        title="Показать предпросмотр сообщения с форматированием">👁️ Предпросмотр</button>
+                </div>
+            </section>
+        </div>
+
+        <!-- ===== ВКЛАДКА: РЕДАКТОР ===== -->
+        <div class="tab-content" id="tab-editor">
+            <!-- == СЕКЦИЯ: Добавить чат == -->
+            <section class="card">
+
+                <div class="card-title">
+                    <span class="emoji">➕</span> Добавить чат
+                </div>
+
+                <div class="add-chat-form">
+                    <input type="text" id="newChatAddress" style="flex:1;"
+                        title="Адрес дома. Обычно совпадает с названием чата( не включает почтовый индекс и страну, но это не обязательно)"
+                        placeholder="Адресс дома">
+                </div>
+                <div class="add-chat-form">
+                    <input type="text" id="newChatUk" style="flex:1;" title="Управляющая компания" placeholder="УК">
+                </div>
+                <div class="add-chat-form">
+                    <input type="text" id="newChatId" style="flex:3;"
+                        title="Айди чата можно посмотреть в конце ссылки на чат в браузере"
+                        placeholder="ID чата (например -12345678901234)">
+                    <input type="text" id="newChatStreet" style="flex:1;"
+                        title="Название улицы. Начинаеться с сокращеного обазначения: ул., пр-кт., пер., наб. (пр-кт. Невский)"
+                        placeholder="Улица">
+                    <input type="text" id="newChatHouse" style="flex:1;"
+                        title="Только номер дома (Пример: 42, 13-15, 8/36)" placeholder="Номер дома">
+                </div>
+                <div class="add-chat-form">
+                    <div style="flex: 1;"></div>
+                    <button class="btn btn-warning" id="addChatBtn" title="Добавить чат в базу данных">Добавить
+                        чат</button>
+                </div>
+            </section>
+
+            <div style="margin: 30px 5px;"></div>
+
+            <!-- == СЕКЦИЯ: Импортировать чаты из XL == -->
+            <section class="card">
+                <div class="card-title">
+                    <span class="emoji">➕</span> Импорт/экспорт списка чатов
+                </div>
+
+                <label
+                    style="font-weight:500; font-size:14px; display:block; margin-top:14px; margin-bottom:4px;">Добавить
+                    чаты из xlsx</label>
+
+                <div class="drop-zone" id="dropZoneImport" title="Перетащите файлы для замены вложений в сообщении">
+                    <div class="drop-zone-content">
+                        <span class="drop-icon">📎</span>
+                        <span class="drop-text">Перетащите файлы сюда или <strong>нажмите</strong> для выбора</span>
+                        <span class="drop-hint">1 файл xlsx</span>
+                    </div>
+                    <input type="file" id="ImportFileInput" multiple style="display:none;" />
+                </div>
+                <div class="progress" id="ImportUploadProgress">
+                    <span>⏳ Загружено <span id="ImportUploadedCount">0</span> из <span
+                            id="ImportTotalCount">0</span></span>
+                    <div class="bar" id="ImportUploadBar" style="width:0%"></div>
+                </div>
+                <div class="add-chat-form">
+                    <div style="flex: 1;"></div>
+                    <button class="btn btn-primary" title="Экспорт списка всех чатов из базы данных в xlsx файл"
+                        id="exportBdBtn">Скачать
+                        xlsx</button>
+                </div>
+
+            </section>
+
+            <div style="margin: 30px 5px;"></div>
+
+            <!-- == СЕКЦИЯ: Список чатов == -->
+            <section class="card">
+
+                <div class="card-title">
+                    <span class="emoji">📋</span> Список чатов
+                </div>
+
+                <div class="add-chat-form">
+                    <input type="text" id="editSearchChatAddress" style="flex:5;" title="Поиск по фрагменту из адреса"
+                        placeholder="Адресс">
+                    <input type="text" id="editSearchChatUk" style="flex:5;"
+                        title="Поиск по фрагменту из управляющей компании" placeholder="УК">
+                    <button class="btn btn-success" style="flex:1;" title="Поиск чатов соответствующих критериям"
+                        id="editSearchChatBtn">Поиск</button>
+                </div>
+                <div class="add-chat-form">
+                    <input type="text" id="editSearchChatHouse" style="flex:1;" title="Строгий поиск по номеру дома"
+                        placeholder="Номер дома">
+                    <input type="text" id="editSearchChatId" style="flex:5;" title="Строгий поиск по айди чата"
+                        placeholder="ID чата (например -12345678901234)">
+                </div>
+
+                <div class="edit-list" id="editChatsList">
+                    <div style="color: #999; text-align: center; padding: 20px;">Загрузка чатов...</div>
+                </div>
+
+                <div class="flex-row" style="margin-top:16px; max-width: 200px;">
+                    <button class="btn btn-primary" id="selectErrorBtn" style="flex:1; display: none;"
+                        title="Выделеть чаты, в которые неотправились сообщения, для повторной рассылки">Выделить
+                        неотправленные</button>
+                </div>
+
+            </section>
+
+            <div style="margin: 30px 5px;"></div>
+
+            <!-- == СЕКЦИЯ: Редактировать информацию о чате == -->
+            <section class="card" style="display: none;" id="editChatCard">
+                <div class="card-title">
+                    <span class="emoji">✏️</span> Редактировать информацию о чате
+                </div>
+
+                <div class="add-chat-form">
+                    <input type="text" id="editChatAddress" style="flex:1;"
+                        title="Адрес дома. Обычно совпадает с названием чата( не включает почтовый индекс и страну, но это не обязательно)"
+                        placeholder="Адресс дома">
+                </div>
+                <div class="add-chat-form">
+                    <input type="text" id="editChatUk" style="flex:1;" title="Управляющая компания" placeholder="УК">
+                </div>
+                <div class="add-chat-form">
+                    <input type="text" disabled id="editChatId" style="flex:2; color: var(--text-secondary)"
+                        title="Айди чата нельзя изменить. Если айди неверен, то вы можете удалить чат и создать его заново с правильным айди"
+                        placeholder="ID чата (например -12345678901234)">
+                    <input type="text" id="editChatStreet" style="flex:2;"
+                        title="Название улицы. Начинаеться с сокращеного обазначения: ул., пр-кт., пер., наб. (пр-кт. Невский)"
+                        placeholder="Улица">
+                    <input type="text" id="editChatHouse" style="flex:1;"
+                        title="Только номер дома (Пример: 42, 13-15, 8/36)" placeholder="Номер дома">
+                </div>
+
+                <div class="flex-row" style="margin-top:16px; max-width: 400px;">
+                    <button class="btn btn-primary" id="editChatButton" style="flex:1;"
+                        title="Отправить изменения в базу данных">✏️ Редактировать</button>
+                    <button class="btn btn-danger" id="editChatCancleButton" style="flex:1;"
+                        title="Отменить редактирование">❌ Отмена</button>
+                </div>
+            </section>
+        </div>
+
+
+        <!-- ===== ВКЛАДКА: ЗАПЛАНИРОВАННЫЕ ===== -->
+        <div class="tab-content" id="tab-scheduled">
+            <section class="card">
+                <div class="card-title">
+                    <span class="emoji">⏰</span> Запланированные задачи
+                    <button class="btn btn-success" id="refreshScheduledBtn" style="margin-left:auto;"
+                        title="Обновить список запланированных задач">🔄 Обновить</button>
+                </div>
+                <div class="scheduled-list" id="scheduledList">
+                    <p style="color: var(--text-secondary); text-align:center; padding:20px 0;">Нет запланированных
+                        задач</p>
+                </div>
+            </section>
+        </div>
+
+        <!-- ===== ВКЛАДКА: ИНСТРУКЦИЯ ===== -->
+        <div class="tab-content" id="tab-instruction">
+            <section class="card">
+                <div class="card-title">
+                    <span class="emoji">📖</span> Инструкция по использованию
+                </div>
+
+                <div style="display: flex; flex-direction: column; gap: 24px; line-height: 1.7;">
+
+                    <!-- 0. Подсказки -->
+                    <div
+                        style="background: rgba(88,166,255,0.1); border: 1px solid var(--accent-blue); border-radius: var(--radius); padding: 16px 20px;">
+                        <h3 style="margin-bottom: 6px; color: var(--accent-blue);">💡 Подсказки при наведении</h3>
+                        <p>Почти у каждого элемента интерфейса есть <strong>всплывающая подсказка</strong>. Просто
+                            наведите курсор мыши на кнопку, поле ввода или иконку и задержите на секунду — появится
+                            описание того, что делает этот элемент.</p>
+                        <p style="margin-top: 6px; font-size: 13px; color: var(--text-secondary);">
+                            <em>Примеры:</em><br>
+                            • Наведите на кнопку <strong>«🚀 Отправить»</strong> → увидите «Отправить сообщение во все
+                            выбранные чаты».<br>
+                            • Наведите на поле <strong>«Текст»</strong> → увидите «Основной текст сообщения. Можно
+                            использовать Markdown...».<br>
+                            • Наведите на зону загрузки файлов <strong>«📎»</strong> → увидите подсказку о лимитах.
+                        </p>
+                    </div>
+
+                    <!-- 1. Общее описание -->
+                    <div>
+                        <h3 style="margin-bottom: 8px; color: var(--accent-blue);">🚀 Что это за сайт?</h3>
+                        <p>Это инструмент для рассылки сообщений с вложениями в чаты мессенджера <strong>Max</strong> от
+                            имени вашего бота. Вы можете отправлять текст с форматированием, фото, видео, документы и
+                            аудио сразу в несколько чатов, а также редактировать уже отправленные сообщения.</p>
+                    </div>
+
+                    <!-- 2. Вкладки -->
+                    <div>
+                        <h3 style="margin-bottom: 8px; color: var(--accent-blue);">📑 Основные вкладки</h3>
+                        <ul style="padding-left: 20px;">
+                            <li><strong>✉️ Отправка</strong> — создание и отправка новых сообщений.</li>
+                            <li><strong>📩 История</strong> — просмотр, редактирование и удаление уже отправленных
+                                сообщений.</li>
+                            <li><strong>✏️ Редактор</strong> — управление списком чатов (добавление, поиск,
+                                редактирование, удаление).</li>
+                            <li><strong>📖 Инструкция</strong> — вы сейчас здесь.</li>
+                        </ul>
+                    </div>
+
+                    <!-- 3. Отправка сообщения -->
+                    <div>
+                        <h3 style="margin-bottom: 8px; color: var(--accent-blue);">✉️ Как отправить сообщение</h3>
+                        <ol style="padding-left: 20px;">
+                            <li>Перейдите на вкладку <strong>«Отправка»</strong>.</li>
+                            <li>Введите текст сообщения в поле <strong>«Текст»</strong>.</li>
+                            <li>При необходимости добавьте файлы — перетащите их в зону загрузки или нажмите на неё для
+                                выбора. Поддерживаются фото, видео, документы и аудио.</li>
+                            <li>В блоке <strong>«Чаты»</strong> отметьте галочками нужные чаты. Можно воспользоваться
+                                поиском по адресу, УК, номеру дома или ID чата.</li>
+                            <li>Нажмите кнопку <strong>«🚀 Отправить»</strong>.</li>
+                        </ol>
+                        <div style="background: var(--bg-input); border-radius: 8px; padding: 12px; margin-top: 8px;">
+                            <strong>💡 Пример:</strong><br>
+                            Текст: <code>Уважаемые жильцы! Отключение воды ~~08:00~~ ++переносится на 10:00++</code><br>
+                            Результат: «Уважаемые жильцы! Отключение воды <del>08:00</del> <u>переносится на 10:00</u>»
+                        </div>
+                    </div>
+
+                    <!-- 4. Форматирование текста -->
+                    <div>
+                        <h3 style="margin-bottom: 8px; color: var(--accent-blue);">🎨 Форматирование текста (Markdown)
+                        </h3>
+                        <p>Вы можете использовать специальные символы для оформления текста. Форматирование включено
+                            всегда.</p>
+                        <div style="background: var(--bg-input); border-radius: 8px; padding: 12px; overflow-x: auto;">
+                            <table style="width: 100%; border-collapse: collapse;">
+                                <thead>
+                                    <tr style="border-bottom: 1px solid var(--border-color);">
+                                        <th style="text-align: left; padding: 8px;">Символы</th>
+                                        <th style="text-align: left; padding: 8px;">Результат</th>
+                                        <th style="text-align: left; padding: 8px;">Пример</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <tr style="border-bottom: 1px solid var(--border-color);">
+                                        <td style="padding: 8px;"><code>**текст**</code></td>
+                                        <td style="padding: 8px;"><strong>Жирный</strong></td>
+                                        <td style="padding: 8px;"><code>**Важно!**</code> → <strong>Важно!</strong></td>
+                                    </tr>
+                                    <tr style="border-bottom: 1px solid var(--border-color);">
+                                        <td style="padding: 8px;"><code>*текст*</code></td>
+                                        <td style="padding: 8px;"><em>Курсив</em></td>
+                                        <td style="padding: 8px;"><code>*Примечание*</code> → <em>Примечание</em></td>
+                                    </tr>
+                                    <tr style="border-bottom: 1px solid var(--border-color);">
+                                        <td style="padding: 8px;"><code>~~текст~~</code></td>
+                                        <td style="padding: 8px;"><del>Зачёркнутый</del></td>
+                                        <td style="padding: 8px;"><code>~~Отмена~~</code> → <del>Отмена</del></td>
+                                    </tr>
+                                    <tr style="border-bottom: 1px solid var(--border-color);">
+                                        <td style="padding: 8px;"><code>++текст++</code></td>
+                                        <td style="padding: 8px;"><u>Подчёркнутый</u></td>
+                                        <td style="padding: 8px;"><code>++Новое++</code> → <u>Новое</u></td>
+                                    </tr>
+                                    <tr style="border-bottom: 1px solid var(--border-color);">
+                                        <td style="padding: 8px;"><code># Заголовок</code></td>
+                                        <td style="padding: 8px;"><span
+                                                style="font-size: 1.4em; font-weight: bold;">Заголовок</span></td>
+                                        <td style="padding: 8px;"><code># Важное объявление</code></td>
+                                    </tr>
+                                    <tr>
+                                        <td style="padding: 8px;"><code>&gt; Цитата </code></td>
+                                        <td
+                                            style="padding: 8px; border-left: 3px solid var(--accent-blue); padding-left: 8px;">
+                                            Цитата</td>
+                                        <td style="padding: 8px;"><code>&gt; Постановление №42</code></td>
+                                    </tr>
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <!-- 5. Предпросмотр -->
+                    <div>
+                        <h3 style="margin-bottom: 8px; color: var(--accent-blue);">👁️ Предпросмотр</h3>
+                        <p>Перед отправкой обязательно проверьте, как будет выглядеть сообщение. Нажмите кнопку
+                            <strong>«👁️ Предпросмотр»</strong> — откроется окно с форматированным текстом и списком
+                            вложений. Закрыть окно можно клавишей <strong>Escape</strong>, кликом по крестику или по
+                            тёмному фону.
+                        </p>
+                    </div>
+
+                    <!-- 6. Редактирование сообщений -->
+                    <div>
+                        <h3 style="margin-bottom: 8px; color: var(--accent-blue);">✏️ Как отредактировать или удалить
+                            отправленное сообщение</h3>
+                        <ol style="padding-left: 20px;">
+                            <li>Перейдите на вкладку <strong>«📩 История»</strong>.</li>
+                            <li>Найдите нужное сообщение в списке и <strong>кликните по нему</strong>.</li>
+                            <li>Внизу откроется карточка <strong>«Редактор сообщения»</strong>.</li>
+                            <li>Измените текст и/или загрузите новые файлы (они заменят старые).</li>
+                            <li>Нажмите <strong>«✏️ Редактировать»</strong> — сообщение обновится во всех чатах, куда
+                                было отправлено.</li>
+                            <li>Для удаления сообщения из всех чатов нажмите кнопку <strong>«Удалить»</strong> рядом с
+                                сообщением в списке.</li>
+                        </ol>
+                    </div>
+
+                    <!-- 7. Управление чатами -->
+                    <div>
+                        <h3 style="margin-bottom: 8px; color: var(--accent-blue);">📋 Управление списком чатов</h3>
+                        <p>На вкладке <strong>«✏️ Редактор»</strong> вы можете:</p>
+                        <ul style="padding-left: 20px;">
+                            <li><strong>Добавить чат</strong> — заполните поля (ID, улица, адрес, дом, УК) и нажмите
+                                «Добавить чат».</li>
+                            <li><strong>Найти чат</strong> — используйте поиск по адресу, УК, номеру дома или ID.</li>
+                            <li><strong>Редактировать чат</strong> — кликните по чату в списке, измените данные и
+                                нажмите «Редактировать». <em>ID чата изменить нельзя.</em></li>
+                            <li><strong>Удалить чат</strong> — нажмите кнопку «Удалить» рядом с чатом.</li>
+                        </ul>
+                        <div style="background: var(--bg-input); border-radius: 8px; padding: 12px; margin-top: 8px;">
+                            <strong>💡 Где взять ID чата?</strong><br>
+                            Откройте чат в браузерной версии Max (<code>https://web.max.ru</code>). Посмотрите на
+                            адресную строку — ID чата находится в конце URL после последнего слеша. Например:
+                            <code>https://web.max.ru/<strong>-75512624861749</strong></code> — ID:
+                            <code>-75512624861749</code>.
+                        </div>
+                    </div>
+
+                    <!-- 8. Ограничения -->
+                    <div>
+                        <h3 style="margin-bottom: 8px; color: var(--accent-blue);">⚠️ Ограничения при отправке</h3>
+                        <ul style="padding-left: 20px;">
+                            <li><strong>Фото и видео</strong> — до 12 штук в одном сообщении, до 50 МБ (фото) и 250 МБ
+                                (видео) каждый.</li>
+                            <li><strong>Файлы и аудио</strong> — только 1 штука в сообщении, до 4 ГБ (файл) и 256 МБ
+                                (аудио).</li>
+                            <li>Нельзя смешивать фото/видео с файлами/аудио в одном сообщении.</li>
+                            <li>Количество чатов для одной рассылки не ограничено.</li>
+                        </ul>
+                    </div>
+
+                    <!-- 9. Тема -->
+                    <div>
+                        <h3 style="margin-bottom: 8px; color: var(--accent-blue);">🌓 Тёмная и светлая тема</h3>
+                        <p>Переключайте тему кнопкой <strong>🌙/☀️</strong> в правом верхнем углу. Выбранная тема
+                            сохраняется в браузере.</p>
+                    </div>
+
+                    <!-- 10. Сохранение черновика -->
+                    <div>
+                        <h3 style="margin-bottom: 8px; color: var(--accent-blue);">💾 Черновик</h3>
+                        <p>Введённый текст и загруженные файлы <strong>автоматически сохраняются</strong> в памяти
+                            браузера. Если вы случайно закроете вкладку или обновите страницу — данные не пропадут.
+                            Чтобы очистить черновик, нажмите «Очистить все» в блоке с файлами и удалите текст вручную.
+                        </p>
+                    </div>
+
+                    <!-- 11. Горячие клавиши -->
+                    <div>
+                        <h3 style="margin-bottom: 8px; color: var(--accent-blue);">⌨️ Горячие клавиши</h3>
+                        <ul style="padding-left: 20px;">
+                            <li><strong>Escape</strong> — закрыть окно предпросмотра.</li>
+                        </ul>
+                    </div>
+
+                </div>
+            </section>
+        </div>
+
+
+        <div class="toast-container" id="toastContainer"></div>
+
+        <!-- ===== ПРЕДПРОСМОТР В СТИЛЕ MAX ===== -->
+        <div class="modal-overlay" id="previewModal">
+            <div class="modal-box max-preview-box">
+                <button class="modal-close" id="closePreviewBtn" data-tooltip="Закрыть предпросмотр">&times;</button>
+                <div class="modal-title" style="margin-bottom: 0;">👁️ Предпросмотр сообщения</div>
+
+                <div class="max-chat-bg">
+                    <div class="max-message-row">
+                        <div class="max-avatar">Э</div>
+                        <div class="max-message-content">
+                            <div class="max-sender-name">ЭХО Центра</div>
+                            <div class="max-bubble">
+                                <div class="max-attachments" id="previewFiles"></div>
+                                <div class="max-text" id="previewText"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="preview-hint">Это только предпросмотр. Для отправки нажмите «Отправить».</div>
+            </div>
+        </div>
+
+        <!-- ===== ОКНО НАСТРОЕК ===== -->
+        <div class="modal-overlay" id="settingsModal">
+            <div class="modal-box" style="max-width: 450px;">
+                <button class="modal-close" id="closeSettingsBtn" title="Закрыть настройки">&times;</button>
+                <div class="modal-title">⚙️ Настройки</div>
+
+                <!-- Табы настроек -->
+                <div class="settings-tabs">
+                    <button class="settings-tab active" data-stab="general">Основные</button>
+                    <button class="settings-tab" data-stab="security">Безопасность</button>
+                </div>
+
+                <!-- Вкладка: Основные -->
+                <div class="settings-content active" id="stab-general">
+                    <label class="field-label" style="margin-top: 0;">Задержка между отправками (мс)</label>
+                    <input type="number" disabled id="settingsDefaultDelay" value="700" min="700" max="2000" step="100"
+                        style="margin-bottom: 8px; color: var(--text-secondary)"
+                        title="Сколько миллисекунд ждать перед отправкой в следующий чат">
+
+                    <!-- Пояснение -->
+                    <div
+                        style="background: var(--bg-input); border-radius: 8px; padding: 12px; margin-bottom: 20px; font-size: 13px; color: var(--text-secondary); line-height: 1.5;">
+                        <b>Рекомендуемое значение:</b> 1000 мс (1 секунда).<br>
+                        🔹 <b>От 700 до 1000 мс</b> — быстрая рассылка, но есть риск блокировки.<br>
+                        🔹 <b>От 1000 до 2000 мс</b> — безопасный режим.
+                    </div>
+
+                    <label class="field-label">Тема оформления</label>
+                    <button class="btn btn-outline" id="themeToggle"
+                        style="width: 100%; justify-content: center; margin-bottom: 20px;">
+                        🌓 Сменить тему
+                    </button>
+
+                    <!-- Кнопка выхода -->
+                    <label class="field-label" style="color: var(--accent-red);">Управление аккаунтом</label>
+                    <button class="btn btn-danger" id="exitbtn"
+                        style="width: 100%; justify-content: center; margin-bottom: 10px;">
+                        🚪 Выйти из аккаунта
+                    </button>
+                </div>
+
+                <!-- Вкладка: Безопасность -->
+                <div class="settings-content" id="stab-security">
+                    <label class="field-label" style="margin-top: 0;">Текущий пароль</label>
+                    <div class="password-wrapper">
+                        <input type="password" id="oldPassword" placeholder="Введите старый пароль">
+                        <button type="button" class="password-toggle" data-target="oldPassword">👁️</button>
+                    </div>
+
+                    <label class="field-label">Новый пароль</label>
+                    <div class="password-wrapper">
+                        <input type="password" id="newPassword" placeholder="Минимум 8 символов">
+                        <button type="button" class="password-toggle" data-target="newPassword">👁️</button>
+                    </div>
+
+                    <!-- Индикатор сложности -->
+                    <div class="password-strength">
+                        <div class="password-strength-bar" id="pwdStrengthBar"></div>
+                    </div>
+                    <div class="password-strength-text" id="pwdStrengthText" style="color: var(--text-secondary);">
+                        Сложность пароля</div>
+
+                    <label class="field-label">Подтвердите новый пароль</label>
+                    <div class="password-wrapper">
+                        <input type="password" id="confirmPassword" placeholder="Повторите новый пароль">
+                        <button type="button" class="password-toggle" data-target="confirmPassword">👁️</button>
+                    </div>
+
+                    <div class="flex-row" style="margin-top: 20px;">
+                        <button class="btn btn-warning" id="changePasswordBtn"
+                            style="flex: 1; justify-content: center;">Сменить пароль</button>
+                    </div>
+                </div>
+
+            </div>
+        </div>
+
+        <!-- ===== ОКНО ПОДТВЕРЖДЕНИЯ (КАСТОМНОЕ) ===== -->
+        <div class="modal-overlay" id="confirmModal">
+            <div class="modal-box" style="max-width: 400px; text-align: center; padding: 30px 24px;">
+                <div class="modal-title" style="margin-bottom: 12px; font-size: 20px;">Подтверждение</div>
+                <div id="confirmMessage"
+                    style="color: var(--text-secondary); margin-bottom: 24px; line-height: 1.5; font-size: 15px;">
+                    Вы уверены, что хотите это сделать?
+                </div>
+                <div class="flex-row" style="justify-content: center; gap: 12px;">
+                    <button class="btn btn-danger" id="confirmYesBtn" style="flex: 1; justify-content: center;">Да,
+                        удалить</button>
+                    <button class="btn btn-outline" id="confirmNoBtn"
+                        style="flex: 1; justify-content: center;">Отмена</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- ==================== ПЛАВАЮЩИЙ ПРОГРЕСС ОПЕРАЦИИ ==================== -->
+        <div id="progress-box" class="progress-box">
+            <div id="progress-message" class="progress-message">Ожидание...</div>
+            <div class="progress-track">
+                <div id="progress-bar" class="progress-track-bar"></div>
+            </div>
+            <div id="progress-counter" class="progress-counter">0 / 0</div>
+        </div>
+
+    </div>
+    <script src="static/script.js"></script>
+</body>
+
+</html>

@@ -1,0 +1,133 @@
+package handlers
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"EHO_Center/auth"
+	"EHO_Center/util"
+)
+
+// LoginPage отдаёт HTML-страницу логина.
+// func LoginPage(w http.ResponseWriter, r *http.Request) {
+// 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+// 	w.Write(loginHTML)
+// }
+
+// LoginAPI принимает JSON {username, password}, ставит cookie.
+func LoginAPI(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		util.WriteJSON(w, map[string]any{
+			"error":   "Некорректный JSON",
+			"details": err.Error(),
+		}, http.StatusBadRequest)
+		return
+	}
+
+	if err := auth.Login(w, r, body.Username, body.Password); err != nil {
+		if errors.Is(err, auth.ErrInvalidCredentials) {
+			util.WriteJSON(w, map[string]any{
+				"error": "Неверный логин или пароль",
+				"code":  "INVALID_CREDENTIALS",
+			}, http.StatusUnauthorized)
+			return
+		}
+		util.WriteJSON(w, map[string]any{
+			"error":   "Ошибка входа",
+			"details": err.Error(),
+		}, http.StatusInternalServerError)
+		return
+	}
+
+	util.WriteJSON(w, map[string]any{"success": true}, http.StatusOK)
+}
+
+func (h *Handler) ChangePasswordAPI(w http.ResponseWriter, r *http.Request) {
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{
+			"error": "не авторизован",
+			"code":  "UNAUTHORIZED",
+		}, http.StatusUnauthorized)
+		return
+	}
+
+	// Лимит: 5 попыток за 15 минут на пользователя.
+	key := fmt.Sprintf("pwd:%d", user.ID)
+	if !h.PasswordLimiter.Allow(key, 5) {
+		w.Header().Set("Retry-After", "900")
+		util.WriteJSON(w, map[string]any{
+			"error": "Слишком много попыток. Попробуйте через 15 минут.",
+			"code":  "TOO_MANY_ATTEMPTS",
+		}, http.StatusTooManyRequests)
+		return
+	}
+
+	var body struct {
+		OldPassword string `json:"old_password"`
+		NewPassword string `json:"new_password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		util.WriteJSON(w, map[string]any{
+			"error":   "Некорректный JSON",
+			"details": err.Error(),
+		}, http.StatusBadRequest)
+		return
+	}
+
+	// Проверки входа — до вызова auth.ChangePassword, чтобы дать понятный код ошибки.
+	if len(body.NewPassword) < 8 {
+		util.WriteJSON(w, map[string]any{
+			"error": "Новый пароль должен быть не короче 8 символов",
+			"code":  "WEAK_PASSWORD",
+		}, http.StatusBadRequest)
+		return
+	}
+	if body.OldPassword == body.NewPassword {
+		util.WriteJSON(w, map[string]any{
+			"error": "Новый пароль совпадает со старым",
+			"code":  "SAME_PASSWORD",
+		}, http.StatusBadRequest)
+		return
+	}
+
+	var currentToken string
+	if c, err := r.Cookie("session_token"); err == nil {
+		currentToken = c.Value
+	}
+
+	err := auth.ChangePassword(user.ID, body.OldPassword, body.NewPassword, currentToken)
+	switch {
+	case errors.Is(err, auth.ErrInvalidCredentials):
+		// Старый пароль неверный — отдаём 401 и НЕ раскрываем, был ли
+		// пользователь найден. Это важно против перебора user_id.
+		util.WriteJSON(w, map[string]any{
+			"error": "Неверный текущий пароль",
+			"code":  "INVALID_OLD_PASSWORD",
+		}, http.StatusUnauthorized)
+		return
+	case err != nil:
+		util.WriteJSON(w, map[string]any{
+			"error":   "Ошибка смены пароля",
+			"details": err.Error(),
+		}, http.StatusInternalServerError)
+		return
+	}
+
+	util.WriteJSON(w, map[string]any{"success": true}, http.StatusOK)
+}
+
+// LogoutAPI удаляет сессию.
+func LogoutAPI(w http.ResponseWriter, r *http.Request) {
+	if err := auth.Logout(w, r); err != nil {
+		util.WriteJSON(w, map[string]any{"error": err.Error()}, http.StatusInternalServerError)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true}, http.StatusOK)
+}

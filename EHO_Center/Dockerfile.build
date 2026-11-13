@@ -1,0 +1,30 @@
+FROM debian:stretch
+
+# Добавляем архивные репозитории (stretch — EOL)
+RUN echo "deb http://archive.debian.org/debian stretch main" > /etc/apt/sources.list && \
+    echo "deb http://archive.debian.org/debian-security stretch/updates main" >> /etc/apt/sources.list && \
+    echo "Acquire::Check-Valid-Until false;" > /etc/apt/apt.conf.d/10no-check-valid && \
+    apt-get update && \
+    apt-get install -y --no-install-recommends \
+        gcc make libc6-dev libssl-dev ca-certificates wget && \
+    rm -rf /var/lib/apt/lists/*
+
+# Ставим Go 1.24 (можно заменить на нужную версию)
+RUN wget https://go.dev/dl/go1.27.1.linux-amd64.tar.gz && \
+    tar -C /usr/local -xzf go1.27.1.linux-amd64.tar.gz && \
+    rm go1.27.1.linux-amd64.tar.gz
+
+ENV PATH=$PATH:/usr/local/go/bin
+ENV CGO_ENABLED=1
+ENV GOOS=linux
+ENV GOARCH=amd64
+
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+
+RUN go build -o /out/myapp .
+# Копируем статику и базу в /out/, чтобы их можно было извлечь
+RUN cp -r /src/static /out/static
+RUN cp -r /src/db /out/db

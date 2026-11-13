@@ -1,0 +1,7 @@
+.env
+*.env
+*.db
+*.db-journal
+myapp
+eho-center-linux
+db/

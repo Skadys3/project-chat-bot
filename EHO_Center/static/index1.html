@@ -1,0 +1,121 @@
+<!DOCTYPE html>
+<html lang="ru">
+
+<head>
+    <meta charset="utf-8">
+    <title>Вход</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+            background: #f4f4f8;
+        }
+
+        form {
+            background: #fff;
+            padding: 32px;
+            border-radius: 8px;
+            box-shadow: 0 2px 12px rgba(0, 0, 0, .08);
+            width: 320px;
+        }
+
+        h1 {
+            margin: 0 0 16px;
+            font-size: 20px;
+        }
+
+        label {
+            display: block;
+            margin: 12px 0 4px;
+            font-size: 14px;
+        }
+
+        input {
+            width: 100%;
+            padding: 8px 10px;
+            box-sizing: border-box;
+            border: 1px solid #ccc;
+            border-radius: 4px;
+            font-size: 14px;
+        }
+
+        button {
+            width: 100%;
+            margin-top: 20px;
+            padding: 10px;
+            background: #4a6cf7;
+            color: #fff;
+            border: 0;
+            border-radius: 4px;
+            font-size: 14px;
+            cursor: pointer;
+        }
+
+        button:disabled {
+            background: #99a7d4;
+            cursor: default;
+        }
+
+        .err {
+            color: #c00;
+            font-size: 13px;
+            margin-top: 12px;
+            min-height: 18px;
+        }
+    </style>
+</head>
+
+<body>
+    <form id="loginForm" autocomplete="on">
+        <h1>Вход</h1>
+        <label for="username">Логин</label>
+        <input id="username" name="username" autocomplete="username" required>
+        <label for="password">Пароль</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button type="submit" id="submitBtn">Войти</button>
+        <div class="err" id="err"></div>
+    </form>
+
+    <script>
+        const form = document.getElementById('loginForm');
+        const errEl = document.getElementById('err');
+        const btn = document.getElementById('submitBtn');
+
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            errEl.textContent = '';
+            btn.disabled = true;
+
+            try {
+                const resp = await fetch('/api/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        username: form.username.value,
+                        password: form.password.value,
+                    }),
+                });
+
+                const data = await resp.json().catch(() => ({}));
+
+                if (!resp.ok) {
+                    errEl.textContent = data.error || 'Ошибка входа';
+                    return;
+                }
+
+                // Успех — уходим на главную.
+                window.location.href = '/';
+            } catch (err) {
+                errEl.textContent = 'Сетевая ошибка: ' + err.message;
+            } finally {
+                btn.disabled = false;
+            }
+        });
+    </script>
+</body>
+
+</html>

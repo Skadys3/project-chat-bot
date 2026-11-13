@@ -1,0 +1,1637 @@
+/* ============================================================
+   ЭХО Центра — стили
+   ============================================================ */
+
+/* ==================== ПЕРЕМЕННЫЕ ==================== */
+:root {
+    --bg-primary: #0d1117;
+    --bg-secondary: #161b22;
+    --bg-card: #1c2333;
+    --bg-input: #0d1117;
+    --bg-input-hover: #1c2333;
+    --border-color: #30363d;
+    --text-primary: #e6edf3;
+    --text-secondary: #8b949e;
+    --accent-blue: #58a6ff;
+    --accent-green: #3fb950;
+    --accent-orange: #f0883e;
+    --accent-purple: #bc8cff;
+    --accent-red: #da3633;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    --radius: 12px;
+    --transition: 0.25s ease;
+    --toast-bg: #1c2333;
+    --toast-text: #e6edf3;
+}
+
+[data-theme="light"] {
+    --bg-primary: #f6f8fa;
+    --bg-secondary: #ffffff;
+    --bg-card: #ffffff;
+    --bg-input: #f6f8fa;
+    --bg-input-hover: #ffffff;
+    --border-color: #d0d7de;
+    --text-primary: #1f2328;
+    --text-secondary: #656d76;
+    --shadow: 0 8px 24px rgba(0, 0, 0, 0.1);
+    --toast-bg: #ffffff;
+    --toast-text: #1f2328;
+}
+
+/* ==================== БАЗОВЫЕ СТИЛИ ==================== */
+* {
+    margin: 0;
+    padding: 0;
+    box-sizing: border-box;
+}
+
+body {
+    font-family: 'Inter', sans-serif;
+    background: var(--bg-primary);
+    color: var(--text-primary);
+    min-height: 100vh;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    transition: background var(--transition), color var(--transition);
+}
+
+/* ==================== УТИЛИТЫ ==================== */
+.hidden {
+    display: none;
+}
+
+.flex-row {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+.flex-row>* {
+    flex: 1 1 auto;
+}
+
+.flex-row .btn {
+    flex: 0 0 auto;
+}
+
+.flex-1 {
+    flex: 1;
+}
+
+.flex-2 {
+    flex: 2;
+}
+
+.flex-3 {
+    flex: 3;
+}
+
+.flex-5 {
+    flex: 5;
+}
+
+.input-disabled {
+    color: var(--text-secondary);
+}
+
+.loading-placeholder {
+    color: #999;
+    text-align: center;
+    padding: 20px;
+}
+
+.field-label {
+    font-weight: 500;
+    font-size: 14px;
+    display: block;
+    margin-top: 14px;
+    margin-bottom: 4px;
+}
+
+.card-separator {
+    margin: 30px 5px;
+}
+
+/* Для всех элементов с атрибутом title делаем курсор-вопросик */
+[title] {
+    cursor: help;
+}
+
+/* Стили для отображения кнопок клавиатуры */
+kbd {
+    background: var(--bg-input);
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    padding: 2px 8px;
+    font-family: monospace;
+    font-size: 13px;
+    font-weight: bold;
+    color: var(--accent-blue);
+    box-shadow: 0 2px 0 rgba(0, 0, 0, 0.2);
+    margin: 0 2px;
+}
+
+/* ==================== APP ==================== */
+.app {
+    max-width: 820px;
+    width: 100%;
+    display: none;
+    flex-direction: column;
+    gap: 20px;
+    padding: 20px;
+}
+
+.app.show {
+    display: flex;
+}
+
+/* ==================== INPUT / TEXTAREA / SELECT ==================== */
+input,
+textarea,
+select {
+    background: var(--bg-input);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    padding: 10px 14px;
+    color: var(--text-primary);
+    font-family: 'Inter', sans-serif;
+    font-size: 14px;
+    transition: border-color var(--transition), box-shadow var(--transition);
+    width: 100%;
+}
+
+input:focus,
+textarea:focus,
+select:focus {
+    outline: none;
+    border-color: var(--accent-blue);
+    box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.15);
+}
+
+textarea {
+    resize: vertical;
+    min-height: 60px;
+}
+
+select {
+    appearance: none;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%238b949e' stroke-width='1.5' fill='none'/%3E%3C/svg%3E");
+    background-repeat: no-repeat;
+    background-position: right 12px center;
+    padding-right: 36px;
+}
+
+/* ==================== КНОПКИ ==================== */
+.btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 20px;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    font-weight: 600;
+    font-size: 14px;
+    cursor: pointer;
+    transition: background var(--transition), transform 0.1s, box-shadow var(--transition);
+    text-decoration: none;
+    color: #fff;
+    background: var(--bg-secondary);
+}
+
+.btn:active {
+    transform: scale(0.97);
+}
+
+.btn:disabled {
+    opacity: 0.5;
+    pointer-events: none;
+    transform: none;
+}
+
+.btn-primary {
+    background: var(--accent-blue);
+    border-color: var(--accent-blue);
+}
+
+.btn-primary:hover {
+    background: #4a8fe0;
+    border-color: #4a8fe0;
+    box-shadow: 0 4px 12px rgba(88, 166, 255, 0.3);
+}
+
+.btn-success {
+    background: var(--accent-green);
+    border-color: var(--accent-green);
+}
+
+.btn-success:hover {
+    background: #2ea043;
+    border-color: #2ea043;
+    box-shadow: 0 4px 12px rgba(63, 185, 80, 0.3);
+}
+
+.btn-warning {
+    background: var(--accent-orange);
+    border-color: var(--accent-orange);
+}
+
+.btn-warning:hover {
+    background: #d97a2e;
+    border-color: #d97a2e;
+    box-shadow: 0 4px 12px rgba(240, 136, 62, 0.3);
+}
+
+.btn-danger {
+    background: var(--accent-red);
+    border-color: var(--accent-red);
+}
+
+.btn-danger:hover {
+    background: #c32c29;
+    border-color: #c32c29;
+    box-shadow: 0 4px 12px rgba(218, 54, 51, 0.3);
+}
+
+.btn-outline {
+    background: transparent;
+    border: 1px solid var(--border-color);
+    color: var(--text-secondary);
+}
+
+.btn-outline:hover {
+    background: var(--bg-secondary);
+    color: var(--text-primary);
+}
+
+/* Кнопки в шапке */
+.exit-btn,
+.settings-btn {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 20px;
+    padding: 4px 16px;
+    cursor: pointer;
+    font-size: 14px;
+    color: var(--text-secondary);
+    font-weight: 500;
+    font-family: inherit;
+    transition: all var(--transition);
+}
+
+.settings-btn {
+    padding: 4px 12px;
+    font-size: 16px;
+}
+
+.exit-btn:hover {
+    background: var(--accent-red);
+    border-color: var(--accent-red);
+    color: #fff;
+    box-shadow: 0 4px 12px rgba(218, 54, 51, 0.3);
+}
+
+.settings-btn:hover {
+    border-color: var(--accent-blue);
+    color: var(--text-primary);
+    background: var(--bg-input-hover);
+}
+
+.exit-btn:active,
+.settings-btn:active {
+    transform: scale(0.95);
+}
+
+/* ==================== ШАПКА ==================== */
+.header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 20px 0 10px;
+    border-bottom: 1px solid var(--border-color);
+}
+
+.header-icon {
+    font-size: 32px;
+    line-height: 1;
+}
+
+.header h1 {
+    font-weight: 700;
+    font-size: 26px;
+    background: linear-gradient(135deg, var(--accent-blue), var(--accent-purple));
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+    letter-spacing: -0.5px;
+}
+
+.header-controls {
+    margin-left: auto;
+    display: flex;
+    gap: 12px;
+    align-items: center;
+}
+
+.header-sub,
+.user-badge {
+    font-size: 14px;
+    color: var(--text-secondary);
+    background: var(--bg-secondary);
+    padding: 4px 14px;
+    border-radius: 20px;
+    border: 1px solid var(--border-color);
+}
+
+.theme-toggle {
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-color);
+    border-radius: 20px;
+    padding: 4px 12px;
+    cursor: pointer;
+    font-size: 14px;
+    color: var(--text-secondary);
+    transition: all var(--transition);
+}
+
+.theme-toggle:hover {
+    border-color: var(--accent-blue);
+    color: var(--text-primary);
+}
+
+/* ==================== ВКЛАДКИ ==================== */
+.tabs {
+    display: flex;
+    gap: 6px;
+    border-bottom: 1px solid var(--border-color);
+    padding-bottom: 6px;
+    flex-wrap: wrap;
+}
+
+.tab-btn {
+    background: transparent;
+    border: none;
+    padding: 8px 18px;
+    border-radius: 8px 8px 0 0;
+    font-weight: 600;
+    font-size: 14px;
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: all var(--transition);
+    border-bottom: 2px solid transparent;
+    font-family: inherit;
+}
+
+.tab-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+}
+
+.tab-btn.active {
+    color: var(--accent-blue);
+    border-bottom-color: var(--accent-blue);
+    background: var(--bg-secondary);
+}
+
+.tab-content {
+    display: none;
+    animation: fadeInUp 0.3s ease;
+}
+
+.tab-content.active {
+    display: block;
+}
+
+/* ==================== КАРТОЧКИ ==================== */
+.card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius);
+    padding: 20px 24px;
+    box-shadow: var(--shadow);
+    transition: border-color var(--transition), box-shadow var(--transition), background var(--transition);
+}
+
+.card:hover {
+    border-color: var(--accent-blue);
+    box-shadow: 0 8px 28px rgba(88, 166, 255, 0.08);
+}
+
+.card-title {
+    font-weight: 600;
+    font-size: 16px;
+    margin-bottom: 16px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    color: var(--text-primary);
+}
+
+.card-title .emoji {
+    font-size: 20px;
+}
+
+/* ==================== ЗОНА ЗАГРУЗКИ ФАЙЛОВ ==================== */
+.drop-zone {
+    border: 2px dashed var(--border-color);
+    border-radius: var(--radius);
+    padding: 24px 16px;
+    text-align: center;
+    transition: border-color var(--transition), background var(--transition);
+    background: var(--bg-input);
+    cursor: pointer;
+    position: relative;
+}
+
+.drop-zone:hover {
+    border-color: var(--accent-blue);
+    background: var(--bg-input-hover);
+}
+
+.drop-zone.dragover {
+    border-color: var(--accent-green);
+    background: rgba(63, 185, 80, 0.08);
+    box-shadow: 0 0 0 4px rgba(63, 185, 80, 0.15);
+}
+
+.drop-zone.disabled {
+    pointer-events: none;
+    opacity: 0.5;
+    cursor: not-allowed;
+}
+
+.drop-zone-content {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    pointer-events: none;
+}
+
+.drop-icon {
+    font-size: 32px;
+    opacity: 0.7;
+}
+
+.drop-text {
+    font-size: 15px;
+    color: var(--text-secondary);
+}
+
+.drop-text strong {
+    color: var(--text-primary);
+}
+
+.drop-hint {
+    font-size: 13px;
+    color: var(--text-secondary);
+    opacity: 0.6;
+}
+
+/* ==================== СПИСОК ФАЙЛОВ (DRAG & DROP) ==================== */
+.files-info {
+    margin-top: 10px;
+    background: var(--bg-input);
+    border-radius: 8px;
+    padding: 10px 14px;
+    display: none;
+}
+
+.files-info ul {
+    list-style: none;
+    padding: 0;
+    margin: 4px 0 0;
+}
+
+.files-info li {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
+    margin-bottom: 6px;
+    cursor: grab;
+    transition: background 0.2s, opacity 0.2s, border-color 0.2s;
+}
+
+.files-info li:active {
+    cursor: grabbing;
+}
+
+.files-info li.dragging {
+    opacity: 0.4;
+    background: var(--bg-secondary);
+}
+
+.files-info li.drag-over {
+    border-top: 2px solid var(--accent-blue);
+    background: rgba(88, 166, 255, 0.05);
+}
+
+.drag-handle {
+    font-size: 20px;
+    color: var(--text-secondary);
+    cursor: grab;
+    user-select: none;
+    padding: 0 4px;
+}
+
+.drag-handle:active {
+    cursor: grabbing;
+}
+
+.file-name-wrapper {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.file-name {
+    font-size: 14px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.file-meta {
+    display: flex;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    margin-top: 2px;
+}
+
+.file-thumbnail {
+    width: 36px;
+    height: 36px;
+    object-fit: cover;
+    border-radius: 4px;
+    border: 1px solid var(--border-color);
+    flex-shrink: 0;
+}
+
+.remove-file-btn {
+    background: none;
+    border: none;
+    color: var(--text-secondary);
+    font-size: 18px;
+    cursor: pointer;
+    padding: 0 4px;
+    transition: color 0.2s;
+}
+
+.remove-file-btn:hover {
+    color: var(--accent-red);
+}
+
+/* ==================== ЧАТ-ЛИСТЫ ==================== */
+.chat-list,
+.edit-list {
+    max-height: 500px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    margin: 10px 0;
+    gap: 4px;
+}
+
+.chat-item,
+.edit-item {
+    display: flex;
+    align-items: center;
+    background: var(--bg-input);
+    border-radius: 6px;
+    border: 1px solid transparent;
+    transition: background var(--transition), border-color var(--transition);
+}
+
+.chat-item:hover,
+.edit-item:hover {
+    background: var(--bg-input-hover);
+    border-color: var(--border-color);
+}
+
+.chat-item label {
+    cursor: pointer;
+}
+
+.chat-item input[type="checkbox"] {
+    width: 16px;
+    height: 16px;
+    accent-color: var(--accent-blue);
+    flex-shrink: 0;
+    margin-right: 5px;
+    cursor: pointer;
+}
+
+.chat-item span {
+    user-select: none;
+}
+
+.chat-item.error,
+.edit-item.error {
+    border-left: 3px solid var(--accent-red);
+    background: rgba(218, 54, 51, 0.1);
+}
+
+.chat-counter {
+    font-size: 13px;
+    color: var(--text-secondary);
+    margin-left: 8px;
+}
+
+.unique-list {
+    max-height: 500px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.unique-item {
+    background: var(--bg-input);
+    border-radius: 8px;
+    padding: 12px 16px;
+    border: 1px solid var(--border-color);
+    transition: background 0.2s;
+}
+
+.unique-item:hover {
+    background: var(--bg-secondary);
+}
+
+.unique-item.active,
+.edit-item.active {
+    outline: none;
+    background: rgba(88, 166, 255, 0.15);
+    border-color: var(--accent-blue);
+    box-shadow: 0 0 0 3px rgba(88, 166, 255, 0.15);
+}
+
+.add-chat-form {
+    display: flex;
+    gap: 10px;
+    margin-top: 10px;
+}
+
+/* ==================== ПРОГРЕСС-БАРЫ ==================== */
+.progress {
+    display: none;
+    margin-top: 8px;
+    background: var(--bg-input);
+    border-radius: 6px;
+    padding: 8px 14px;
+    font-size: 14px;
+    color: var(--text-secondary);
+    border: 1px solid var(--border-color);
+}
+
+.progress .bar {
+    height: 4px;
+    background: var(--accent-blue);
+    border-radius: 4px;
+    margin-top: 6px;
+    width: 0%;
+    transition: width 0.4s ease;
+}
+
+.progress-indicator {
+    background: var(--bg-input);
+    border-radius: 8px;
+    padding: 12px 16px;
+    border: 1px solid var(--border-color);
+    margin-top: 10px;
+    display: none;
+}
+
+.progress-indicator .progress-bar {
+    height: 8px;
+    background: var(--bg-secondary);
+    border-radius: 4px;
+    margin-top: 6px;
+    overflow: hidden;
+}
+
+.progress-indicator .progress-fill {
+    height: 100%;
+    background: var(--accent-blue);
+    border-radius: 4px;
+    transition: width 0.5s ease;
+    width: 0%;
+}
+
+.progress-text {
+    display: flex;
+    justify-content: space-between;
+    font-size: 14px;
+}
+
+/* Плавающий прогресс-бокс */
+.progress-box {
+    display: none;
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    background: #1e1e1e;
+    color: #fff;
+    padding: 16px 20px;
+    border-radius: 10px;
+    min-width: 320px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, .4);
+    z-index: 9999;
+}
+
+.progress-message {
+    margin-bottom: 8px;
+    font-size: 14px;
+}
+
+.progress-track {
+    background: #333;
+    border-radius: 6px;
+    overflow: hidden;
+    height: 8px;
+}
+
+.progress-track-bar {
+    height: 100%;
+    width: 0%;
+    background: #4CAF50;
+    transition: width .3s ease;
+}
+
+.progress-counter {
+    margin-top: 6px;
+    font-size: 12px;
+    color: #aaa;
+    text-align: right;
+}
+
+/* ==================== МОДАЛКИ (ОБЩИЕ) ==================== */
+.modal-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.7);
+    z-index: 10000;
+    justify-content: center;
+    align-items: center;
+    padding: 20px;
+}
+
+.modal-overlay.show {
+    display: flex;
+}
+
+.modal-box {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius);
+    max-width: 600px;
+    width: 100%;
+    max-height: 90vh;
+    overflow-y: auto;
+    overflow-x: hidden;
+    padding: 24px;
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.5);
+    position: relative;
+}
+
+.modal-close {
+    position: absolute;
+    top: 12px;
+    right: 16px;
+    background: none;
+    border: none;
+    color: var(--text-secondary);
+    font-size: 24px;
+    cursor: pointer;
+}
+
+.modal-close:hover {
+    color: var(--text-primary);
+}
+
+.modal-title {
+    margin-bottom: 16px;
+    font-weight: 600;
+    font-size: 18px;
+}
+
+/* ==================== ПРЕДПРОСМОТР В СТИЛЕ MAX ==================== */
+.max-preview-box {
+    max-width: 550px !important;
+    padding: 0 !important;
+    overflow: hidden;
+    background: var(--bg-primary) !important;
+}
+
+.max-preview-box .modal-title {
+    padding: 20px 24px;
+    margin: 0;
+    background: var(--bg-card);
+    border-bottom: 1px solid var(--border-color);
+}
+
+.max-preview-box .modal-close {
+    top: 18px;
+    right: 20px;
+    z-index: 10;
+}
+
+.max-chat-bg {
+    background-color: var(--bg-secondary);
+    background-image: radial-gradient(var(--border-color) 1px, transparent 1px);
+    background-size: 20px 20px;
+    padding: 20px;
+    min-height: 200px;
+    max-height: 60vh;
+    overflow-y: auto;
+}
+
+.max-message-row {
+    display: flex;
+    gap: 12px;
+    align-items: flex-end;
+    width: 100%;
+}
+
+.max-avatar {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, var(--accent-blue), var(--accent-purple));
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 16px;
+    flex-shrink: 0;
+}
+
+.max-message-content {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    max-width: calc(100% - 50px);
+    min-width: 0;
+}
+
+.max-sender-name {
+    font-size: 13px;
+    color: var(--accent-blue);
+    font-weight: 600;
+    margin-bottom: 4px;
+    margin-left: 4px;
+}
+
+.max-bubble {
+    background: var(--bg-card);
+    border: 1px solid var(--border-color);
+    border-radius: 12px 12px 12px 4px;
+    padding: 0;
+    color: var(--text-primary);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+    word-break: break-word;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    width: fit-content;
+    max-width: 100%;
+}
+
+.max-text {
+    font-size: 14px;
+    line-height: 1.4;
+    white-space: pre-wrap;
+    padding: 10px 14px;
+}
+
+.max-attachments {
+    display: flex;
+    flex-direction: column;
+}
+
+.max-image-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 2px;
+    width: 100%;
+    overflow: hidden;
+}
+
+.max-image-grid.single-img {
+    grid-template-columns: 1fr;
+    max-width: 350px;
+}
+
+.max-media-box {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1;
+    overflow: hidden;
+    background: #000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.max-media-box img,
+.max-media-box video {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.max-image-grid.single-img .max-media-box {
+    aspect-ratio: auto;
+    max-height: 350px;
+}
+
+.max-image-grid.single-img .max-media-box video {
+    object-fit: contain;
+}
+
+.max-attachment-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    background: var(--bg-input);
+    border-radius: 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--border-color);
+    margin: 10px;
+}
+
+.max-file-icon {
+    font-size: 20px;
+}
+
+.max-file-name {
+    flex: 1;
+    font-size: 13px;
+    font-weight: 500;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.max-file-size {
+    font-size: 12px;
+    color: var(--text-secondary);
+}
+
+.preview-hint {
+    padding: 12px 24px;
+    margin: 0 !important;
+    background: var(--bg-card);
+    border-top: 1px solid var(--border-color);
+    font-size: 13px;
+    color: var(--text-secondary);
+}
+
+/* Markdown в предпросмотре */
+.max-text markdown p {
+    margin: 0 0 8px 0;
+}
+
+.max-text markdown p:last-child {
+    margin-bottom: 0;
+}
+
+.max-text markdown blockquote {
+    border-left: 3px solid var(--accent-blue);
+    background: rgba(88, 166, 255, 0.1);
+    padding: 8px 12px;
+    margin: 8px 0;
+    border-radius: 0 6px 6px 0;
+    color: var(--text-primary);
+}
+
+.max-text markdown ul,
+.max-text markdown ol {
+    padding-left: 20px;
+    margin: 8px 0;
+}
+
+.max-text markdown code {
+    background: var(--bg-input);
+    padding: 2px 6px;
+    border-radius: 4px;
+    font-family: monospace;
+}
+
+.max-text markdown pre {
+    background: var(--bg-input);
+    padding: 10px;
+    border-radius: 6px;
+    overflow-x: auto;
+}
+
+/* ==================== TOAST-УВЕДОМЛЕНИЯ ==================== */
+.toast-container {
+    position: fixed;
+    top: 20px;
+    right: 20px;
+    z-index: 9999;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-width: 400px;
+    width: 100%;
+}
+
+.toast {
+    background: var(--toast-bg);
+    color: var(--toast-text);
+    padding: 14px 20px;
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius);
+    border-left: 4px solid var(--accent-blue);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.3);
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    animation: slideInRight 0.3s ease;
+    font-size: 14px;
+}
+
+.toast.success {
+    border-left-color: var(--accent-green);
+}
+
+.toast.error {
+    border-left-color: var(--accent-red);
+}
+
+.toast.info {
+    border-left-color: var(--accent-blue);
+}
+
+.toast .toast-close {
+    margin-left: auto;
+    cursor: pointer;
+    background: none;
+    border: none;
+    color: var(--text-secondary);
+    font-size: 18px;
+    line-height: 1;
+}
+
+/* ==================== СКРОЛЛБАР ==================== */
+::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+}
+
+::-webkit-scrollbar-track {
+    background: var(--bg-primary);
+}
+
+::-webkit-scrollbar-thumb {
+    background: var(--border-color);
+    border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+    background: var(--text-secondary);
+}
+
+/* ==================== ИНСТРУКЦИЯ ==================== */
+.instruction-body {
+    display: flex;
+    flex-direction: column;
+    gap: 24px;
+    line-height: 1.7;
+}
+
+.instruction-body h3 {
+    margin-bottom: 8px;
+    color: var(--accent-blue);
+}
+
+.instruction-body ul,
+.instruction-body ol {
+    padding-left: 20px;
+}
+
+/* ==================== АНИМАЦИИ ==================== */
+@keyframes slideInRight {
+    from {
+        transform: translateX(120%);
+        opacity: 0;
+    }
+
+    to {
+        transform: translateX(0);
+        opacity: 1;
+    }
+}
+
+@keyframes fadeOut {
+    to {
+        opacity: 0;
+        transform: translateX(50px);
+    }
+}
+
+@keyframes fadeInUp {
+    from {
+        opacity: 0;
+        transform: translateY(12px);
+    }
+
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+@keyframes pulse {
+    0% {
+        opacity: 1;
+    }
+
+    50% {
+        opacity: 0.4;
+    }
+
+    100% {
+        opacity: 1;
+    }
+}
+
+.pulse {
+    animation: pulse 1.2s infinite;
+}
+
+/* ==================== ОТЛОЖЕННАЯ ОТПРАВКА ==================== */
+.schedule-toggle {
+    margin-top: 14px;
+    display: flex;
+    align-items: center;
+}
+
+.schedule-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    font-size: 14px;
+    font-weight: 500;
+    user-select: none;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid var(--border-color);
+    background: var(--bg-input);
+    transition: all var(--transition);
+}
+
+.schedule-label:hover {
+    border-color: var(--accent-blue);
+    background: var(--bg-input-hover);
+}
+
+.schedule-check {
+    width: 16px;
+    height: 16px;
+    border: 1px solid var(--border-color);
+    border-radius: 4px;
+    background: var(--bg-primary);
+    position: relative;
+    transition: all var(--transition);
+    flex-shrink: 0;
+}
+
+#scheduleToggle:checked+.schedule-label .schedule-check {
+    background: var(--accent-blue);
+    border-color: var(--accent-blue);
+}
+
+#scheduleToggle:checked+.schedule-label .schedule-check::after {
+    content: '✓';
+    position: absolute;
+    top: -2px;
+    left: 2px;
+    font-size: 13px;
+    color: #fff;
+    font-weight: bold;
+}
+
+.schedule-input {
+    margin-top: 12px;
+}
+
+.schedule-input input[type="datetime-local"] {
+    max-width: 300px;
+}
+
+.scheduled-list {
+    list-style: none;
+    padding: 0;
+    margin: 8px 0 0 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.scheduled-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    background: var(--bg-secondary);
+    border-radius: 6px;
+    border: 1px solid var(--border-color);
+    margin-bottom: 6px;
+}
+
+/* ==================== НАСТРОЙКИ (ВКЛАДКИ) ==================== */
+.settings-tabs {
+    display: flex;
+    gap: 4px;
+    border-bottom: 1px solid var(--border-color);
+    margin-bottom: 20px;
+    padding-bottom: 4px;
+}
+
+.settings-tab {
+    background: transparent;
+    border: none;
+    padding: 8px 16px;
+    border-radius: 6px 6px 0 0;
+    color: var(--text-secondary);
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.2s;
+    border-bottom: 2px solid transparent;
+    font-size: 14px;
+}
+
+.settings-tab:hover {
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+}
+
+.settings-tab.active {
+    color: var(--accent-blue);
+    border-bottom-color: var(--accent-blue);
+}
+
+.settings-content {
+    display: none;
+    width: 100%;
+}
+
+.settings-content.active {
+    display: block;
+    animation: fadeInUp 0.2s ease;
+}
+
+/* Индикатор пароля */
+.password-strength {
+    height: 6px;
+    background: var(--bg-input);
+    border-radius: 3px;
+    margin-top: 8px;
+    overflow: hidden;
+}
+
+.password-strength-bar {
+    height: 100%;
+    width: 0%;
+    transition: width 0.3s ease, background-color 0.3s ease;
+}
+
+.password-strength-text {
+    font-size: 12px;
+    margin-top: 4px;
+    margin-bottom: 12px;
+    transition: color 0.3s ease;
+}
+
+/* Обертка для поля с паролем */
+.password-wrapper {
+    position: relative;
+    display: flex;
+    align-items: center;
+    margin-bottom: 12px;
+    width: 100%;
+    min-width: 0;
+}
+
+/* Само поле пароля (добавляем место справа для глазика) */
+.password-wrapper input {
+    padding-right: 40px !important;
+    width: 100%;
+    margin: 0 !important;
+    min-width: 0;
+}
+
+/* Кнопка-глазик */
+.password-toggle {
+    position: absolute;
+    right: 12px;
+    background: none;
+    border: none;
+    cursor: pointer;
+    font-size: 18px;
+    color: var(--text-secondary);
+    padding: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: transform 0.2s, opacity 0.2s;
+    user-select: none;
+}
+
+.password-toggle:hover {
+    transform: scale(1.15);
+    opacity: 0.8;
+}
+
+/* ==================== SVG ИКОНКИ ==================== */
+.icon {
+    width: 18px;
+    /* Жестко задаем ширину */
+    height: 18px;
+    /* Жестко задаем высоту */
+    display: inline-block;
+    vertical-align: middle;
+    margin-right: 6px;
+    color: var(--text-secondary);
+    transition: color 0.2s ease, transform 0.2s ease;
+}
+
+.card-title .icon {
+    width: 20px;
+    height: 20px;
+    color: var(--accent-blue);
+    margin-right: 8px;
+}
+
+.tab-btn:hover .icon {
+    color: var(--accent-blue);
+    transform: scale(1.1);
+}
+
+.tab-btn.active .icon {
+    color: var(--accent-blue);
+}
+
+/* Увеличенные иконки в зоне загрузки */
+.drop-icon icon {
+    width: 32px;
+    height: 32px;
+    color: var(--text-secondary);
+    opacity: 0.7;
+}
+
+/* Иконки в глазиках пароля */
+.password-toggle icon {
+    width: 20px;
+    height: 20px;
+    color: var(--text-secondary);
+    margin: 0;
+    /* Убираем стандартный отступ */
+}
+
+/* Иконки внутри предпросмотра файлов */
+.max-file-icon icon {
+    width: 20px;
+    height: 20px;
+    color: var(--text-secondary);
+}
+
+/* ==================== СТАТУСЫ ЗАДАЧ ==================== */
+.schedule-status {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 3px 8px;
+    border-radius: 12px;
+    margin-top: 6px;
+    border: 1px solid transparent;
+}
+
+/* Иконка внутри статуса */
+.schedule-status icon .icon {
+    width: 12px;
+    height: 12px;
+    margin-right: 0;
+}
+
+/* Ожидает (Оранжевый) */
+.schedule-status.pending {
+    background: rgba(240, 136, 62, 0.15);
+    color: var(--accent-orange);
+    border-color: rgba(240, 136, 62, 0.3);
+}
+
+/* Отправляется (Синий) */
+.schedule-status.sending {
+    background: rgba(88, 166, 255, 0.15);
+    color: var(--accent-blue);
+    border-color: rgba(88, 166, 255, 0.3);
+}
+
+/* Отправлено (Зеленый) */
+.schedule-status.sent {
+    background: rgba(63, 185, 80, 0.15);
+    color: var(--accent-green);
+    border-color: rgba(63, 185, 80, 0.3);
+}
+
+/* Ошибка (Красный) */
+.schedule-status.error {
+    background: rgba(218, 54, 51, 0.15);
+    color: var(--accent-red);
+    border-color: rgba(218, 54, 51, 0.3);
+}
+
+/* Иконки на цветных кнопках должны быть белыми */
+.btn-danger .icon,
+.btn-primary .icon,
+.btn-success .icon,
+.btn-warning .icon {
+    color: #ffffff;
+}
+
+/* ============================================================
+   ГЛАЗИКИ ДЛЯ ПАРОЛЕЙ (БЕЗ JS)
+   ============================================================ */
+.pwd-toggle {
+    display: none;
+    /* Прячем сам чекбокс */
+}
+
+.pwd-input {
+    -webkit-text-security: disc;
+    /* Прячем текст точками (работает в Chrome/Opera/Edge) */
+    padding-right: 40px !important;
+    /* Оставляем место для иконки */
+}
+
+/* Когда чекбокс включен, показываем текст */
+.pwd-toggle:checked~.pwd-input {
+    -webkit-text-security: none;
+}
+
+/* Стили для кнопки-глазика */
+.pwd-label {
+    position: absolute;
+    right: 12px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    transition: color 0.2s;
+    z-index: 10;
+}
+
+.pwd-label:hover {
+    color: var(--text-primary);
+}
+
+.pwd-label .icon {
+    margin: 0;
+    /* Убираем отступы иконки внутри кнопки */
+}
+
+.theme-icon-sun {
+    display: none;
+}
+
+/* Если тема светлая - показываем солнце, прячем луну */
+[data-theme="light"] .theme-icon-sun {
+    display: inline-block;
+}
+
+[data-theme="light"] .theme-icon-moon {
+    display: none;
+}
+
+/* Если тема темная - показываем луну, прячем солнце */
+[data-theme="dark"] .theme-icon-sun {
+    display: none;
+}
+
+[data-theme="dark"] .theme-icon-moon {
+    display: inline-block;
+}
+
+/* ============================================================
+   ГЛАЗИКИ ДЛЯ ПАРОЛЕЙ (БЕЗ JS)
+   ============================================================ */
+.pwd-toggle {
+    display: none;
+    /* Прячем чекбокс */
+}
+
+.pwd-input {
+    -webkit-text-security: disc;
+    /* Скрываем текст точками (Chrome/Opera/Edge) */
+    padding-right: 40px !important;
+    /* Место под иконку */
+}
+
+/* Когда чекбокс нажат — показываем текст */
+.pwd-toggle:checked~.pwd-input {
+    -webkit-text-security: none;
+}
+
+/* Стили кнопки */
+.pwd-label {
+    position: absolute;
+    right: 12px;
+    top: 50%;
+    transform: translateY(-50%);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-secondary);
+    transition: color 0.2s;
+    z-index: 10;
+}
+
+.pwd-label:hover {
+    color: var(--text-primary);
+}
+
+.pwd-label .icon {
+    width: 20px;
+    height: 20px;
+    margin: 0;
+}
+
+/* ЛОГИКА ПЕРЕКЛЮЧЕНИЯ ИКОНОК */
+/* По умолчанию перечеркнутый глаз скрыт */
+.pwd-label .eye-closed {
+    display: none;
+}
+
+/* Когда чекбокс нажат, скрываем открытый глаз и показываем перечеркнутый */
+.pwd-toggle:checked~.pwd-label .eye-open {
+    display: none;
+}
+
+.pwd-toggle:checked~.pwd-label .eye-closed {
+    display: block;
+}
+
+/* Выравнивание одиночных иконок в кнопках */
+button[id="searchChatBtn"] .icon,
+button[id="editSearchChatBtn"] .icon,
+button[id="refreshScheduledBtn"] .icon {
+    width: 20px;
+    height: 20px;
+    display: block;
+    margin: 0 auto;
+}
+
+/* ==================== КНОПКИ-ИКОНКИ (БЕЗ ФОНА) ==================== */
+.btn-icon {
+    background: transparent !important;
+    /* Убираем любой фон */
+    border: none !important;
+    /* Убираем рамки */
+    padding: 10px;
+    color: var(--text-primary);
+    /* Цвет иконки по умолчанию */
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    /* Делаем круглыми */
+    transition: background 0.2s, color 0.2s, transform 0.1s;
+}
+
+.btn-icon:hover {
+    background: var(--bg-secondary) !important;
+    /* Легкий фон при наведении */
+    color: var(--accent-blue);
+    /* Синий цвет иконки при наведении */
+}
+
+.btn-icon:active {
+    transform: scale(0.9);
+    /* Легкое нажатие */
+}
+
+.btn-icon .icon {
+    width: 22px;
+    height: 22px;
+    margin: 0;
+    /* Убираем отступы иконки */
+}

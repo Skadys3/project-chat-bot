@@ -1,0 +1,14 @@
+.env
+*.env
+!.env.example
+*.db
+*.db-journal
+myapp
+eho-center-linux
+db/
+*.log
+.idea/
+.vscode/
+dist/
+/.go-cache/
+/.go-path/
