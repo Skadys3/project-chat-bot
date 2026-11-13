@@ -71,7 +71,33 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Build EHO_Center image
-        run: docker build -t eho-center:ci EHO_Center
+        run: docker build --build-arg VERSION="${GITHUB_SHA:0:12}" -t eho-center:ci EHO_Center
+
+      - name: Build DAN 2 image
+        run: docker build --build-arg VERSION="${GITHUB_SHA:0:12}" -t eho-center-dan:ci "DAN 2"
+
+      - name: Start container and check /healthz
+        run: |
+          docker run -d --name eho-ci -p 3000:3000 \
+            -e MAX_BOT_TOKEN=ci-placeholder \
+            -e DB_PASSWORD=ci-only-password \
+            -e LISTEN_ADDR=0.0.0.0:3000 \
+            -e COOKIE_SECURE=false \
+            eho-center:ci
+          cleanup() {
+            docker logs eho-ci || true
+            docker rm -f eho-ci || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3000/healthz; then
+              echo
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "container did not become healthy" >&2
+          exit 1
 
   frontend:
     name: Frontend safety checks

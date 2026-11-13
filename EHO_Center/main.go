@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"embed"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,12 +24,18 @@ import (
 	database "EHO_Center/database_module"
 	"EHO_Center/handlers"
 	"EHO_Center/internal/config"
+	"EHO_Center/internal/health"
 	"EHO_Center/internal/logging"
 	"EHO_Center/internal/maxapi"
 	"EHO_Center/internal/queue"
 	"EHO_Center/internal/security"
 	"EHO_Center/scheduler"
 )
+
+// version is overridden at build time with:
+//
+//	go build -ldflags "-X main.version=1.2.3"
+var version = "dev"
 
 //go:embed static
 var staticFiles embed.FS
@@ -67,13 +75,19 @@ func configureHTTPTransport() error {
 }
 
 func main() {
+	openBrowserOnStart := flag.Bool("open-browser", false, "open the web UI in the default browser after startup")
+	installShortcuts := flag.Bool("install-shortcuts", false, "create desktop shortcuts (Linux only)")
+	flag.Parse()
+
 	slog.SetDefault(slog.New(logging.NewHandler(os.Stderr)))
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("invalid application configuration", "error", err)
 		os.Exit(1)
 	}
-	EnsureShortcuts()
+	if *installShortcuts {
+		EnsureShortcuts()
+	}
 	if err := configureHTTPTransport(); err != nil {
 		slog.Error("failed to configure trusted certificates", "error", err)
 		os.Exit(1)
@@ -106,6 +120,9 @@ func main() {
 		slog.Warn("generated first administrator password; retrieve it from the local bootstrap file and change it immediately", "file", ".admin-bootstrap-password", "must_change_password", true)
 	}
 
+	ready := &atomic.Bool{}
+	healthHandler := health.New(version, database.GetDB(), ready.Load)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -114,7 +131,10 @@ func main() {
 	broadcastQueue.Start()
 	go scheduler.New(broadcastQueue, cfg.SchedulerInterval).Start(ctx)
 	auth.StartSessionCleanup()
+	ready.Store(true)
 
+	http.HandleFunc("/healthz", healthHandler.Healthz)
+	http.HandleFunc("/readyz", healthHandler.Readyz)
 	http.HandleFunc("/", auth.RequireAuth(servePage(staticFiles, "index.html")))
 	http.HandleFunc("/login", servePage(staticFiles, "index1.html"))
 	http.HandleFunc("/api/login", handlers.LoginAPI)
@@ -156,7 +176,9 @@ func main() {
 			serverErr <- err
 		}
 	}()
-	openBrowser("http://" + cfg.ListenAddr)
+	if *openBrowserOnStart {
+		openBrowser("http://" + cfg.ListenAddr)
+	}
 
 	select {
 	case err := <-serverErr:
@@ -166,6 +188,7 @@ func main() {
 		slog.Info("shutdown signal received")
 	}
 
+	ready.Store(false)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 

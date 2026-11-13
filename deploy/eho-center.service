@@ -1,0 +1,35 @@
+[Unit]
+Description=ECHO Center MAX broadcast service
+Documentation=file:///opt/eho-center/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=eho-center
+Group=eho-center
+WorkingDirectory=/var/lib/eho-center
+EnvironmentFile=/etc/eho-center/eho-center.env
+Environment=DB_PATH=/var/lib/eho-center/db/eho.db
+ExecStart=/opt/eho-center/eho-center
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=40s
+KillSignal=SIGTERM
+UMask=0077
+
+StateDirectory=eho-center
+StateDirectoryMode=0700
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

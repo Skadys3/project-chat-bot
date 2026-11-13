@@ -6,8 +6,12 @@
 *.db-wal
 *.db-shm
 myapp
+eho-center
+eho-center.exe
 eho-center-linux
+eho-center.pid
 db/
+backups/
 *.log
 .idea/
 .vscode/

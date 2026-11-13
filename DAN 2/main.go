@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"embed"
 	"errors"
+	"flag"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -15,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,12 +24,18 @@ import (
 	database "EHO_Center/database_module"
 	"EHO_Center/handlers"
 	"EHO_Center/internal/config"
+	"EHO_Center/internal/health"
 	"EHO_Center/internal/logging"
 	"EHO_Center/internal/maxapi"
 	"EHO_Center/internal/queue"
 	"EHO_Center/internal/security"
 	"EHO_Center/scheduler"
 )
+
+// version is overridden at build time with:
+//
+//	go build -ldflags "-X main.version=1.2.3"
+var version = "dev"
 
 //go:embed static
 var staticFiles embed.FS
@@ -67,11 +75,18 @@ func configureHTTPTransport() error {
 }
 
 func main() {
+	openBrowserOnStart := flag.Bool("open-browser", false, "open the web UI in the default browser after startup")
+	installShortcuts := flag.Bool("install-shortcuts", false, "create desktop shortcuts (Linux only)")
+	flag.Parse()
+
 	slog.SetDefault(slog.New(logging.NewHandler(os.Stderr)))
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("invalid application configuration", "error", err)
 		os.Exit(1)
+	}
+	if *installShortcuts {
+		EnsureShortcuts()
 	}
 	if err := configureHTTPTransport(); err != nil {
 		slog.Error("failed to configure trusted certificates", "error", err)
@@ -107,6 +122,9 @@ func main() {
 		slog.Warn("generated first administrator password; retrieve it from the local bootstrap file and change it immediately", "file", ".admin-bootstrap-password", "must_change_password", true)
 	}
 
+	ready := &atomic.Bool{}
+	healthHandler := health.New(version, database.GetDB(), ready.Load)
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -115,7 +133,10 @@ func main() {
 	broadcastQueue.Start()
 	go scheduler.New(broadcastQueue, cfg.SchedulerInterval).Start(ctx)
 	auth.StartSessionCleanup()
+	ready.Store(true)
 
+	http.HandleFunc("/healthz", healthHandler.Healthz)
+	http.HandleFunc("/readyz", healthHandler.Readyz)
 	http.HandleFunc("/", auth.RequireAuth(servePage(staticFiles, "index.html")))
 	http.HandleFunc("/login", servePage(staticFiles, "index1.html"))
 	http.HandleFunc("/api/login", handlers.LoginAPI)
@@ -157,7 +178,9 @@ func main() {
 			serverErr <- err
 		}
 	}()
-	openBrowser("http://" + cfg.ListenAddr)
+	if *openBrowserOnStart {
+		openBrowser("http://" + cfg.ListenAddr)
+	}
 
 	select {
 	case err := <-serverErr:
@@ -167,6 +190,7 @@ func main() {
 		slog.Info("shutdown signal received")
 	}
 
+	ready.Store(false)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -255,8 +279,78 @@ func openBrowser(url string) {
 		err = fmt.Errorf("unsupported platform")
 	}
 	if err != nil {
-		slog.Warn("could not open browser", "error", err)
+		slog.Warn("application operation failed", "error", err)
 	}
 }
 
 // Хелпер
+func EnsureShortcuts() {
+	if runtime.GOOS != "linux" {
+		return
+	}
+
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return
+	}
+
+	// Ищем папку рабочего стола (русскую или английскую)
+	desktopDir := filepath.Join(homeDir, "Desktop")
+	if _, err := os.Stat(filepath.Join(homeDir, "Рабочий стол")); err == nil {
+		desktopDir = filepath.Join(homeDir, "Рабочий стол")
+	}
+
+	startShortcut := filepath.Join(desktopDir, "Запуск ЭХО.desktop")
+
+	// Если ярлык уже есть, ничего не делаем
+	if _, err := os.Stat(startShortcut); err == nil {
+		return
+	}
+
+	slog.Info("desktop shortcut operation")
+
+	exePath, err := os.Executable()
+	if err != nil {
+		slog.Warn("application operation failed", "error", err)
+		return
+	}
+	exeDir := filepath.Dir(exePath)
+
+	// Создаем ярлык ЗАПУСКА
+	startContent := fmt.Sprintf(`[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Запуск ЭХО
+Comment=Запустить сервер рассылки
+Exec=bash -c "cd '%s' && ./eho-center-linux"
+Icon=utilities-terminal
+Terminal=true
+Categories=Development;
+`, exeDir)
+
+	if err := os.WriteFile(startShortcut, []byte(startContent), 0755); err != nil {
+		slog.Warn("application operation failed", "error", err)
+	}
+
+	// Создаем ярлык ОСТАНОВКИ
+	stopShortcut := filepath.Join(desktopDir, "Стоп ЭХО.desktop")
+	stopContent := fmt.Sprintf(`[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Стоп ЭХО
+Comment=Остановить сервер рассылки
+Exec=pkill -f %s
+Icon=process-stop
+Terminal=false
+Categories=Development;
+`, filepath.Base(exePath))
+
+	if err := os.WriteFile(stopShortcut, []byte(stopContent), 0755); err != nil {
+		slog.Warn("application operation failed", "error", err)
+	}
+
+	exec.Command("chmod", "+x", startShortcut).Run()
+	exec.Command("chmod", "+x", stopShortcut).Run()
+
+	slog.Info("desktop shortcut operation")
+}
