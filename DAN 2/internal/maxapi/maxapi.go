@@ -50,9 +50,42 @@ func (e *APIError) Error() string {
 
 // Client — потокобезопасный клиент MAX API.
 type Client struct {
-	token   string
-	baseURL string
-	http    *http.Client
+	token      string
+	baseURL    string
+	http       *http.Client
+	retryDelay time.Duration
+}
+
+// Option настраивает клиент при создании. Опции нужны интеграционным
+// тестам, чтобы направить клиент на httptest.Server и ускорить повторы.
+type Option func(*Client)
+
+// WithBaseURL заменяет базовый адрес MAX API (например, на httptest.Server).
+func WithBaseURL(baseURL string) Option {
+	return func(c *Client) {
+		if baseURL != "" {
+			c.baseURL = strings.TrimRight(baseURL, "/")
+		}
+	}
+}
+
+// WithHTTPClient заменяет HTTP-клиент (таймауты, транспорт).
+func WithHTTPClient(client *http.Client) Option {
+	return func(c *Client) {
+		if client != nil {
+			c.http = client
+		}
+	}
+}
+
+// WithRetryDelay задаёт базовую задержку перед повтором. Значение 0
+// отключает задержку, отрицательное — не меняет настройку.
+func WithRetryDelay(delay time.Duration) Option {
+	return func(c *Client) {
+		if delay >= 0 {
+			c.retryDelay = delay
+		}
+	}
 }
 
 // New создаёт клиент. Один экземпляр используется всеми обработчиками
@@ -76,13 +109,26 @@ func New(token string) *Client {
 	transport.MaxIdleConnsPerHost = 20
 
 	return &Client{
-		token:   token,
-		baseURL: DefaultBaseURL,
+		token:      token,
+		baseURL:    DefaultBaseURL,
+		retryDelay: baseRetryDelay,
 		http: &http.Client{
 			Transport: transport,
 			Timeout:   10 * time.Minute,
 		},
 	}
+}
+
+// NewWithOptions создаёт клиент и применяет опции. Без опций поведение
+// полностью совпадает с New.
+func NewWithOptions(token string, opts ...Option) *Client {
+	client := New(token)
+	for _, opt := range opts {
+		if opt != nil {
+			opt(client)
+		}
+	}
+	return client
 }
 
 // Message — тело сообщения в формате MAX API.
@@ -355,7 +401,7 @@ func (c *Client) do(ctx context.Context, newRequest func() (*http.Request, error
 			if attempt == maxAttempts {
 				break
 			}
-			if err := sleepBackoff(ctx, attempt, 0); err != nil {
+			if err := sleepBackoff(ctx, attempt, 0, c.retryDelay); err != nil {
 				return nil, err
 			}
 			continue
@@ -372,7 +418,7 @@ func (c *Client) do(ctx context.Context, newRequest func() (*http.Request, error
 		if attempt == maxAttempts {
 			break
 		}
-		if err := sleepBackoff(ctx, attempt, retryAfter); err != nil {
+		if err := sleepBackoff(ctx, attempt, retryAfter, c.retryDelay); err != nil {
 			return nil, err
 		}
 	}
@@ -396,10 +442,13 @@ func retryableStatus(status int) bool {
 	}
 }
 
-func sleepBackoff(ctx context.Context, attempt int, retryAfter time.Duration) error {
+func sleepBackoff(ctx context.Context, attempt int, retryAfter, baseDelay time.Duration) error {
 	delay := retryAfter
 	if delay <= 0 {
-		delay = baseRetryDelay * time.Duration(1<<uint(attempt-1))
+		if baseDelay <= 0 {
+			baseDelay = baseRetryDelay
+		}
+		delay = baseDelay * time.Duration(1<<uint(attempt-1))
 		// jitter: +/- 25%
 		if r, err := randomInt64(int64(delay / 2)); err == nil {
 			delay = delay - delay/4 + time.Duration(r)

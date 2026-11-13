@@ -12,6 +12,7 @@ type Limiter struct {
 	data   map[string][]time.Time
 	window time.Duration
 	stop   chan struct{}
+	now    func() time.Time
 }
 
 // New создаёт лимитер и запускает фоновую очистку.
@@ -20,6 +21,7 @@ func New(window time.Duration) *Limiter {
 		data:   make(map[string][]time.Time),
 		window: window,
 		stop:   make(chan struct{}),
+		now:    time.Now,
 	}
 	go l.cleanupLoop()
 	return l
@@ -29,10 +31,15 @@ func New(window time.Duration) *Limiter {
 // Если попыток за окно меньше max — разрешает и записывает попытку.
 // Иначе — отклоняет.
 func (l *Limiter) Allow(key string, max int) bool {
+	return l.allowAt(key, max, l.now())
+}
+
+// allowAt — версия Allow с явным временем. Используется тестами,
+// чтобы не зависеть от системных часов.
+func (l *Limiter) allowAt(key string, max int, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	now := time.Now()
 	cutoff := now.Add(-l.window)
 
 	alive := l.data[key][:0]
@@ -65,23 +72,29 @@ func (l *Limiter) cleanupLoop() {
 		case <-l.stop:
 			return
 		case <-ticker.C:
-			cutoff := time.Now().Add(-l.window)
+			l.cleanup(time.Now())
+		}
+	}
+}
 
-			l.mu.Lock()
-			for key, times := range l.data {
-				alive := times[:0]
-				for _, t := range times {
-					if t.After(cutoff) {
-						alive = append(alive, t)
-					}
-				}
-				if len(alive) == 0 {
-					delete(l.data, key)
-				} else {
-					l.data[key] = alive
-				}
+// cleanup удаляет истёкшие метки и пустые ключи.
+func (l *Limiter) cleanup(now time.Time) {
+	cutoff := now.Add(-l.window)
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	for key, times := range l.data {
+		alive := times[:0]
+		for _, t := range times {
+			if t.After(cutoff) {
+				alive = append(alive, t)
 			}
-			l.mu.Unlock()
+		}
+		if len(alive) == 0 {
+			delete(l.data, key)
+		} else {
+			l.data[key] = alive
 		}
 	}
 }

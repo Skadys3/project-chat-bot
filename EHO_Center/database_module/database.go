@@ -2,7 +2,6 @@ package database
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -941,6 +940,8 @@ func GetTokenByHash(hash string) (string, error) {
 }
 
 // GetTokensByHashes возвращает токены в порядке переданных hash-значений.
+// Запросы выполняются по одному: встроенный SQLCipher не всегда содержит
+// расширение JSON1, поэтому json_each здесь не используется.
 func GetTokensByHashes(hashes []string) ([]string, error) {
 	d := defaultDB
 	if d == nil || d.DB == nil {
@@ -949,29 +950,20 @@ func GetTokensByHashes(hashes []string) ([]string, error) {
 	if len(hashes) == 0 {
 		return nil, nil
 	}
-	hashesJSON, err := json.Marshal(hashes)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := d.Query(
-		`SELECT t.token
-		 FROM json_each(?) h
-		 JOIN temp_storage t ON t.hash = h.value
-		 ORDER BY h.key`, string(hashesJSON))
-	if err != nil {
-		return nil, fmt.Errorf("ошибка при получении токенов по hash: %w", err)
-	}
-	defer rows.Close()
 
-	var tokens []string
-	for rows.Next() {
+	tokens := make([]string, 0, len(hashes))
+	for _, hash := range hashes {
 		var token string
-		if err := rows.Scan(&token); err != nil {
-			return nil, err
+		err := d.QueryRow(`SELECT token FROM temp_storage WHERE hash = ? LIMIT 1`, hash).Scan(&token)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("ошибка при получении токенов по hash: %w", err)
 		}
 		tokens = append(tokens, token)
 	}
-	return tokens, rows.Err()
+	return tokens, nil
 }
 
 // CleanTempFilesByHash удаляет из temp_storage записи по SHA-256.
@@ -983,14 +975,18 @@ func CleanTempFilesByHash(hashes []string) error {
 	if len(hashes) == 0 {
 		return nil
 	}
-	hashesJSON, err := json.Marshal(hashes)
+	tx, err := d.Begin()
 	if err != nil {
 		return err
 	}
-	_, err = d.Exec(
-		`DELETE FROM temp_storage WHERE hash IN (SELECT value FROM json_each(?))`,
-		string(hashesJSON))
-	return err
+	defer tx.Rollback()
+
+	for _, hash := range hashes {
+		if _, err := tx.Exec(`DELETE FROM temp_storage WHERE hash = ?`, hash); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // CleanOldTempFiles удаляет записи temp_storage старше cutoff.
@@ -1018,46 +1014,24 @@ func GetTokensFromTempStorage(names []string, sizes []int64, types []string) ([]
 		return nil, errors.New("все три массива должны быть одной длины")
 	}
 
-	namesJSON, err := json.Marshal(names)
-	if err != nil {
-		return nil, err
-	}
-	sizesJSON, err := json.Marshal(sizes)
-	if err != nil {
-		return nil, err
-	}
-	typesJSON, err := json.Marshal(types)
-	if err != nil {
-		return nil, err
-	}
-
-	query := `WITH triples AS (
-		SELECT a.value AS a, b.value AS b, c.value AS c
-		FROM json_each(?1) a
-		JOIN json_each(?2) b ON a.key = b.key
-		JOIN json_each(?3) c ON a.key = c.key
-	)
-	SELECT t.token
-	FROM triples
-	JOIN temp_storage t ON t.name = triples.a
-	                   AND t.size = triples.b
-	                   AND t.type = triples.c`
-
-	rows, err := d.Query(query, string(namesJSON), string(sizesJSON), string(typesJSON))
-	if err != nil {
-		return nil, fmt.Errorf("ошибка при получении токена из временного хранилища: %w", err)
-	}
-	defer rows.Close()
-
-	var tokens []string
-	for rows.Next() {
-		var t string
-		if err := rows.Scan(&t); err != nil {
-			return nil, err
+	// SQLCipher может быть собран без JSON1, поэтому не используем json_each.
+	// Список вложений невелик, отдельные запросы предсказуемы и сохраняют порядок.
+	tokens := make([]string, 0, len(names))
+	for i := range names {
+		var token string
+		err := d.QueryRow(
+			`SELECT token FROM temp_storage
+			 WHERE name = ? AND size = ? AND type = ? LIMIT 1`,
+			names[i], sizes[i], types[i]).Scan(&token)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
 		}
-		tokens = append(tokens, t)
+		if err != nil {
+			return nil, fmt.Errorf("ошибка при получении токена из временного хранилища: %w", err)
+		}
+		tokens = append(tokens, token)
 	}
-	return tokens, rows.Err()
+	return tokens, nil
 }
 
 // CleanTempFiles удаляет из временного хранилища только те файлы,
@@ -1114,14 +1088,22 @@ func NotDeleteOldAttachments(oldTokens []string, unicID int64) error {
 		return fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
 	}
 
-	tokensJSON, err := json.Marshal(oldTokens)
-	if err != nil {
+	if len(oldTokens) == 0 {
+		_, err := d.Exec(`DELETE FROM attachments WHERE unic_id = ?`, unicID)
 		return err
 	}
-	_, err = d.Exec(
+
+	placeholders := make([]string, len(oldTokens))
+	args := make([]interface{}, 0, len(oldTokens)+1)
+	args = append(args, unicID)
+	for i, token := range oldTokens {
+		placeholders[i] = "?"
+		args = append(args, token)
+	}
+	_, err := d.Exec(
 		`DELETE FROM attachments
-		 WHERE unic_id = ? AND token NOT IN (SELECT value FROM json_each(?))`,
-		unicID, string(tokensJSON))
+		 WHERE unic_id = ? AND token NOT IN (`+strings.Join(placeholders, ",")+`)`,
+		args...)
 	return err
 }
 

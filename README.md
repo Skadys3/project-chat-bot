@@ -53,6 +53,24 @@ The database is stored at `DB_PATH` (default `db/eho.db`). Git ignores `db/` and
 - Excel import validates the whole sheet before writing: row numbers and messages are returned in `errors`, duplicate IDs inside the file are detected, and row contents are never logged. Writes use an upsert inside one transaction and report `added` and `updated` counts.
 - Excel export requires `table=chats` or `table=messages`; any other value returns HTTP 400. The messages sheet contains `unic_id`, text, date, and a compact attachment list.
 
+## Tests and CI
+
+- Unit and integration tests use `testify`. Database-backed suites (`auth`, `database_module`, `handlers`, `internal/queue`) create an encrypted SQLCipher database in `t.TempDir()` and require `CGO_ENABLED=1` plus a C compiler; they never touch `DB_PATH` or existing `.db` files. Pure suites and the MAX API client tests also run with `CGO_ENABLED=0`.
+- `internal/maxapi` and `internal/queue` tests run against `httptest.Server` and cover success, `429` retry, `500` failure, timeout, partial failure, retry, cancellation, and stuck-job recovery.
+- Run the same checks locally as CI:
+
+  ```powershell
+  gofmt -l .          # must print nothing
+  go vet ./...
+  go build ./...
+  go test ./...
+  go test -race ./...
+  golangci-lint run
+  node scripts/check-static.mjs EHO_Center/static/script.js "DAN 2/static/script.js"
+  ```
+
+- GitHub Actions (`.github/workflows/ci.yml`) runs `gofmt`, `go vet`, `go build`, `go test -race`, and `golangci-lint` for both `EHO_Center/` and `DAN 2/`, builds the Docker image, and checks the frontend with `node --check` and `scripts/check-static.mjs`. The frontend check verifies that `escapeHtml` neutralises `<img src=x onerror=alert(1)>` and that `innerHTML` templates escape interpolated data.
+
 ## Docker
 
 The `EHO_Center/` Dockerfile excludes `.env`, databases, and local binaries from its build context. Build the image from the repository root:
