@@ -3,7 +3,7 @@
 //   1) escapeHtml экранирует HTML-метасимволы (XSS);
 //   2) в шаблоны, присваиваемые innerHTML, не попадают неэкранированные данные.
 //
-// Запуск: node scripts/check-static.mjs EHO_Center/static/script.js "DAN 2/static/script.js"
+// Запуск: node scripts/check-static.mjs eho-center/static/script.js eho-center-legacy/static/script.js
 
 import fs from 'node:fs';
 

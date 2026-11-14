@@ -2,8 +2,8 @@
 
 Локальное приложение для массовых рассылок в MAX. В репозитории две копии:
 
-- `EHO_Center/` — основная версия с актуальным фронтендом;
-- `DAN 2/` — вторая копия с рядом серверных отличий.
+- `eho-center/` — основная версия с актуальным фронтендом и серверным кодом;
+- `eho-center-legacy/` — вторая копия с более старым фронтендом, оставлена для совместимости.
 
 Это отдельные Go-модули, поэтому команды сборки и запуска выполняются из каталога нужной копии.
 
@@ -20,12 +20,12 @@
 Из корня репозитория перейдите в каталог копии и соберите бинарник:
 
 ```powershell
-Set-Location '.\EHO_Center'
+Set-Location '.\eho-center'
 go build -trimpath -o eho-center.exe .
 .\eho-center.exe
 ```
 
-Для `DAN 2` замените каталог на `DAN 2` — имя бинарника остаётся тем же.
+Для второй копии выполните то же самое в каталоге `eho-center-legacy`: имя бинарника остаётся тем же.
 
 Перед запуском скопируйте `.env.example` в `.env` рядом с бинарником или в корень репозитория и заполните значения:
 
@@ -114,7 +114,7 @@ HTTP-сервер использует таймауты чтения загол�
 - Проверка фронтенда выполняется из корня репозитория:
 
   ```powershell
-  node scripts/check-static.mjs EHO_Center/static/script.js "DAN 2/static/script.js"
+  node scripts/check-static.mjs eho-center/static/script.js eho-center-legacy/static/script.js
   ```
 
 - GitHub Actions (`.github/workflows/ci.yml`) запускает `gofmt`, `go vet`, `go build`, `go test -race` и `golangci-lint` для обеих копий, собирает оба Docker-образа, стартует контейнер и опрашивает `/healthz`, а также проверяет фронтенд через `node --check` и `scripts/check-static.mjs`. Проверка фронтенда подтверждает, что `escapeHtml` нейтрализует `<img src=x onerror=alert(1)>`, а шаблоны `innerHTML` экранируют подставляемые данные.
@@ -132,7 +132,7 @@ HTTP-сервер использует таймауты чтения загол�
 
 ### Docker Compose
 
-Compose собирает `EHO_Center/`, публикует порт только на loopback и монтирует `./db` как `/app/db`.
+Compose собирает `eho-center/`, публикует порт только на loopback и монтирует `./db` как `/app/db`.
 
 ```bash
 cp .env.example .env
@@ -152,7 +152,7 @@ docker compose up -d --build
 
 Образ работает от непривилегированного пользователя `app` (UID/GID 10001), содержит только статически слинкованный бинарник и встроенные фронтенд и сертификаты. `.env`, базы, загрузки и локальные бинарники исключены через `.dockerignore`; секреты передаются во время выполнения через `env_file`, секреты оркестратора или переменные окружения.
 
-Порт на хосте намеренно привязан к `127.0.0.1`. Для доступа по сети поставьте сервис за TLS reverse proxy и включите `COOKIE_SECURE=true`; не публикуйте открытый HTTP-порт на внешний интерфейс. Чтобы использовать вторую копию, измените build context в Compose на `./DAN 2`.
+Порт на хосте намеренно привязан к `127.0.0.1`. Для доступа по сети поставьте сервис за TLS reverse proxy и включите `COOKIE_SECURE=true`; не публикуйте открытый HTTP-порт на внешний интерфейс. Чтобы использовать вторую копию, измените build context в Compose на `./eho-center-legacy`.
 
 ```bash
 docker compose logs -f
@@ -162,7 +162,7 @@ docker compose down
 Сборка образа вручную:
 
 ```bash
-docker build --build-arg VERSION=1.0.0 -t eho-center:1.0.0 EHO_Center
+docker build --build-arg VERSION=1.0.0 -t eho-center:1.0.0 eho-center
 ```
 
 ### systemd
@@ -223,7 +223,7 @@ scripts/backup.sh --verify backups/eho-20260101T030405Z.db
 `BACKUP_DIR` меняет каталог назначения, `BACKUP_RETENTION_DAYS` по умолчанию равен 14 дням (`0` отключает очистку), `ENV_FILE` и `APP_DIR` помогают, если база лежит вне стандартного расположения. Если `.env` находится в каталоге модуля, а не в корне репозитория, укажите его явно:
 
 ```bash
-ENV_FILE=EHO_Center/.env scripts/backup.sh
+ENV_FILE=eho-center/.env scripts/backup.sh
 ```
 
 Пароль `DB_PASSWORD` храните в менеджере секретов: без того же ключа бэкап не восстановить.

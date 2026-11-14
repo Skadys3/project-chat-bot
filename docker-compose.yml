@@ -1,7 +1,7 @@
 services:
   eho-center:
     build:
-      context: ./EHO_Center
+      context: ./eho-center
       args:
         VERSION: ${EHO_VERSION:-dev}
     image: eho-center:${EHO_VERSION:-local}

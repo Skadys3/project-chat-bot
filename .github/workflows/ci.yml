@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        module: ["EHO_Center", "DAN 2"]
+        module: ["eho-center", "eho-center-legacy"]
     defaults:
       run:
         working-directory: ${{ matrix.module }}
@@ -70,11 +70,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Build EHO_Center image
-        run: docker build --build-arg VERSION="${GITHUB_SHA:0:12}" -t eho-center:ci EHO_Center
+      - name: Build eho-center image
+        run: docker build --build-arg VERSION="${GITHUB_SHA:0:12}" -t eho-center:ci eho-center
 
-      - name: Build DAN 2 image
-        run: docker build --build-arg VERSION="${GITHUB_SHA:0:12}" -t eho-center-dan:ci "DAN 2"
+      - name: Build eho-center-legacy image
+        run: docker build --build-arg VERSION="${GITHUB_SHA:0:12}" -t eho-center-legacy:ci eho-center-legacy
 
       - name: Start container and check /healthz
         run: |
@@ -113,10 +113,10 @@ jobs:
 
       - name: Syntax check
         run: |
-          node --check EHO_Center/static/script.js
-          node --check EHO_Center/static/login.js
-          node --check "DAN 2/static/script.js"
-          node --check "DAN 2/static/login.js"
+          node --check eho-center/static/script.js
+          node --check eho-center/static/login.js
+          node --check eho-center-legacy/static/script.js
+          node --check eho-center-legacy/static/login.js
 
       - name: XSS escaping and innerHTML interpolation
-        run: node scripts/check-static.mjs EHO_Center/static/script.js "DAN 2/static/script.js"
+        run: node scripts/check-static.mjs eho-center/static/script.js eho-center-legacy/static/script.js

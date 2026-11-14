@@ -1,0 +1,238 @@
+//go:build cgo
+
+package queue
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	database "eho-center/database_module"
+	"eho-center/internal/maxapi"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func setupQueueTest(t *testing.T, handler http.HandlerFunc) *Manager {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "queue-test.db")
+	require.NoError(t, database.Init(database.Config{Path: path, Password: "test-db-password"}))
+
+	server := httptest.NewServer(handler)
+	client := maxapi.NewWithOptions(
+		"test-token",
+		maxapi.WithBaseURL(server.URL),
+		maxapi.WithRetryDelay(time.Millisecond),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	manager := New(ctx, client, 1)
+
+	t.Cleanup(func() {
+		cancel()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		_ = manager.Shutdown(shutdownCtx)
+		server.Close()
+		if db := database.GetDB(); db != nil {
+			_ = db.Close()
+		}
+	})
+	return manager
+}
+
+func waitForBroadcast(t *testing.T, id int64, statuses ...string) *database.Broadcast {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	var last *database.Broadcast
+	var lastErr error
+	for time.Now().Before(deadline) {
+		broadcast, err := database.GetBroadcast(id)
+		if err != nil {
+			lastErr = err
+		} else {
+			last = broadcast
+			for _, status := range statuses {
+				if broadcast.Status == status {
+					return broadcast
+				}
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	status := "<nil>"
+	if last != nil {
+		status = last.Status
+	}
+	t.Fatalf("broadcast %d has status %q (err %v), want one of %v", id, status, lastErr, statuses)
+	return nil
+}
+
+func TestBroadcastSuccess(t *testing.T) {
+	manager := setupQueueTest(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "test-token", r.Header.Get("Authorization"))
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid-ok"}}}`))
+	})
+
+	id, err := manager.Create(1, "send", Message{Text: "hello", ChatIDs: []string{"chat-a", "chat-b"}}, 0)
+	require.NoError(t, err)
+
+	broadcast := waitForBroadcast(t, id, "completed")
+	assert.Equal(t, 2, broadcast.Total)
+	assert.Equal(t, 2, broadcast.Sent)
+	assert.Equal(t, 0, broadcast.Failed)
+	assert.Positive(t, broadcast.HistoryID)
+
+	targets, err := database.GetBroadcastTargets(id)
+	require.NoError(t, err)
+	require.Len(t, targets, 2)
+	for _, target := range targets {
+		assert.Equal(t, "sent", target.Status)
+		assert.Equal(t, "mid-ok", target.Mid)
+		assert.Equal(t, 1, target.Attempts)
+	}
+
+	var historyCount, linkCount int
+	db := database.GetDB()
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM unic_messages`).Scan(&historyCount))
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM all_messages`).Scan(&linkCount))
+	assert.Equal(t, 1, historyCount)
+	assert.Equal(t, 2, linkCount)
+}
+
+func TestBroadcastRetriesAfter429(t *testing.T) {
+	var requests int32
+	manager := setupQueueTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if atomic.AddInt32(&requests, 1) == 1 {
+			w.Header().Set("Retry-After", "0")
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid-after-429"}}}`))
+	})
+
+	id, err := manager.Create(1, "send", Message{Text: "hello", ChatIDs: []string{"chat-a"}}, 0)
+	require.NoError(t, err)
+
+	broadcast := waitForBroadcast(t, id, "completed")
+	assert.Equal(t, 1, broadcast.Sent)
+	assert.EqualValues(t, 2, atomic.LoadInt32(&requests))
+}
+
+func TestBroadcastPartialFailureAndRetry(t *testing.T) {
+	var fail atomic.Bool
+	fail.Store(true)
+
+	manager := setupQueueTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("chat_id") == "bad-chat" && fail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid-ok"}}}`))
+	})
+
+	id, err := manager.Create(
+		1, "send",
+		Message{Text: "hello", ChatIDs: []string{"good-chat", "bad-chat"}},
+		0,
+	)
+	require.NoError(t, err)
+
+	failed := waitForBroadcast(t, id, "partial")
+	assert.Equal(t, 2, failed.Total)
+	assert.Equal(t, 1, failed.Sent)
+	assert.Equal(t, 1, failed.Failed)
+
+	targets, err := database.GetBroadcastTargets(id)
+	require.NoError(t, err)
+	require.Len(t, targets, 2)
+	statusByChat := make(map[string]database.BroadcastTarget, len(targets))
+	for _, target := range targets {
+		statusByChat[target.ChatID] = target
+	}
+	assert.Equal(t, "sent", statusByChat["good-chat"].Status)
+	assert.Equal(t, "error", statusByChat["bad-chat"].Status)
+	assert.NotEmpty(t, statusByChat["bad-chat"].Error)
+
+	fail.Store(false)
+	retried, err := database.RetryFailedBroadcast(id, 1)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), retried)
+	manager.Enqueue(id)
+
+	completed := waitForBroadcast(t, id, "completed")
+	assert.Equal(t, "completed", completed.Status)
+	assert.Equal(t, 2, completed.Sent)
+	assert.Equal(t, 0, completed.Failed)
+
+	targets, err = database.GetBroadcastTargets(id)
+	require.NoError(t, err)
+	for _, target := range targets {
+		assert.Equal(t, "sent", target.Status, target.ChatID)
+	}
+}
+
+func TestBroadcastCancel(t *testing.T) {
+	manager := setupQueueTest(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid-ok"}}}`))
+	})
+
+	id, err := manager.Create(
+		1, "send",
+		Message{Text: "hello", ChatIDs: []string{"chat-a", "chat-b", "chat-c", "chat-d"}},
+		0,
+	)
+	require.NoError(t, err)
+
+	waitForBroadcast(t, id, "running")
+	cancelled, err := database.CancelBroadcast(id, 1)
+	require.NoError(t, err)
+	require.True(t, cancelled)
+	manager.Cancel(id)
+
+	broadcast := waitForBroadcast(t, id, "cancelled")
+	assert.Equal(t, "cancelled", broadcast.Status)
+
+	targets, err := database.GetBroadcastTargets(id)
+	require.NoError(t, err)
+	cancelledTargets := 0
+	for _, target := range targets {
+		if target.Status == "cancelled" {
+			cancelledTargets++
+		}
+	}
+	assert.Positive(t, cancelledTargets, "неотправленные адресаты должны быть помечены cancelled")
+}
+
+func TestManagerRecoversStuckBroadcast(t *testing.T) {
+	manager := setupQueueTest(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid-recovered"}}}`))
+	})
+
+	payload, err := json.Marshal(Message{Text: "recover", ChatIDs: []string{"stuck-chat"}})
+	require.NoError(t, err)
+	id, err := database.CreateBroadcast(1, "send", string(payload), []string{"stuck-chat"}, 0)
+	require.NoError(t, err)
+
+	started, err := database.MarkBroadcastRunning(id)
+	require.NoError(t, err)
+	require.True(t, started)
+	_, err = database.GetDB().Exec(
+		`UPDATE broadcasts SET started_at = ? WHERE id = ?`,
+		time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), id)
+	require.NoError(t, err)
+
+	manager.Start()
+
+	broadcast := waitForBroadcast(t, id, "completed")
+	assert.Equal(t, 1, broadcast.Sent)
+	assert.Equal(t, 0, broadcast.Failed)
+}
