@@ -165,6 +165,93 @@ docker compose down
 docker build --build-arg VERSION=1.0.0 -t eho-center:1.0.0 eho-center
 ```
 
+### Docker без Docker Desktop (WSL2 на Windows)
+
+Контейнеры в этом проекте — Linux, поэтому на Windows нужен Linux, а не именно Docker Desktop. Достаточно Docker Engine, установленного в дистрибутив WSL2 (например, Ubuntu). Проверить, что WSL2 и systemd доступны:
+
+```powershell
+wsl -l -v
+wsl --version
+```
+
+Установка Docker Engine внутри Ubuntu:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl gnupg
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+sudo apt-get update
+sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo systemctl enable --now docker
+sudo usermod -aG docker "$USER"
+```
+
+После `sudo usermod` один раз перезапустите WSL из PowerShell (`wsl --shutdown`) и войдите снова, чтобы группа `docker` применилась. Проверка:
+
+```bash
+docker run --rm hello-world
+docker compose version
+```
+
+Запуск приложения. Команды выполняются **внутри** дистрибутива WSL: `wsl` здесь уже не нужна, это программа Windows.
+
+```bash
+cd /mnt/c/путь/к/project-chat-bot
+cp .env.example .env      # если файла ещё нет
+docker compose up -d --build
+docker compose ps
+curl -fsS http://127.0.0.1:3000/healthz
+```
+
+Порт `127.0.0.1:3000` из WSL доступен и из Windows, поэтому браузер открывается как обычно: `http://127.0.0.1:3000`. Если порт занят (например, запущен нативный `eho-center.exe`), задайте другой:
+
+```bash
+EHO_PORT=3001 docker compose up -d --build
+```
+
+Compose монтирует в контейнер каталог `./db` из корня репозитория. При запуске там создаётся новая база, а рабочая база модуля лежит в `eho-center/db/eho.db`. Чтобы использовать её, скопируйте файл и перезапустите сервис; `DB_PASSWORD` в корневом `.env` должен совпадать с ключом, которым база зашифрована:
+
+```bash
+docker compose down
+rm -f db/eho.db db/eho.db-wal db/eho.db-shm
+cp eho-center/db/eho.db db/eho.db
+docker compose up -d
+curl -fsS http://127.0.0.1:3000/readyz
+```
+
+Особенность WSL: каталог репозитория находится на `/mnt/c` (drvfs). SQLite в режиме WAL там работает, но блокировки и сброс на диск менее надёжны, чем на ext4. Для постоянной работы перенесите базу в файловую систему WSL через файл `docker-compose.override.yml`:
+
+```yaml
+services:
+  eho-center:
+    volumes:
+      - /home/<пользователь>/eho-db:/app/db
+```
+
+Исходный `docker-compose.yml` при этом не меняется, а `./db` остаётся для резервного копирования через `scripts/backup.sh`.
+
+Если Docker Desktop установлен, но не нужен, отключите в нём интеграцию с WSL (Settings, раздел Resources, пункт WSL integration), иначе он будет переопределять `/usr/bin/docker` и переменные окружения.
+
+Для повседневных операций есть обёртка `scripts/docker.sh`. Она проверяет наличие демона, `.env` и compose-плагина, а после запуска опрашивает `/healthz` и `/readyz`:
+
+```bash
+scripts/docker.sh up            # собрать при необходимости и запустить
+scripts/docker.sh up --build    # принудительная пересборка
+scripts/docker.sh ps            # состояние контейнера
+scripts/docker.sh health        # проверки /healthz и /readyz
+scripts/docker.sh logs -f       # логи
+scripts/docker.sh restart       # перезапуск
+scripts/docker.sh stop          # остановить, контейнер сохраняется
+scripts/docker.sh down          # удалить контейнер и сеть
+scripts/docker.sh shell         # sh внутри контейнера
+scripts/docker.sh db            # файлы базы, смонтированные в контейнер
+```
+
+Порт задаётся переменной `EHO_PORT` (`EHO_PORT=3001 scripts/docker.sh up`), тег образа — `EHO_VERSION`.
+
 ### systemd
 
 Пример unit-файла — `deploy/eho-center.service`. Он запускает бинарник от пользователя `eho-center`, использует `/var/lib/eho-center` как рабочий каталог и читает секреты из `/etc/eho-center/eho-center.env`.
