@@ -135,8 +135,8 @@ func main() {
 
 	http.HandleFunc("/healthz", healthHandler.Healthz)
 	http.HandleFunc("/readyz", healthHandler.Readyz)
-	http.HandleFunc("/", auth.RequireAuth(servePage(staticFiles, "index.html")))
-	http.HandleFunc("/login", servePage(staticFiles, "index1.html"))
+	http.HandleFunc("/", auth.RequireAuth(servePage(staticFS, "index.html")))
+	http.HandleFunc("/login", servePage(staticFS, "index1.html"))
 	http.HandleFunc("/api/login", handlers.LoginAPI)
 	http.HandleFunc("/api/logout", auth.RequireAuth(handlers.LogoutAPI))
 	http.HandleFunc("/api/schedule-message", auth.RequireAuth(handlers.ScheduleMessages))
