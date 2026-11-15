@@ -139,3 +139,16 @@ func TestExportExcelRejectsUnknownTable(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rr.Code)
 	assert.Contains(t, rr.Body.String(), "chats или messages")
 }
+func TestOpenImportWorkbookEnforcesUnzipLimit(t *testing.T) {
+	workbook := buildWorkbook(t, [][]any{
+		{"id", "address", "street", "house", "uk"},
+		{"chat-1", "Address", "Street", "1", "UK"},
+	})
+
+	_, err := openImportWorkbook(bytes.NewReader(workbook), 64)
+	assert.Error(t, err, "файл больше лимита распаковки должен отклоняться")
+
+	file, err := openImportWorkbook(bytes.NewReader(workbook), 0)
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+}

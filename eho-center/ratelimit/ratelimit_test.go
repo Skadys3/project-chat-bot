@@ -90,3 +90,20 @@ func TestAllowIsSafeForConcurrentUse(t *testing.T) {
 
 	assert.Equal(t, limit, allowed)
 }
+func TestLimiterBoundsNumberOfKeys(t *testing.T) {
+	limiter := New(time.Minute)
+	defer limiter.Stop()
+	limiter.maxKeys = 2
+
+	require.True(t, limiter.Allow("client-a", 5))
+	require.True(t, limiter.Allow("client-b", 5))
+	// Карта заполнена: новый ключ не запоминается, но запрос не блокируется.
+	require.True(t, limiter.Allow("client-c", 5))
+	assert.Len(t, limiter.data, 2)
+
+	// Известный ключ по-прежнему ограничивается.
+	for i := 0; i < 4; i++ {
+		require.True(t, limiter.Allow("client-a", 5))
+	}
+	assert.False(t, limiter.Allow("client-a", 5))
+}

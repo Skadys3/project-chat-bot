@@ -33,6 +33,17 @@ var (
 	ErrSessionExpired     = errors.New("auth: сессия истекла")
 )
 
+// dummyPasswordHash — заведомо валидный bcrypt-хеш. Его проверка занимает
+// столько же времени, сколько проверка пароля реального пользователя,
+// поэтому по задержке ответа нельзя определить, существует ли логин.
+var dummyPasswordHash = func() []byte {
+	hash, err := bcrypt.GenerateFromPassword([]byte("dummy-password-for-timing"), bcrypt.DefaultCost)
+	if err != nil {
+		return nil
+	}
+	return hash
+}()
+
 // User — данные пользователя для контекста.
 type User struct {
 	ID                 int64
@@ -88,6 +99,11 @@ func Login(w http.ResponseWriter, r *http.Request, username, password string) er
 	).Scan(&id, &hash)
 
 	if errors.Is(err, sql.ErrNoRows) {
+		// Выполняем bcrypt вхолостую, чтобы время ответа не выдавало
+		// отсутствие пользователя.
+		if len(dummyPasswordHash) > 0 {
+			_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
+		}
 		return ErrInvalidCredentials
 	}
 	if err != nil {

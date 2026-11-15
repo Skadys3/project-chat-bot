@@ -117,7 +117,7 @@ func main() {
 		os.Exit(1)
 	}
 	if generated {
-		slog.Warn("generated first administrator password; retrieve it from the local bootstrap file and change it immediately", "file", ".admin-bootstrap-password", "must_change_password", true)
+		slog.Warn("generated first administrator password; retrieve it from the local bootstrap file and change it immediately", "file", config.BootstrapPasswordFile, "must_change_password", true)
 	}
 
 	ready := &atomic.Bool{}
@@ -241,7 +241,7 @@ func ensureAdminUser(cfg config.Config) (bool, error) {
 	}
 	if err := auth.CreateUserWithMustChange(cfg.AdminUsername, password, generated); err != nil {
 		if generated {
-			_ = os.Remove(".admin-bootstrap-password")
+			_ = os.Remove(config.BootstrapPasswordFile)
 		}
 		return false, err
 	}
@@ -249,17 +249,17 @@ func ensureAdminUser(cfg config.Config) (bool, error) {
 }
 
 func saveBootstrapPassword(password string) error {
-	file, err := os.OpenFile(".admin-bootstrap-password", os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	file, err := os.OpenFile(config.BootstrapPasswordFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("create local administrator bootstrap file: %w", err)
 	}
 	if _, err := file.WriteString(password + "\n"); err != nil {
 		_ = file.Close()
-		_ = os.Remove(".admin-bootstrap-password")
+		_ = os.Remove(config.BootstrapPasswordFile)
 		return fmt.Errorf("write local administrator bootstrap file: %w", err)
 	}
 	if err := file.Close(); err != nil {
-		_ = os.Remove(".admin-bootstrap-password")
+		_ = os.Remove(config.BootstrapPasswordFile)
 		return fmt.Errorf("close local administrator bootstrap file: %w", err)
 	}
 	return nil

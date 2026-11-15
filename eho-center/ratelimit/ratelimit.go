@@ -8,20 +8,27 @@ import (
 // Limiter — in-memory rate limiter по ключу.
 // Хранит временные метки попыток за окно window.
 type Limiter struct {
-	mu     sync.Mutex
-	data   map[string][]time.Time
-	window time.Duration
-	stop   chan struct{}
-	now    func() time.Time
+	mu      sync.Mutex
+	data    map[string][]time.Time
+	window  time.Duration
+	maxKeys int
+	stop    chan struct{}
+	now     func() time.Time
 }
+
+// maxKeysDefault ограничивает число ключей в памяти. При достижении предела
+// новые ключи не запоминаются: иначе поток уникальных имён пользователей
+// раздувал бы карту между запусками очистки.
+const maxKeysDefault = 100_000
 
 // New создаёт лимитер и запускает фоновую очистку.
 func New(window time.Duration) *Limiter {
 	l := &Limiter{
-		data:   make(map[string][]time.Time),
-		window: window,
-		stop:   make(chan struct{}),
-		now:    time.Now,
+		data:    make(map[string][]time.Time),
+		window:  window,
+		maxKeys: maxKeysDefault,
+		stop:    make(chan struct{}),
+		now:     time.Now,
 	}
 	go l.cleanupLoop()
 	return l
@@ -52,6 +59,12 @@ func (l *Limiter) allowAt(key string, max int, now time.Time) bool {
 	if len(alive) >= max {
 		l.data[key] = alive
 		return false
+	}
+
+	if _, exists := l.data[key]; !exists && len(l.data) >= l.maxKeys {
+		// Карта заполнена: не запоминаем новый ключ, чтобы не расти без
+		// предела. Уже известные ключи продолжают ограничиваться.
+		return true
 	}
 
 	l.data[key] = append(alive, now)

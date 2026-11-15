@@ -245,3 +245,15 @@ func TestRequireAuthWithMustChangePassword(t *testing.T) {
 		assert.Equal(t, http.StatusOK, allowed.Code)
 	}
 }
+func TestLoginUnknownUserPerformsPasswordHash(t *testing.T) {
+	initAuthDB(t)
+	require.NotEmpty(t, dummyPasswordHash, "хеш-заглушка должен быть валидным bcrypt")
+
+	start := time.Now()
+	rr := httptest.NewRecorder()
+	err := Login(rr, loginRequest("nobody", "wrong-password"), "nobody", "wrong-password")
+	require.ErrorIs(t, err, ErrInvalidCredentials)
+
+	assert.GreaterOrEqual(t, time.Since(start), 5*time.Millisecond,
+		"проверка несуществующего логина должна занимать время bcrypt")
+}

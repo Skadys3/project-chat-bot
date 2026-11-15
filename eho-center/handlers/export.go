@@ -2,6 +2,7 @@
 package handlers
 
 import (
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -38,6 +39,13 @@ func ExportExcel(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// writeExportError логирует внутреннюю ошибку и возвращает клиенту общий
+// текст: детали запросов и схемы БД наружу не отдаём.
+func writeExportError(w http.ResponseWriter, err error) {
+	slog.Error("excel export failed", "error", err)
+	util.WriteJSON(w, map[string]any{"error": "Ошибка экспорта"}, http.StatusInternalServerError)
+}
+
 // exportRows формирует xlsx и отправляет его только после успешной сборки,
 // чтобы при ошибке можно было вернуть корректный JSON.
 func exportRows(w http.ResponseWriter, table string, headers []interface{}, query string) {
@@ -52,18 +60,18 @@ func exportRows(w http.ResponseWriter, table string, headers []interface{}, quer
 
 	sw, err := f.NewStreamWriter("Sheet1")
 	if err != nil {
-		util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+		writeExportError(w, err)
 		return
 	}
 
 	if err := sw.SetRow("A1", headers); err != nil {
-		util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+		writeExportError(w, err)
 		return
 	}
 
 	rows, err := db.Query(query)
 	if err != nil {
-		util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+		writeExportError(w, err)
 		return
 	}
 	defer rows.Close()
@@ -76,7 +84,7 @@ func exportRows(w http.ResponseWriter, table string, headers []interface{}, quer
 			dest[i] = &values[i]
 		}
 		if err := rows.Scan(dest...); err != nil {
-			util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+			writeExportError(w, err)
 			return
 		}
 		for i, value := range values {
@@ -87,11 +95,11 @@ func exportRows(w http.ResponseWriter, table string, headers []interface{}, quer
 
 		cell, err := excelize.CoordinatesToCellName(1, rowIdx)
 		if err != nil {
-			util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+			writeExportError(w, err)
 			return
 		}
 		if err := sw.SetRow(cell, values); err != nil {
-			util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+			writeExportError(w, err)
 			return
 		}
 		rowIdx++
@@ -99,17 +107,17 @@ func exportRows(w http.ResponseWriter, table string, headers []interface{}, quer
 		// Периодический flush, чтобы не копить буфер в памяти.
 		if rowIdx%1000 == 0 {
 			if err := sw.Flush(); err != nil {
-				util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+				writeExportError(w, err)
 				return
 			}
 		}
 	}
 	if err := rows.Err(); err != nil {
-		util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+		writeExportError(w, err)
 		return
 	}
 	if err := sw.Flush(); err != nil {
-		util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+		writeExportError(w, err)
 		return
 	}
 

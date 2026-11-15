@@ -13,6 +13,21 @@ import (
 	"github.com/joho/godotenv"
 )
 
+const (
+	// BootstrapPasswordFile — файл с временным паролем администратора.
+	// Создаётся при первом запуске и удаляется после смены пароля.
+	BootstrapPasswordFile = ".admin-bootstrap-password"
+)
+
+// RemoveBootstrapPassword удаляет файл временного пароля. Отсутствие файла
+// ошибкой не считается: пароль мог быть задан через ADMIN_PASSWORD.
+func RemoveBootstrapPassword() error {
+	if err := os.Remove(BootstrapPasswordFile); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 type Config struct {
 	MaxBotToken          string
 	DBPath               string

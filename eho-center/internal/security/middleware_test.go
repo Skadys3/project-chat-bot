@@ -2,8 +2,11 @@ package security
 
 import (
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -155,4 +158,89 @@ func TestCSRFAllowsSafeMethodsWithoutToken(t *testing.T) {
 			assert.Equal(t, http.StatusOK, rr.Code)
 		})
 	}
+}
+
+func TestRequestBodyLimitRejectsDeclaredLargeBody(t *testing.T) {
+	nextCalled := false
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalled = true
+	}))
+
+	body := strings.NewReader(strings.Repeat("a", maxJSONBody+1))
+	req := httptest.NewRequest(http.MethodPost, "/api/send-message", body)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusRequestEntityTooLarge, rr.Code)
+	assert.False(t, nextCalled, "слишком большое тело не должно доходить до обработчика")
+}
+
+func TestRequestBodyLimitStopsUnknownLengthBody(t *testing.T) {
+	var limited bool
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, err := io.Copy(io.Discard, r.Body)
+		var maxErr *http.MaxBytesError
+		limited = errors.As(err, &maxErr)
+	}))
+
+	// Обёртка скрывает конкретный тип, чтобы httptest не выставил Content-Length:
+	// так проверяется chunked-тело, длину которого заранее не узнать.
+	body := struct{ io.Reader }{strings.NewReader(strings.Repeat("a", maxJSONBody+1))}
+	req := httptest.NewRequest(http.MethodPost, "/api/send-message", body)
+	addValidCSRF(req)
+
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	assert.True(t, limited, "чтение обязано оборваться на лимите")
+}
+
+func TestRequestBodyLimitSkipsFileUploads(t *testing.T) {
+	for _, path := range []string{"/api/upload_file", "/api/import/excel"} {
+		t.Run(path, func(t *testing.T) {
+			nextCalled := false
+			handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				nextCalled = true
+			}))
+
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("data"))
+			req.ContentLength = maxJSONBody * 2
+			addValidCSRF(req)
+
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+
+			assert.True(t, nextCalled, "загрузка файлов имеет собственный лимит")
+			assert.Equal(t, http.StatusOK, rr.Code)
+		})
+	}
+}
+
+func addValidCSRF(req *http.Request) {
+	req.Host = "example.com"
+	req.Header.Set("Origin", "http://example.com")
+	req.Header.Set("X-CSRF-Token", "token")
+	req.AddCookie(&http.Cookie{Name: csrfCookie, Value: "token"})
+}
+func TestSecurityHeadersAndHSTS(t *testing.T) {
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	csp := rr.Header().Get("Content-Security-Policy")
+	for _, directive := range []string{"frame-ancestors 'none'", "object-src 'none'", "base-uri 'self'", "form-action 'self'", "connect-src 'self'"} {
+		assert.Contains(t, csp, directive)
+	}
+	assert.NotEmpty(t, rr.Header().Get("Permissions-Policy"))
+	assert.Empty(t, rr.Header().Get("Strict-Transport-Security"), "по HTTP HSTS не отдаём")
+
+	req = httptest.NewRequest(http.MethodGet, "/", nil)
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	assert.Contains(t, rr.Header().Get("Strict-Transport-Security"), "max-age=")
 }

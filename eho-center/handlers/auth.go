@@ -11,6 +11,7 @@ import (
 
 	"eho-center/auth"
 	database "eho-center/database_module"
+	"eho-center/internal/config"
 	"eho-center/ratelimit"
 	"eho-center/util"
 
@@ -70,7 +71,8 @@ func LoginAPI(w http.ResponseWriter, r *http.Request) {
 // LogoutAPI удаляет сессию.
 func LogoutAPI(w http.ResponseWriter, r *http.Request) {
 	if err := auth.Logout(w, r); err != nil {
-		util.WriteJSON(w, map[string]any{"error": err.Error()}, http.StatusInternalServerError)
+		slog.Error("logout failed", "error", err)
+		util.WriteJSON(w, map[string]any{"error": "Ошибка выхода"}, http.StatusInternalServerError)
 		return
 	}
 	util.WriteJSON(w, map[string]any{"success": true}, http.StatusOK)
@@ -131,6 +133,11 @@ func ChangePassword(w http.ResponseWriter, r *http.Request) {
 	if err := database.UpdateUserPassword(user.ID, string(newHash), currentToken); err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка сохранения в БД"}, http.StatusInternalServerError)
 		return
+	}
+
+	// Пароль сменён — временный пароль из bootstrap-файла больше не нужен.
+	if err := config.RemoveBootstrapPassword(); err != nil {
+		slog.Warn("failed to remove bootstrap password file", "error", err)
 	}
 
 	util.WriteJSON(w, map[string]any{"success": true, "message": "Пароль успешно изменен"}, http.StatusOK)

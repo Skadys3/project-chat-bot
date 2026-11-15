@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -13,6 +15,26 @@ import (
 
 	"github.com/xuri/excelize/v2"
 )
+
+const (
+	// maxImportUnzipBytes ограничивает распакованный размер xlsx: защита
+	// от zip-бомбы, когда маленький файл разворачивается в гигабайты.
+	maxImportUnzipBytes = 256 << 20
+	// maxImportXMLBytes ограничивает XML листа, удерживаемый в памяти;
+	// более крупный XML excelize выгружает во временные файлы.
+	maxImportXMLBytes = 16 << 20
+)
+
+// openImportWorkbook открывает xlsx с ограничениями распаковки.
+func openImportWorkbook(r io.Reader, unzipLimit int64) (*excelize.File, error) {
+	if unzipLimit <= 0 {
+		unzipLimit = maxImportUnzipBytes
+	}
+	return excelize.OpenReader(r, excelize.Options{
+		UnzipSizeLimit:    unzipLimit,
+		UnzipXMLSizeLimit: min(unzipLimit, int64(maxImportXMLBytes)),
+	})
+}
 
 // importRowError — ошибка конкретной строки Excel.
 type importRowError struct {
@@ -34,7 +56,8 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		util.WriteJSON(w, "ошибка разбора формы: "+err.Error(), http.StatusBadRequest)
+		slog.Warn("failed to parse import form", "error", err)
+		util.WriteJSON(w, "некорректная форма загрузки", http.StatusBadRequest)
 		return
 	}
 
@@ -45,9 +68,10 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	}
 	defer file.Close()
 
-	f, err := excelize.OpenReader(file)
+	f, err := openImportWorkbook(file, 0)
 	if err != nil {
-		util.WriteJSON(w, "не удалось открыть Excel: "+err.Error(), http.StatusBadRequest)
+		slog.Warn("failed to open excel file", "error", err)
+		util.WriteJSON(w, "не удалось прочитать Excel-файл", http.StatusBadRequest)
 		return
 	}
 	defer f.Close()
@@ -55,14 +79,16 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	sheet := f.GetSheetName(0)
 	rows, err := f.Rows(sheet)
 	if err != nil {
-		util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+		slog.Error("failed to read excel rows", "error", err)
+		util.WriteJSON(w, "ошибка чтения Excel-файла", http.StatusInternalServerError)
 		return
 	}
 	defer rows.Close()
 
 	records, rowErrors, err := readImportRows(rows)
 	if err != nil {
-		util.WriteJSON(w, err.Error(), http.StatusInternalServerError)
+		slog.Error("failed to parse import rows", "error", err)
+		util.WriteJSON(w, "ошибка чтения Excel-файла", http.StatusInternalServerError)
 		return
 	}
 	if len(rowErrors) > 0 {
@@ -78,7 +104,8 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 
 	added, updated, err := saveImportRows(records)
 	if err != nil {
-		util.WriteJSON(w, "ошибка сохранения: "+err.Error(), http.StatusInternalServerError)
+		slog.Error("failed to save imported rows", "error", err)
+		util.WriteJSON(w, "ошибка сохранения данных", http.StatusInternalServerError)
 		return
 	}
 
