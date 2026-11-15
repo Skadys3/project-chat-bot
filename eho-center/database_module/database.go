@@ -216,7 +216,7 @@ func runMigration(db *sql.DB, name, script string) error {
 	if err != nil {
 		return fmt.Errorf("storage: begin migration %s: %w", name, err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	for _, stmt := range splitSQLStatements(script) {
 		if table, column, ok := addColumnTarget(stmt); ok {
@@ -319,12 +319,13 @@ func migrateScheduledToUTC(db *sql.DB) error {
 	if err != nil {
 		return fmt.Errorf("storage: begin scheduled timestamp migration: %w", err)
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.Query(`SELECT id, scheduled_at FROM scheduled_messages WHERE scheduled_at NOT LIKE '%T%'`)
 	if err != nil {
 		return fmt.Errorf("storage: inspect scheduled timestamps: %w", err)
 	}
+	defer rows.Close()
 
 	type legacy struct {
 		id    int64
@@ -334,16 +335,13 @@ func migrateScheduledToUTC(db *sql.DB) error {
 	for rows.Next() {
 		var item legacy
 		if err := rows.Scan(&item.id, &item.value); err != nil {
-			rows.Close()
 			return fmt.Errorf("storage: inspect scheduled timestamps: %w", err)
 		}
 		pending = append(pending, item)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return fmt.Errorf("storage: inspect scheduled timestamps: %w", err)
 	}
-	rows.Close()
 
 	for _, item := range pending {
 		parsed, err := time.ParseInLocation("2006-01-02 15:04:05", item.value, time.Local)
@@ -548,7 +546,7 @@ func AddNewMessagesInf(mids []string, text string, names []string, sizes []int64
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	today := time.Now().Format("2006-01-02")
 
@@ -642,6 +640,7 @@ func GetMessagesPage(limit, offset int, dateFrom, dateTo string) ([]UnicMessage,
 	if err != nil {
 		return nil, 0, err
 	}
+	defer rows.Close()
 
 	messages := []UnicMessage{}
 	for rows.Next() {
@@ -650,17 +649,14 @@ func GetMessagesPage(limit, offset int, dateFrom, dateTo string) ([]UnicMessage,
 			flag int
 		)
 		if err := rows.Scan(&m.UnicID, &m.Text, &flag, &m.Date); err != nil {
-			rows.Close()
 			return nil, 0, err
 		}
 		m.Attachments = []Attachment{}
 		messages = append(messages, m)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, 0, err
 	}
-	rows.Close()
 
 	if err := loadAttachments(d, messages); err != nil {
 		return nil, 0, err
@@ -737,7 +733,7 @@ func DeleteMessagesInfByUnicID(unicID int64) (map[string]int64, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	res1, err := tx.Exec(`DELETE FROM all_messages WHERE unic_id = ?`, unicID)
 	if err != nil {
@@ -817,17 +813,21 @@ func CleanOldMessages(days int) (map[string]int64, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 
 	var oldIDs []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		oldIDs = append(oldIDs, id)
 	}
-	rows.Close()
+	// Без проверки rows.Err ошибка чтения осталась бы незамеченной:
+	// удаление продолжилось бы по неполному списку идентификаторов.
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 
 	if len(oldIDs) == 0 {
 		slog.Info("message history is within retention")
@@ -848,7 +848,7 @@ func CleanOldMessages(days int) (map[string]int64, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	res1, err := tx.Exec(`DELETE FROM all_messages WHERE unic_id IN (`+ph+`)`, args...)
 	if err != nil {
@@ -981,7 +981,7 @@ func CleanTempFilesByHash(hashes []string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	for _, hash := range hashes {
 		if _, err := tx.Exec(`DELETE FROM temp_storage WHERE hash = ?`, hash); err != nil {
@@ -1048,7 +1048,7 @@ func CleanTempFiles(names []string, sizes []int64, types []string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	for i := range names {
 		if i >= len(sizes) || i >= len(types) {
@@ -1125,7 +1125,7 @@ func AddNewAttachments(tokens []string, names []string, sizes []int64, types []s
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	for i := range tokens {
 		if i >= len(names) || i >= len(sizes) || i >= len(types) {
@@ -1174,7 +1174,7 @@ func ClaimDueScheduledMessages(now time.Time, limit int) ([]ScheduledMessage, er
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	rows, err := tx.Query(
 		`SELECT id, user_id, scheduled_at, payload, status, created_at,
@@ -1186,22 +1186,20 @@ func ClaimDueScheduledMessages(now time.Time, limit int) ([]ScheduledMessage, er
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 
 	var candidates []ScheduledMessage
 	for rows.Next() {
 		var m ScheduledMessage
 		if err := rows.Scan(&m.ID, &m.UserID, &m.ScheduledAt, &m.Payload, &m.Status,
 			&m.CreatedAt, &m.SentAt, &m.BroadcastID, &m.StartedAt); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		candidates = append(candidates, m)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
-	rows.Close()
 
 	startedAt := now.UTC().Format(time.RFC3339)
 	var claimed []ScheduledMessage
@@ -1357,7 +1355,7 @@ func CreateBroadcast(userID int64, kind, payload string, chatIDs []string, sched
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := tx.Exec(
@@ -1566,7 +1564,7 @@ func CancelBroadcast(id, userID int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	res, err := tx.Exec(
 		`UPDATE broadcasts SET status = 'cancelled', finished_at = ?
@@ -1604,7 +1602,7 @@ func RetryFailedBroadcast(id, userID int64) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	var owner int64
 	var status string
@@ -1679,20 +1677,18 @@ func RecoverRunningBroadcasts(now time.Time) ([]int64, error) {
 	if err != nil {
 		return nil, err
 	}
+	defer rows.Close()
 	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
-		rows.Close()
 		return nil, err
 	}
-	rows.Close()
 
 	if len(ids) == 0 {
 		return nil, nil
@@ -1734,7 +1730,7 @@ func AppendMidsToUnic(unicID int64, mids []string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	for _, mid := range mids {
 		// OR IGNORE делает повторное сохранение истории идемпотентным:
 		// mid уже мог быть записан при предыдущем запуске задания.
@@ -1756,7 +1752,7 @@ func UpdateUserPassword(userID int64, newHash, currentToken string) error {
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.Exec(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`, newHash, userID); err != nil {
 		return err
 	}

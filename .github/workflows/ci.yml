@@ -8,10 +8,17 @@ on:
 permissions:
   contents: read
 
+# Новый пуш в ту же ветку отменяет предыдущий прогон: незачем ждать
+# устаревшую проверку и тратить минуты CI.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   go:
     name: Go (${{ matrix.module }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -51,21 +58,58 @@ jobs:
       - name: go build
         run: go build ./...
 
+      - name: go mod tidy is clean
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+
       - name: go test with race detector
-        run: go test -race ./...
+        run: go test -race -covermode=atomic -coverprofile=coverage.out ./...
         env:
           CGO_ENABLED: "1"
+
+      # README обещает, что тесты без БД работают и без CGO: проверяем это,
+      # иначе обещание тихо устареет.
+      - name: go test without cgo
+        if: matrix.module == 'eho-center'
+        run: go test ./internal/maxapi/... ./internal/security/... ./ratelimit/... ./util/... ./internal/config/...
+        env:
+          CGO_ENABLED: "0"
+
+      - name: Coverage gate
+        if: matrix.module == 'eho-center'
+        run: |
+          total="$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/,"",$3); print $3}')"
+          echo "Total coverage: ${total}%"
+          {
+            echo "### Покрытие eho-center"
+            echo ""
+            echo "Итог: **${total}%** (порог 35%)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if awk "BEGIN { exit !(${total} < 35) }"; then
+            echo "::error::Покрытие ${total}% ниже порога 35%"
+            exit 1
+          fi
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ matrix.module }}
+          path: ${{ matrix.module }}/coverage.out
+          if-no-files-found: ignore
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v8
         with:
-          version: latest
+          version: v2.15.0
           working-directory: ${{ matrix.module }}
           args: --config=../.golangci.yml
 
   docker:
     name: Docker image
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -102,6 +146,7 @@ jobs:
   frontend:
     name: Frontend safety checks
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -117,6 +162,7 @@ jobs:
           node --check eho-center/static/login.js
           node --check eho-center-legacy/static/script.js
           node --check eho-center-legacy/static/login.js
+          node --check scripts/check-static.mjs
 
       - name: XSS escaping and innerHTML interpolation
         run: node scripts/check-static.mjs eho-center/static/script.js eho-center-legacy/static/script.js

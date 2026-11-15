@@ -20,7 +20,7 @@ func RequireAuth(next http.HandlerFunc) http.HandlerFunc {
 			}
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			w.WriteHeader(http.StatusUnauthorized)
-			w.Write([]byte(`{"error":"требуется авторизация"}`))
+			_, _ = w.Write([]byte(`{"error":"требуется авторизация"}`))
 			return
 		}
 

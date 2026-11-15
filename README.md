@@ -100,6 +100,7 @@ HTTP-сервер использует таймауты чтения загол�
 
 - Модульные и интеграционные тесты используют `testify`. Тесты с БД (`auth`, `database_module`, `handlers`, `internal/queue`) создают шифрованную базу SQLCipher в `t.TempDir()` и требуют `CGO_ENABLED=1` и C-компилятор; они не трогают `DB_PATH` и существующие `.db`-файлы. Остальные наборы и тесты клиента MAX работают и при `CGO_ENABLED=0`.
 - Тесты `internal/maxapi` и `internal/queue` работают через `httptest.Server` и покрывают успех, повтор при `429`, ошибку `500`, таймаут, частичный сбой, повтор, отмену и восстановление зависших заданий.
+- `golangci-lint` использует `.golangci.yml` в корне: кроме `go vet` включены `staticcheck`, `errcheck`, `bodyclose`, `rowserrcheck`, `sqlclosecheck`, `nilerr`, `errorlint`, `misspell` и `unused`. Модуль `eho-center-legacy` заморожен, поэтому `errcheck`, `rowserrcheck` и `sqlclosecheck` к нему не применяются — иначе CI требовал бы правок в legacy. В `eho-center` эти проверки обязательны.
 - Локально проверки запускаются так же, как в CI. Команды выполняются из каталога модуля:
 
   ```powershell
@@ -117,7 +118,7 @@ HTTP-сервер использует таймауты чтения загол�
   node scripts/check-static.mjs eho-center/static/script.js eho-center-legacy/static/script.js
   ```
 
-- GitHub Actions (`.github/workflows/ci.yml`) запускает `gofmt`, `go vet`, `go build`, `go test -race` и `golangci-lint` для обеих копий, собирает оба Docker-образа, стартует контейнер и опрашивает `/healthz`, а также проверяет фронтенд через `node --check` и `scripts/check-static.mjs`. Проверка фронтенда подтверждает, что `escapeHtml` нейтрализует `<img src=x onerror=alert(1)>`, а шаблоны `innerHTML` экранируют подставляемые данные.
+- GitHub Actions (`.github/workflows/ci.yml`) запускает `gofmt`, `go vet`, `go build`, `go test -race` с профилем покрытия и `golangci-lint` для обеих копий, собирает оба Docker-образа, стартует контейнер и опрашивает `/healthz`, а также проверяет фронтенд через `node --check` и `scripts/check-static.mjs`. Дополнительно CI падает, если `go mod tidy` меняет `go.mod`/`go.sum`, если тесты без CGO перестали проходить, или если итоговое покрытие `eho-center` ниже 35%; профиль покрытия сохраняется артефактом `coverage-eho-center` и `coverage-eho-center-legacy`. Проверка фронтенда подтверждает, что `escapeHtml` нейтрализует `<img src=x onerror=alert(1)>`, а шаблоны `innerHTML` экранируют подставляемые данные.
 
 ## Health-проверки
 

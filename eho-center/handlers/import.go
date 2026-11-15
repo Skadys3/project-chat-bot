@@ -189,7 +189,7 @@ func saveImportRows(records []importRow) (added, updated int, err error) {
 	if err != nil {
 		return 0, 0, err
 	}
-	defer tx.Rollback()
+	defer func() { _ = tx.Rollback() }()
 
 	const upsertSQL = `INSERT INTO chats(id, address, street, house, uk)
 		VALUES (?, ?, ?, ?, ?)

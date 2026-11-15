@@ -347,8 +347,12 @@ Categories=Development;
 		slog.Warn("application operation failed", "error", err)
 	}
 
-	exec.Command("chmod", "+x", startShortcut).Run()
-	exec.Command("chmod", "+x", stopShortcut).Run()
+	if err := exec.Command("chmod", "+x", startShortcut).Run(); err != nil {
+		slog.Warn("failed to mark start shortcut executable", "error", err)
+	}
+	if err := exec.Command("chmod", "+x", stopShortcut).Run(); err != nil {
+		slog.Warn("failed to mark stop shortcut executable", "error", err)
+	}
 
 	slog.Info("desktop shortcut operation")
 }

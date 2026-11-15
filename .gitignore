@@ -22,4 +22,6 @@ backups/
 dist/
 /.go-cache/
 /.go-path/
+coverage.out
+*.test
 .admin-bootstrap-password
