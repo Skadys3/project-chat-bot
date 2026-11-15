@@ -566,8 +566,10 @@ func AddNewMessagesInf(mids []string, text string, names []string, sizes []int64
 	}
 
 	for _, mid := range mids {
+		// OR IGNORE: mid может быть уже записан при повторном
+		// сохранении истории после отмены или рестарта.
 		if _, err := tx.Exec(
-			`INSERT INTO all_messages(unic_id, self_id) VALUES(?, ?)`,
+			`INSERT OR IGNORE INTO all_messages(unic_id, self_id) VALUES(?, ?)`,
 			unicID, mid,
 		); err != nil {
 			return 0, err
@@ -1427,6 +1429,35 @@ func GetBroadcastTargets(broadcastID int64) ([]BroadcastTarget, error) {
 	return getTargets(broadcastID, `1 = 1`)
 }
 
+// GetSentTargetMids возвращает уникальные mid успешно отправленных
+// сообщений задания. Это источник правды для истории: очередь может быть
+// отменена или остановлена до вызова finalize, и тогда mid остались бы
+// только в памяти процесса.
+func GetSentTargetMids(broadcastID int64) ([]string, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: соединение не инициализировано")
+	}
+	rows, err := d.Query(
+		`SELECT DISTINCT mid FROM broadcast_targets
+		 WHERE broadcast_id = ? AND status = 'sent' AND mid <> ''
+		 ORDER BY id`, broadcastID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var mids []string
+	for rows.Next() {
+		var mid string
+		if err := rows.Scan(&mid); err != nil {
+			return nil, err
+		}
+		mids = append(mids, mid)
+	}
+	return mids, rows.Err()
+}
+
 func getTargets(broadcastID int64, condition string) ([]BroadcastTarget, error) {
 	d := defaultDB
 	if d == nil || d.DB == nil {
@@ -1480,6 +1511,21 @@ func UpdateBroadcastTarget(targetID int64, status, mid, errMessage string, attem
 		`UPDATE broadcast_targets SET status = ?, mid = ?, error = ?, attempts = ?, updated_at = ?
 		 WHERE id = ?`,
 		status, mid, errMessage, attempts, time.Now().UTC().Format(time.RFC3339), targetID)
+	return err
+}
+
+// MarkBroadcastTargetSending фиксирует начало отправки в конкретный чат.
+// Только pending → sending: уже отменённые пользователем цели не трогаем.
+// Статус нужен, чтобы после падения процесса не отправить сообщение повторно.
+func MarkBroadcastTargetSending(targetID int64) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: соединение не инициализировано")
+	}
+	_, err := d.Exec(
+		`UPDATE broadcast_targets SET status = 'sending', updated_at = ?
+		 WHERE id = ? AND status = 'pending'`,
+		time.Now().UTC().Format(time.RFC3339), targetID)
 	return err
 }
 
@@ -1651,6 +1697,21 @@ func RecoverRunningBroadcasts(now time.Time) ([]int64, error) {
 	if len(ids) == 0 {
 		return nil, nil
 	}
+
+	// Цели, отправка которых началась перед падением процесса, могли быть
+	// доставлены. Автоматически их не повторяем: результат неизвестен,
+	// помечаем ошибкой — пользователь решит сам через повтор ошибок.
+	const unknownResult = "результат отправки неизвестен после перезапуска сервиса"
+	if _, err := d.Exec(
+		`UPDATE broadcast_targets SET status = 'error', error = ?, updated_at = ?
+		 WHERE status = 'sending' AND broadcast_id IN (
+			SELECT id FROM broadcasts
+			WHERE status = 'running' AND started_at IS NOT NULL AND started_at <> '' AND started_at < ?
+		 )`,
+		unknownResult, now.UTC().Format(time.RFC3339), now.UTC().Format(time.RFC3339)); err != nil {
+		return nil, err
+	}
+
 	if _, err := d.Exec(
 		`UPDATE broadcasts SET status = 'pending', started_at = NULL
 		 WHERE status = 'running' AND started_at IS NOT NULL AND started_at <> '' AND started_at < ?`,
@@ -1675,8 +1736,10 @@ func AppendMidsToUnic(unicID int64, mids []string) error {
 	}
 	defer tx.Rollback()
 	for _, mid := range mids {
+		// OR IGNORE делает повторное сохранение истории идемпотентным:
+		// mid уже мог быть записан при предыдущем запуске задания.
 		if _, err := tx.Exec(
-			`INSERT INTO all_messages(unic_id, self_id) VALUES(?, ?)`, unicID, mid); err != nil {
+			`INSERT OR IGNORE INTO all_messages(unic_id, self_id) VALUES(?, ?)`, unicID, mid); err != nil {
 			return err
 		}
 	}

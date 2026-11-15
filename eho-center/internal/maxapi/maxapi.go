@@ -48,6 +48,17 @@ func (e *APIError) Error() string {
 	return fmt.Sprintf("max api: HTTP %d: %s", e.StatusCode, e.Body)
 }
 
+// IsMessageNotFound сообщает, что сообщение уже отсутствует в MAX.
+// TODO: MAX API отвечает 404 на операции с несуществующим mid. Если
+// появится 410 или иной код, добавить его сюда и покрыть тестом.
+func IsMessageNotFound(err error) bool {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusNotFound
+	}
+	return false
+}
+
 // Client — потокобезопасный клиент MAX API.
 type Client struct {
 	token      string

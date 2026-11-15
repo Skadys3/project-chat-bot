@@ -7,8 +7,12 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"sort"
+	"strings"
 	"testing"
 	"time"
+
+	"eho-center/migrations"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -96,6 +100,8 @@ func TestFreshMigrationsCreateSchema(t *testing.T) {
 		"0003_indexes.sql",
 		"0004_data_backfill.sql",
 		"0005_chats_relax_check.sql",
+		"0006_all_messages_unique_mid.sql",
+		"0007_broadcast_target_sending.sql",
 	}, versions)
 
 	expectedColumns := map[string][]string{
@@ -114,7 +120,7 @@ func TestFreshMigrationsCreateSchema(t *testing.T) {
 	}
 
 	expectedIndexes := map[string][]string{
-		"all_messages":       {"idx_all_messages_unic_id"},
+		"all_messages":       {"idx_all_messages_unic_id", "idx_all_messages_unic_mid"},
 		"attachments":        {"idx_attachments_unic_id", "idx_attachments_unic_id_token"},
 		"scheduled_messages": {"idx_scheduled_status_time"},
 		"sessions":           {"idx_sessions_user_id", "idx_sessions_expires_at"},
@@ -144,7 +150,7 @@ func TestMigrationsAreIdempotent(t *testing.T) {
 	})
 	second := migrationVersions(t, GetDB().DB)
 
-	assert.Len(t, first, 5)
+	assert.Len(t, first, 7)
 	assert.Equal(t, first, second)
 }
 
@@ -226,7 +232,7 @@ func TestMigrationsUpgradeLegacySchema(t *testing.T) {
 	})
 	db := GetDB()
 
-	assert.Len(t, migrationVersions(t, db.DB), 5)
+	assert.Len(t, migrationVersions(t, db.DB), 7)
 
 	addedColumns := map[string][]string{
 		"users":              {"must_change_password"},
@@ -261,6 +267,52 @@ func TestMigrationsUpgradeLegacySchema(t *testing.T) {
 	var legacyUsers int
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM users WHERE username = 'legacy'`).Scan(&legacyUsers))
 	assert.Equal(t, 1, legacyUsers)
+}
+
+// TestMigration0006DedupesHistory проверяет, что миграция 0006 убирает
+// существующие дубликаты mid и не даёт записать их снова, при этом
+// legacy-запросы к all_messages продолжают работать.
+func TestMigration0006DedupesHistory(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "duplicates.db")
+	createLegacyDB(t, path)
+
+	raw, err := sql.Open("sqlite3", testDSN(path))
+	require.NoError(t, err)
+	raw.SetMaxOpenConns(1)
+	for _, statement := range []string{
+		`INSERT INTO unic_messages(unic_id, text, attachments, date) VALUES(7, 'legacy', 0, '2026-01-01')`,
+		`INSERT INTO all_messages(unic_id, self_id) VALUES(7, 'mid-a')`,
+		`INSERT INTO all_messages(unic_id, self_id) VALUES(7, 'mid-a')`,
+		`INSERT INTO all_messages(unic_id, self_id) VALUES(7, 'mid-b')`,
+	} {
+		_, err := raw.Exec(statement)
+		require.NoError(t, err, statement)
+	}
+	require.NoError(t, raw.Close())
+
+	require.NoError(t, Init(Config{Path: path, Password: testDBPassword}))
+	t.Cleanup(func() {
+		if db := GetDB(); db != nil {
+			_ = db.Close()
+		}
+	})
+
+	mids, err := GetMidFromAllMessages(7)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"mid-a", "mid-b"}, mids, "дубликаты должны быть удалены")
+
+	// Повторная запись того же mid не создаёт новую строку.
+	require.NoError(t, AppendMidsToUnic(7, []string{"mid-a", "mid-b", "mid-c"}))
+	mids, err = GetMidFromAllMessages(7)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"mid-a", "mid-b", "mid-c"}, mids)
+
+	// Legacy-путь AddNewMessagesInf продолжает работать и тоже идемпотентен.
+	unicID, err := AddNewMessagesInf([]string{"mid-x", "mid-x"}, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+	mids, err = GetMidFromAllMessages(unicID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"mid-x"}, mids)
 }
 
 func TestGetTokensFromTempStorage(t *testing.T) {
@@ -389,4 +441,155 @@ func TestCleanOldTempFiles(t *testing.T) {
 	var remaining string
 	require.NoError(t, GetDB().QueryRow(`SELECT name FROM temp_storage`).Scan(&remaining))
 	assert.Equal(t, "new.pdf", remaining)
+}
+
+// createDBBeforeMigration создаёт базу со всеми миграциями до upTo
+// включительно. Нужен, чтобы проверить обновление уже существующих данных.
+func createDBBeforeMigration(t *testing.T, path, upTo string) {
+	t.Helper()
+
+	raw, err := sql.Open("sqlite3", testDSN(path))
+	require.NoError(t, err)
+	raw.SetMaxOpenConns(1)
+	defer raw.Close()
+
+	_, err = raw.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations(
+		version    TEXT PRIMARY KEY,
+		applied_at TEXT NOT NULL
+	)`)
+	require.NoError(t, err)
+
+	entries, err := migrations.FS.ReadDir(".")
+	require.NoError(t, err)
+	var names []string
+	for _, entry := range entries {
+		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".sql") {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		if name > upTo {
+			break
+		}
+		script, err := migrations.FS.ReadFile(name)
+		require.NoError(t, err)
+
+		tx, err := raw.Begin()
+		require.NoError(t, err)
+		for _, statement := range splitSQLStatements(string(script)) {
+			// Повторяем логику runMigration: ADD COLUMN пропускается,
+			// если колонка уже создана миграцией 0001.
+			if table, column, ok := addColumnTarget(statement); ok {
+				exists, err := columnExists(tx, table, column)
+				require.NoError(t, err)
+				if exists {
+					continue
+				}
+			}
+			_, err := tx.Exec(statement)
+			require.NoError(t, err, "%s: %s", name, statement)
+		}
+		_, err = tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`,
+			name, time.Now().UTC().Format(time.RFC3339))
+		require.NoError(t, err)
+		require.NoError(t, tx.Commit())
+	}
+}
+
+// TestMigration0007PreservesTargetsAndAllowsSending проверяет, что пересоздание
+// таблицы не теряет адресатов и их id, а статус sending становится допустимым.
+func TestMigration0007PreservesTargetsAndAllowsSending(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "targets.db")
+	createDBBeforeMigration(t, path, "0006_all_messages_unique_mid.sql")
+
+	raw, err := sql.Open("sqlite3", testDSN(path))
+	require.NoError(t, err)
+	raw.SetMaxOpenConns(1)
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err = raw.Exec(
+		`INSERT INTO broadcasts(id, user_id, kind, payload, status, total, created_at)
+		 VALUES(42, 1, 'send', '{}', 'running', 2, ?)`, now)
+	require.NoError(t, err)
+	_, err = raw.Exec(
+		`INSERT INTO broadcast_targets(id, broadcast_id, chat_id, status, mid, attempts, updated_at)
+		 VALUES(7, 42, 'chat-a', 'sent', 'mid-a', 1, ?),
+		       (8, 42, 'chat-b', 'pending', '', 0, ?)`, now, now)
+	require.NoError(t, err)
+	require.NoError(t, raw.Close())
+
+	require.NoError(t, Init(Config{Path: path, Password: testDBPassword}))
+	t.Cleanup(func() {
+		if db := GetDB(); db != nil {
+			_ = db.Close()
+		}
+	})
+
+	targets, err := GetBroadcastTargets(42)
+	require.NoError(t, err)
+	require.Len(t, targets, 2)
+	assert.Equal(t, int64(7), targets[0].ID, "id адресата должен сохраниться")
+	assert.Equal(t, "sent", targets[0].Status)
+	assert.Equal(t, "mid-a", targets[0].Mid)
+	assert.Equal(t, 1, targets[0].Attempts)
+	assert.Equal(t, "pending", targets[1].Status)
+
+	require.NoError(t, MarkBroadcastTargetSending(8))
+	targets, err = GetBroadcastTargets(42)
+	require.NoError(t, err)
+	assert.Equal(t, "sending", targets[1].Status)
+
+	// CHECK по-прежнему отсекает неизвестные статусы.
+	_, err = GetDB().Exec(`UPDATE broadcast_targets SET status = 'bogus' WHERE id = 7`)
+	assert.Error(t, err)
+
+	// Отменённую цель начало отправки не трогает.
+	_, err = GetDB().Exec(`UPDATE broadcast_targets SET status = 'cancelled' WHERE id = 7`)
+	require.NoError(t, err)
+	require.NoError(t, MarkBroadcastTargetSending(7))
+	targets, err = GetBroadcastTargets(42)
+	require.NoError(t, err)
+	assert.Equal(t, "cancelled", targets[0].Status)
+}
+
+// TestRecoverRunningBroadcastsMarksInterruptedTargetsAsError проверяет, что
+// адресат, отправка которому началась перед падением процесса, не будет
+// отправлен повторно автоматически.
+func TestRecoverRunningBroadcastsMarksInterruptedTargetsAsError(t *testing.T) {
+	initTestDB(t)
+
+	now := time.Now().UTC()
+	id, err := CreateBroadcast(1, "send", `{"text":"hi","chatid":["chat-a","chat-b"]}`,
+		[]string{"chat-a", "chat-b"}, 0)
+	require.NoError(t, err)
+
+	targets, err := GetBroadcastTargets(id)
+	require.NoError(t, err)
+	require.Len(t, targets, 2)
+
+	require.NoError(t, MarkBroadcastTargetSending(targets[0].ID))
+	require.NoError(t, MarkBroadcastTargetSending(targets[1].ID))
+	// Вторую цель как будто успели отправить до падения.
+	require.NoError(t, UpdateBroadcastTarget(targets[1].ID, "sent", "mid-b", "", 1))
+
+	_, err = GetDB().Exec(`UPDATE broadcasts SET status = 'running', started_at = ? WHERE id = ?`,
+		now.Add(-time.Minute).UTC().Format(time.RFC3339), id)
+	require.NoError(t, err)
+
+	ids, err := RecoverRunningBroadcasts(now)
+	require.NoError(t, err)
+	assert.Contains(t, ids, id)
+
+	targets, err = GetBroadcastTargets(id)
+	require.NoError(t, err)
+	assert.Equal(t, "error", targets[0].Status, "неизвестный результат не должен переотправляться автоматически")
+	assert.Contains(t, targets[0].Error, "неизвестен")
+	assert.Equal(t, "sent", targets[1].Status)
+	assert.Equal(t, "mid-b", targets[1].Mid)
+
+	pending, err := GetPendingTargets(id)
+	require.NoError(t, err)
+	assert.Empty(t, pending, "зависшая цель не должна попасть в автоматическую повторную отправку")
 }

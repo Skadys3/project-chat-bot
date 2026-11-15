@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -34,6 +35,15 @@ var (
 )
 
 var errMissingTokens = errors.New("не найдены токены для части вложений")
+
+const (
+	// maxScheduleHorizon ограничивает горизонт планирования отложенных
+	// рассылок: дальше года ошибка в дате почти наверняка опечатка.
+	maxScheduleHorizon = 365 * 24 * time.Hour
+	// batchOperationTimeout ограничивает редактирование и удаление истории.
+	// Операция не привязана к соединению клиента, но не может длиться вечно.
+	batchOperationTimeout = 30 * time.Minute
+)
 
 // Handler сохраняет зависимости для вариантов API, которым нужен объект.
 type Handler struct {
@@ -418,14 +428,20 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Пользователь вводит локальное время; в БД храним только UTC.
-	t, err := time.ParseInLocation("2006-01-02T15:04", reqBody.ScheduledAt, time.Local)
+	// Новый фронтенд присылает UTC в RFC3339, старый — локальное время
+	// без пояса. В БД в обоих случаях храним UTC.
+	t, err := parseScheduledAt(reqBody.ScheduledAt)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Неверный формат даты/времени"}, http.StatusBadRequest)
 		return
 	}
-	if t.Before(time.Now()) {
+	now := time.Now()
+	if !t.After(now) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Указанное время уже прошло"}, http.StatusBadRequest)
+		return
+	}
+	if t.After(now.Add(maxScheduleHorizon)) {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Слишком далеко: планировать можно не более чем на 365 дней вперёд"}, http.StatusBadRequest)
 		return
 	}
 
@@ -483,6 +499,17 @@ func clampDelay(delay int) int {
 	return delay
 }
 
+// parseScheduledAt разбирает время отложенной рассылки. Принимает RFC3339
+// (новый фронтенд отправляет toISOString, то есть UTC) и устаревший формат
+// "2006-01-02T15:04" без пояса: его по-прежнему трактуем как локальное
+// время сервера, чтобы не сломать старый интерфейс и legacy-копию.
+func parseScheduledAt(value string) (time.Time, error) {
+	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
+		return parsed, nil
+	}
+	return time.ParseInLocation("2006-01-02T15:04", value, time.Local)
+}
+
 // extractScheduledPreview оставляет для UI только безопасные поля payload.
 func extractScheduledPreview(payload string) string {
 	var data map[string]any
@@ -505,7 +532,8 @@ func GetScheduledList(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := database.GetScheduledMessages(user.ID)
 	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusInternalServerError)
+		slog.Error("failed to list scheduled messages", "user_id", user.ID, "error", err)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения отложенных рассылок"}, http.StatusInternalServerError)
 		return
 	}
 	for i := range list {
@@ -654,15 +682,24 @@ func GetBroadcastStatus(w http.ResponseWriter, r *http.Request) {
 
 // ============================ РЕДАКТИРОВАНИЕ И УДАЛЕНИЕ ============================
 
-func sleepOrCancel(r *http.Request, delay time.Duration) bool {
+// sleepContext ждёт delay или завершения ctx.
+func sleepContext(ctx context.Context, delay time.Duration) bool {
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
 		return true
-	case <-r.Context().Done():
+	case <-ctx.Done():
 		return false
 	}
+}
+
+// operationContext отвязывает долгую операцию от соединения клиента.
+// Раньше обрыв запроса прерывал цикл на середине, но флаги успеха
+// оставались истинными, и в БД менялось всё. Теперь операция продолжается
+// независимо от клиента, но ограничена общим таймаутом.
+func operationContext(r *http.Request) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(r.Context()), batchOperationTimeout)
 }
 
 func EditMessages(w http.ResponseWriter, r *http.Request) {
@@ -759,9 +796,16 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	opCtx, cancelOp := operationContext(r)
+	defer cancelOp()
+
 	total := len(messagesIDs)
-	for i, id := range messagesIDs {
-		if err := maxAPI.EditMessage(r.Context(), id, data); err != nil {
+	processed := 0
+	for _, id := range messagesIDs {
+		if opCtx.Err() != nil {
+			break
+		}
+		if err := maxAPI.EditMessage(opCtx, id, data); err != nil {
 			sendError = true
 			sendErrorCount++
 			status = append(status, map[string]any{"success": false, "error": err.Error(), "messages": id})
@@ -769,14 +813,15 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 			sendSuccess = true
 			status = append(status, map[string]any{"success": true, "message": "Отредактировано", "messages": id})
 		}
+		processed++
 
 		if user.ID != 0 {
 			progress.Default.Publish(user.ID, progress.Event{
-				Type: "progress", Task: "edit", Current: i + 1, Total: total,
-				Message: fmt.Sprintf("Редактирование: %d из %d", i+1, total),
+				Type: "progress", Task: "edit", Current: processed, Total: total,
+				Message: fmt.Sprintf("Редактирование: %d из %d", processed, total),
 			})
 		}
-		if !sleepOrCancel(r, 700*time.Millisecond) {
+		if !sleepContext(opCtx, 700*time.Millisecond) {
 			break
 		}
 	}
@@ -787,8 +832,9 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 		attFlag = 1
 	}
 	dbFailed := false
+	allProcessed := processed == total
 
-	if sendSuccess {
+	if allProcessed && !sendError {
 		if err := database.UpdateUnicMessage(text, attFlag, unicID); err != nil {
 			dbFailed = true
 			slog.Error("failed to update message record", "error", err)
@@ -805,7 +851,8 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if sendSuccess && !sendError && !dbFailed {
+	switch {
+	case allProcessed && sendSuccess && !sendError && !dbFailed:
 		respToClient["success"] = true
 		respToClient["status"] = status
 		if user.ID != 0 {
@@ -814,7 +861,27 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 				Message: "Все сообщения отредактированы",
 			})
 		}
-	} else if sendSuccess {
+	case !allProcessed:
+		respToClient["success"] = false
+		respToClient["error"] = fmt.Sprintf("Операция прервана: обработано %d из %d", processed, total)
+		respToClient["status"] = status
+		if user.ID != 0 {
+			progress.Default.Publish(user.ID, progress.Event{
+				Type: "error", Task: "edit", Current: processed, Total: total,
+				Message: "Редактирование прервано",
+			})
+		}
+	case dbFailed:
+		respToClient["success"] = false
+		respToClient["error"] = "Сообщения отредактированы, но история не обновлена"
+		respToClient["status"] = status
+		if user.ID != 0 {
+			progress.Default.Publish(user.ID, progress.Event{
+				Type: "error", Task: "edit", Current: total, Total: total,
+				Message: "Ошибка обновления истории",
+			})
+		}
+	case sendSuccess:
 		respToClient["success"] = false
 		respToClient["error"] = fmt.Sprintf("%d сообщений не отредактированы", sendErrorCount)
 		respToClient["status"] = status
@@ -824,7 +891,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 				Message: "Частично отредактировано",
 			})
 		}
-	} else {
+	default:
 		respToClient["success"] = false
 		respToClient["error"] = "Сообщения не отредактированы"
 		respToClient["status"] = status
@@ -870,30 +937,48 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	opCtx, cancelOp := operationContext(r)
+	defer cancelOp()
+
 	total := len(messagesIDs)
-	for i, id := range messagesIDs {
-		if err := maxAPI.DeleteMessage(r.Context(), id); err != nil {
-			sendError = true
-			status = append(status, map[string]any{"success": false, "error": err.Error(), "messages": id})
+	processed := 0
+	for _, id := range messagesIDs {
+		if opCtx.Err() != nil {
+			break
+		}
+		if err := maxAPI.DeleteMessage(opCtx, id); err != nil {
+			if maxapi.IsMessageNotFound(err) {
+				// Сообщение уже удалено в MAX. Для истории это успех,
+				// иначе запись осталась бы навсегда.
+				sendSuccess = true
+				deletedMessages = append(deletedMessages, id)
+				status = append(status, map[string]any{"success": true, "message": "Удалено", "messages": id})
+			} else {
+				sendError = true
+				status = append(status, map[string]any{"success": false, "error": err.Error(), "messages": id})
+			}
 		} else {
 			sendSuccess = true
 			deletedMessages = append(deletedMessages, id)
 			status = append(status, map[string]any{"success": true, "message": "Удалено", "messages": id})
 		}
+		processed++
 
 		if user.ID != 0 {
 			progress.Default.Publish(user.ID, progress.Event{
-				Type: "progress", Task: "delete", Current: i + 1, Total: total,
-				Message: fmt.Sprintf("Удаление: %d из %d", i+1, total),
+				Type: "progress", Task: "delete", Current: processed, Total: total,
+				Message: fmt.Sprintf("Удаление: %d из %d", processed, total),
 			})
 		}
-		if !sleepOrCancel(r, 700*time.Millisecond) {
+		if !sleepContext(opCtx, 700*time.Millisecond) {
 			break
 		}
 	}
 
 	respToClient := map[string]any{}
-	if sendSuccess && !sendError {
+	allProcessed := processed == total
+	switch {
+	case allProcessed && sendSuccess && !sendError:
 		respToClient["success"] = true
 		respToClient["status"] = status
 		if _, err := database.DeleteMessagesInfByUnicID(unicID); err != nil {
@@ -907,9 +992,22 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 				Message: "Все сообщения удалены",
 			})
 		}
-	} else if sendSuccess {
+	case !allProcessed:
 		respToClient["success"] = false
-		respToClient["error"] = fmt.Sprintf("%d сообщений не удалено", len(messagesIDs)-len(deletedMessages))
+		respToClient["error"] = fmt.Sprintf("Операция прервана: удалено %d из %d", len(deletedMessages), total)
+		respToClient["status"] = status
+		if _, err := database.DeleteAllMessages(unicID, deletedMessages); err != nil {
+			slog.Error("failed to delete message links", "error", err)
+		}
+		if user.ID != 0 {
+			progress.Default.Publish(user.ID, progress.Event{
+				Type: "error", Task: "delete", Current: processed, Total: total,
+				Message: "Удаление прервано",
+			})
+		}
+	case sendSuccess:
+		respToClient["success"] = false
+		respToClient["error"] = fmt.Sprintf("%d сообщений не удалено", total-len(deletedMessages))
 		respToClient["status"] = status
 		if _, err := database.DeleteAllMessages(unicID, deletedMessages); err != nil {
 			slog.Error("failed to delete message links", "error", err)
@@ -920,7 +1018,7 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 				Message: "Частично удалено",
 			})
 		}
-	} else {
+	default:
 		respToClient["success"] = false
 		respToClient["error"] = "Сообщения не удалены"
 		respToClient["status"] = status
@@ -961,7 +1059,8 @@ func GetSearch(w http.ResponseWriter, r *http.Request) {
 
 	chats, total, err := database.GetChatsPage(id, street, house, uk, limit, offset)
 	if err != nil {
-		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка поиска в базе даных chats: %v", err)}, http.StatusBadRequest)
+		slog.Error("failed to search chats", "error", err)
+		util.WriteJSON(w, map[string]any{"error": "Ошибка поиска чатов"}, http.StatusInternalServerError)
 		return
 	}
 

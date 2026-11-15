@@ -252,7 +252,7 @@ func (m *Manager) run(ctx context.Context, id int64) {
 		return
 	}
 	if len(targets) == 0 {
-		m.finalize(broadcast, nil)
+		m.finalize(broadcast)
 		return
 	}
 
@@ -277,6 +277,11 @@ func (m *Manager) run(ctx context.Context, id int64) {
 			for target := range jobs {
 				if ctx.Err() != nil {
 					return
+				}
+				// Фиксируем начало отправки до запроса: если процесс
+				// упадёт, при старте цель не будет отправлена повторно.
+				if err := database.MarkBroadcastTargetSending(target.ID); err != nil {
+					slog.Error("failed to mark target sending", "target_id", target.ID, "error", err)
 				}
 				mid, sendErr := m.send(ctx, message, target.ChatID)
 				results <- jobResult{target: target, mid: mid, err: sendErr}
@@ -308,7 +313,6 @@ func (m *Manager) run(ctx context.Context, id int64) {
 		close(results)
 	}()
 
-	var mids []string
 	done := 0
 	total := len(targets)
 	failedCount := 0
@@ -319,9 +323,6 @@ func (m *Manager) run(ctx context.Context, id int64) {
 			failedCount++
 		} else {
 			_ = database.UpdateBroadcastTarget(result.target.ID, "sent", result.mid, "", attempts)
-			if result.mid != "" {
-				mids = append(mids, result.mid)
-			}
 		}
 		done++
 
@@ -337,6 +338,9 @@ func (m *Manager) run(ctx context.Context, id int64) {
 	}
 
 	if ctx.Err() != nil {
+		// Задание остановлено или сервис завершается. Сохраняем историю по
+		// уже отправленным целям из БД, иначе mid останутся только в памяти.
+		m.saveHistory(broadcast)
 		current, err := database.GetBroadcast(id)
 		if err == nil && current.Status == "cancelled" {
 			progress.Default.Publish(broadcast.UserID, progress.Event{
@@ -348,7 +352,7 @@ func (m *Manager) run(ctx context.Context, id int64) {
 		return
 	}
 
-	m.finalize(broadcast, mids)
+	m.finalize(broadcast)
 }
 
 func (m *Manager) send(ctx context.Context, message Message, chatID string) (string, error) {
@@ -371,7 +375,7 @@ func (m *Manager) send(ctx context.Context, message Message, chatID string) (str
 	return m.client.SendMessage(ctx, chatID, payload)
 }
 
-func (m *Manager) finalize(broadcast *database.Broadcast, mids []string) {
+func (m *Manager) finalize(broadcast *database.Broadcast) {
 	targets, err := database.GetBroadcastTargets(broadcast.ID)
 	if err != nil {
 		slog.Error("failed to count broadcast targets", "broadcast_id", broadcast.ID, "error", err)
@@ -400,7 +404,7 @@ func (m *Manager) finalize(broadcast *database.Broadcast, mids []string) {
 		status = "failed"
 	}
 
-	m.saveHistory(broadcast, mids)
+	m.saveHistory(broadcast)
 
 	if err := database.FinalizeBroadcast(broadcast.ID, status); err != nil {
 		slog.Error("failed to finalize broadcast", "broadcast_id", broadcast.ID, "error", err)
@@ -443,7 +447,16 @@ func (m *Manager) finalize(broadcast *database.Broadcast, mids []string) {
 	slog.Info("broadcast finished", "broadcast_id", broadcast.ID, "status", status, "sent", sent, "failed", failed)
 }
 
-func (m *Manager) saveHistory(broadcast *database.Broadcast, mids []string) {
+// saveHistory сохраняет историю рассылки. mid берутся из broadcast_targets,
+// а не из памяти: задание может быть отменено или прервано остановкой
+// сервиса, и тогда часть сообщений уже отправлена. Повторная запись
+// безопасна: mid уникальны в пределах unic_id (миграция 0006).
+func (m *Manager) saveHistory(broadcast *database.Broadcast) {
+	mids, err := database.GetSentTargetMids(broadcast.ID)
+	if err != nil {
+		slog.Error("failed to load sent mids", "broadcast_id", broadcast.ID, "error", err)
+		return
+	}
 	if len(mids) == 0 {
 		return
 	}

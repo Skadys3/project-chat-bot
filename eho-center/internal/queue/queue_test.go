@@ -78,7 +78,8 @@ func waitForBroadcast(t *testing.T, id int64, statuses ...string) *database.Broa
 func TestBroadcastSuccess(t *testing.T) {
 	manager := setupQueueTest(t, func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "test-token", r.Header.Get("Authorization"))
-		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid-ok"}}}`))
+		// MAX возвращает уникальный mid для каждого отправленного сообщения.
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid-` + r.URL.Query().Get("chat_id") + `"}}}`))
 	})
 
 	id, err := manager.Create(1, "send", Message{Text: "hello", ChatIDs: []string{"chat-a", "chat-b"}}, 0)
@@ -93,9 +94,10 @@ func TestBroadcastSuccess(t *testing.T) {
 	targets, err := database.GetBroadcastTargets(id)
 	require.NoError(t, err)
 	require.Len(t, targets, 2)
+	assert.Equal(t, "mid-chat-a", targets[0].Mid)
+	assert.Equal(t, "mid-chat-b", targets[1].Mid)
 	for _, target := range targets {
 		assert.Equal(t, "sent", target.Status)
-		assert.Equal(t, "mid-ok", target.Mid)
 		assert.Equal(t, 1, target.Attempts)
 	}
 

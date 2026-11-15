@@ -1077,9 +1077,18 @@ scheduleToggle.addEventListener('change', () => {
     }
 });
 
+// datetime-local отдаёт локальное время без пояса. Сервер принимает и его
+// (для старого фронтенда), но новый интерфейс отправляет UTC в RFC3339,
+// чтобы расписание не зависело от TZ сервера.
+function toScheduleUTC(value) {
+    if (!value) return '';
+    const date = new Date(value);
+    return isNaN(date.getTime()) ? value : date.toISOString();
+}
+
 async function scheduleMessage(chatId, text, names, sizes, type, hashes, scheduledAtValue) {
     const delay = parseInt(localStorage.getItem('defaultDelay')) || 1000;
-    const data = { chatid: chatId, text, names, sizes, types: type, hashes: hashes || [], scheduled_at: scheduledAtValue, delay: delay };
+    const data = { chatid: chatId, text, names, sizes, types: type, hashes: hashes || [], scheduled_at: toScheduleUTC(scheduledAtValue), delay: delay };
 
     sendButton.disabled = true; selectAllBtn.disabled = true;
     try {
