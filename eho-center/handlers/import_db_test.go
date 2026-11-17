@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"eho-center/auth"
 	database "eho-center/database_module"
+	"eho-center/ratelimit"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,6 +29,16 @@ func initHandlersDB(t *testing.T) {
 		if db := database.GetDB(); db != nil {
 			_ = db.Close()
 		}
+	})
+}
+
+func resetPasswordLimiter(t *testing.T) {
+	t.Helper()
+	original := passwordLimiter
+	passwordLimiter = ratelimit.New(15 * time.Minute)
+	t.Cleanup(func() {
+		passwordLimiter.Stop()
+		passwordLimiter = original
 	})
 }
 
@@ -106,7 +118,7 @@ func TestImportExcelWritesAndUpdatesRows(t *testing.T) {
 	assert.EqualValues(t, 0, secondResult["added"])
 	assert.EqualValues(t, 2, secondResult["updated"])
 
-	chats, total, err := database.GetChatsPage("chat-1", "", "", "", 1, 0)
+	chats, total, err := database.GetChatsPage("chat-1", "", "", "", "", 1, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 1, total)
 	require.Len(t, chats, 1)
@@ -121,7 +133,7 @@ func TestImportExcelWritesAndUpdatesRows(t *testing.T) {
 	ImportExcel(rr, multipartRequest(t, "file", "with-error.xlsx", withError))
 	assert.Equal(t, http.StatusBadRequest, rr.Code)
 
-	_, total, err = database.GetChatsPage("", "", "", "", 10, 0)
+	_, total, err = database.GetChatsPage("", "", "", "", "", 10, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 2, total, "при ошибке импорт не должен частично записывать строки")
 }
@@ -152,4 +164,101 @@ func TestExportExcelChats(t *testing.T) {
 	unknownRecorder := httptest.NewRecorder()
 	ExportExcel(unknownRecorder, unknownReq)
 	assert.Equal(t, http.StatusBadRequest, unknownRecorder.Code)
+}
+
+func TestImportExcelPreviewDoesNotWrite(t *testing.T) {
+	initHandlersDB(t)
+	content := buildWorkbook(t, [][]any{
+		{"id", "address", "street", "house", "uk"},
+		{"chat-preview", "Address", "Street", "1", "UK"},
+	})
+
+	preview := multipartRequest(t, "file", "preview.xlsx", content)
+	preview.URL.RawQuery = "confirm=false"
+	rr := httptest.NewRecorder()
+	ImportExcel(rr, preview)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var previewPayload struct {
+		Success bool `json:"success"`
+		Preview bool `json:"preview"`
+		Rows    int  `json:"rows"`
+		Added   int  `json:"added"`
+		Updated int  `json:"updated"`
+	}
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &previewPayload))
+	assert.True(t, previewPayload.Success)
+	assert.True(t, previewPayload.Preview)
+	assert.Equal(t, 1, previewPayload.Rows)
+	assert.Equal(t, 1, previewPayload.Added)
+	assert.Equal(t, 0, previewPayload.Updated)
+
+	_, total, err := database.GetChatsPage("", "", "", "", "", 10, 0)
+	require.NoError(t, err)
+	assert.Zero(t, total, "предпросмотр не должен писать в БД")
+
+	apply := multipartRequest(t, "file", "preview.xlsx", content)
+	apply.URL.RawQuery = "confirm=true"
+	rr = httptest.NewRecorder()
+	ImportExcel(rr, apply)
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.EqualValues(t, 1, decodeBody(t, rr)["added"])
+
+	_, total, err = database.GetChatsPage("", "", "", "", "", 10, 0)
+	require.NoError(t, err)
+	assert.Equal(t, 1, total)
+}
+
+func TestLoginLimiterCountsOnlyFailedAttempts(t *testing.T) {
+	initHandlersDB(t)
+	resetLoginLimiter(t)
+	require.NoError(t, auth.CreateUser("dave", "correct-password"))
+
+	for i := 0; i < 10; i++ {
+		rr := httptest.NewRecorder()
+		LoginAPI(rr, loginHTTPRequest("dave", "correct-password"))
+		require.Equal(t, http.StatusOK, rr.Code, "успешный вход не должен расходовать лимит")
+	}
+
+	for i := 0; i < 5; i++ {
+		rr := httptest.NewRecorder()
+		LoginAPI(rr, loginHTTPRequest("dave", "wrong-password"))
+		require.Equal(t, http.StatusUnauthorized, rr.Code)
+	}
+
+	rr := httptest.NewRecorder()
+	LoginAPI(rr, loginHTTPRequest("dave", "correct-password"))
+	assert.Equal(t, http.StatusTooManyRequests, rr.Code, "пять неудач исчерпывают лимит")
+}
+
+func TestChangePasswordRateLimited(t *testing.T) {
+	initHandlersDB(t)
+	resetPasswordLimiter(t)
+	require.NoError(t, auth.CreateUser("erin", "correct-password"))
+
+	user, err := auth.UserByUsername("erin")
+	require.NoError(t, err)
+	token := "change-password-session"
+	_, err = database.GetDB().Exec(
+		`INSERT INTO sessions(token, user_id, expires_at) VALUES(?, ?, ?)`,
+		token, user.ID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+	require.NoError(t, err)
+
+	request := func() *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{
+			"old_password": "wrong-password",
+			"new_password": "brand-new-password",
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/change_password", bytes.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: "session_token", Value: token})
+		rr := httptest.NewRecorder()
+		auth.RequireAuth(ChangePassword)(rr, req)
+		return rr
+	}
+
+	for i := 0; i < 5; i++ {
+		require.Equal(t, http.StatusBadRequest, request().Code)
+	}
+	assert.Equal(t, http.StatusTooManyRequests, request().Code)
+	assert.Equal(t, "900", request().Header().Get("Retry-After"))
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"eho-center/auth"
 	database "eho-center/database_module"
 	"eho-center/internal/maxapi"
+	"eho-center/internal/queue"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -73,6 +75,7 @@ func decodeBody(t *testing.T, rr *httptest.ResponseRecorder) map[string]any {
 
 func TestScheduleMessagesAcceptsRFC3339AndLegacyFormat(t *testing.T) {
 	initHandlersDB(t)
+	require.NoError(t, database.AddChat("chat-a", "Address", "Street", "1", "UK"))
 
 	utc := time.Now().Add(48 * time.Hour).UTC().Truncate(time.Second)
 	rfcBody, err := json.Marshal(map[string]any{
@@ -229,4 +232,313 @@ func TestEditMessagesKeepsHistoryWhenMaxFails(t *testing.T) {
 	require.Len(t, messages, 1)
 	assert.Equal(t, "old text", messages[0].Text,
 		"история не должна обновляться, если обработаны не все mid")
+}
+
+func TestBatchStatusHidesMAXResponseBody(t *testing.T) {
+	initHandlersDB(t)
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"code":"bad_request","message":"secret max detail"}`))
+	})
+
+	unicID, err := database.AddNewMessagesInf([]string{"mid-secret"}, "old", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	body, err := json.Marshal(map[string]any{"text": "new", "unic_id": unicID})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-messages", body))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	payload := decodeBody(t, rr)
+	status, ok := payload["status"].([]any)
+	require.True(t, ok)
+	require.Len(t, status, 1)
+	entry, ok := status[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "Ошибка MAX API (код 400)", entry["error"])
+	assert.NotContains(t, rr.Body.String(), "secret max detail")
+}
+
+func configureTestQueue(t *testing.T) {
+	t.Helper()
+	// Контекст уже отменён: Create сохранит рассылку, но воркеры не начнут
+	// отправку и не полезут в сеть.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	manager := queue.New(ctx, maxapi.NewWithOptions("test-token"), 1)
+	ConfigureQueue(manager)
+	t.Cleanup(func() {
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		_ = manager.Shutdown(shutdownCtx)
+		ConfigureQueue(nil)
+	})
+}
+
+func TestNormalizeRecipients(t *testing.T) {
+	recipients, err := normalizeRecipients([]string{" chat-a ", "chat-b", "chat-a", "", "   "})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"chat-a", "chat-b"}, recipients)
+
+	_, err = normalizeRecipients([]string{"bad id"})
+	require.Error(t, err)
+
+	tooMany := make([]string, maxRecipients+1)
+	for i := range tooMany {
+		tooMany[i] = fmt.Sprintf("chat-%d", i)
+	}
+	_, err = normalizeRecipients(tooMany)
+	require.ErrorContains(t, err, "5000")
+}
+
+func TestSendMessagesRejectsUnknownChatIDs(t *testing.T) {
+	initHandlersDB(t)
+
+	body, err := json.Marshal(map[string]any{
+		"text":   "hello",
+		"chatid": []string{"chat-a", "chat-b"},
+	})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(SendMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/send-message", body))
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+
+	payload := decodeBody(t, rr)
+	assert.Equal(t, false, payload["success"])
+	assert.Equal(t, "Неизвестные chatID", payload["error"])
+	assert.ElementsMatch(t, []any{"chat-a", "chat-b"}, payload["unknown_chatids"])
+}
+
+func TestSendMessagesRejectsTooManyRecipients(t *testing.T) {
+	initHandlersDB(t)
+
+	chatIDs := make([]string, maxRecipients+1)
+	for i := range chatIDs {
+		chatIDs[i] = fmt.Sprintf("chat-%d", i)
+	}
+	body, err := json.Marshal(map[string]any{"text": "hello", "chatid": chatIDs})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(SendMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/send-message", body))
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+
+	payload := decodeBody(t, rr)
+	assert.Equal(t, false, payload["success"])
+	assert.Contains(t, payload["error"], "5000")
+}
+
+func TestSendMessagesRejectsTooLongText(t *testing.T) {
+	initHandlersDB(t)
+
+	body, err := json.Marshal(map[string]any{
+		"text":   strings.Repeat("я", maxMessageTextRunes+1),
+		"chatid": []string{"chat-a"},
+	})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(SendMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/send-message", body))
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+
+	payload := decodeBody(t, rr)
+	assert.Equal(t, false, payload["success"])
+	assert.Contains(t, payload["error"], "4000")
+}
+
+func TestSendMessagesCountsTextInRunesNotBytes(t *testing.T) {
+	initHandlersDB(t)
+	require.NoError(t, database.AddChat("chat-a", "Address", "Street", "1", "UK"))
+	configureTestQueue(t)
+
+	// 4000 кириллических символов — это 8000 байт UTF-8, но ровно 4000 рун.
+	body, err := json.Marshal(map[string]any{
+		"text":   strings.Repeat("я", maxMessageTextRunes),
+		"chatid": []string{"chat-a"},
+	})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(SendMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/send-message", body))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	payload := decodeBody(t, rr)
+	assert.Equal(t, true, payload["success"], "лимит должен считаться в рунах, а не в байтах")
+}
+
+func TestConfigureLimitsChangesPackageLimits(t *testing.T) {
+	originalRecipients, originalRunes := maxRecipients, maxMessageTextRunes
+	t.Cleanup(func() { maxRecipients, maxMessageTextRunes = originalRecipients, originalRunes })
+
+	ConfigureLimits(7, 11)
+	assert.Equal(t, 7, maxRecipients)
+	assert.Equal(t, 11, maxMessageTextRunes)
+
+	// Некорректные значения не должны отключать проверки.
+	ConfigureLimits(0, -1)
+	assert.Equal(t, 7, maxRecipients)
+	assert.Equal(t, 11, maxMessageTextRunes)
+}
+
+func TestSendMessagesSuccess(t *testing.T) {
+	initHandlersDB(t)
+	require.NoError(t, database.AddChat("chat-a", "Address", "Street", "1", "UK"))
+	configureTestQueue(t)
+
+	body, err := json.Marshal(map[string]any{"text": "hello", "chatid": []string{"chat-a"}})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(SendMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/send-message", body))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	payload := decodeBody(t, rr)
+	assert.Equal(t, true, payload["success"])
+	assert.EqualValues(t, 1, payload["count"])
+	assert.NotZero(t, payload["id"])
+
+	var broadcasts int
+	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM broadcasts`).Scan(&broadcasts))
+	assert.Equal(t, 1, broadcasts)
+}
+
+func TestSendMessagesDeduplicatesRecipients(t *testing.T) {
+	initHandlersDB(t)
+	require.NoError(t, database.AddChat("chat-a", "Address", "Street", "1", "UK"))
+	configureTestQueue(t)
+
+	body, err := json.Marshal(map[string]any{
+		"text":   "hello",
+		"chatid": []string{"chat-a", " chat-a ", "chat-a"},
+	})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(SendMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/send-message", body))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	payload := decodeBody(t, rr)
+	assert.Equal(t, true, payload["success"])
+	assert.EqualValues(t, 1, payload["count"], "дубли chatid должны схлопываться")
+}
+
+func TestEditMessagesSuccessUpdatesHistory(t *testing.T) {
+	initHandlersDB(t)
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	unicID, err := database.AddNewMessagesInf([]string{"mid-a", "mid-b"}, "old", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	body, err := json.Marshal(map[string]any{"text": "new", "unic_id": unicID})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-messages", body))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	payload := decodeBody(t, rr)
+	assert.Equal(t, true, payload["success"])
+
+	messages, _, err := database.GetMessagesPage(10, 0, "", "")
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	assert.Equal(t, "new", messages[0].Text, "история должна обновиться после успешного редактирования")
+}
+
+func TestEditMessagesResolvesNewAttachmentsByHash(t *testing.T) {
+	initHandlersDB(t)
+
+	var received map[string]any
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		received = map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&received)
+		w.WriteHeader(http.StatusOK)
+	})
+
+	require.NoError(t, database.AddTempStorage("new.pdf", 12, "hash-token", "file", "hash-1"))
+	unicID, err := database.AddNewMessagesInf([]string{"mid-hash"}, "old", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	body, err := json.Marshal(map[string]any{
+		"text": "new", "unic_id": unicID, "hashes": []string{"hash-1"},
+	})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-messages", body))
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.Equal(t, true, decodeBody(t, rr)["success"])
+
+	require.NotNil(t, received)
+	rawAttachments, ok := received["attachments"].([]any)
+	require.True(t, ok)
+	require.Len(t, rawAttachments, 1)
+	attachment, ok := rawAttachments[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "file", attachment["type"], "тип должен браться из temp_storage, а не из запроса")
+	payload, ok := attachment["payload"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "hash-token", payload["token"])
+
+	messages, _, err := database.GetMessagesPage(10, 0, "", "")
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	require.Len(t, messages[0].Attachments, 1)
+	assert.Equal(t, "new.pdf", messages[0].Attachments[0].Name)
+	assert.Equal(t, "hash-token", messages[0].Attachments[0].Token)
+}
+
+func TestEditMessagesRejectsUnknownHash(t *testing.T) {
+	initHandlersDB(t)
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	unicID, err := database.AddNewMessagesInf([]string{"mid-missing"}, "old", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	body, err := json.Marshal(map[string]any{
+		"text": "new", "unic_id": unicID, "hashes": []string{"missing"},
+	})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-messages", body))
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Equal(t, false, decodeBody(t, rr)["success"])
+}
+
+func TestDeleteMessagesPartialFailureReportsError(t *testing.T) {
+	initHandlersDB(t)
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("message_id") == "mid-fail" {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+
+	unicID, err := database.AddNewMessagesInf([]string{"mid-ok", "mid-fail"}, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	body, err := json.Marshal(map[string]any{"unic_id": unicID})
+	require.NoError(t, err)
+
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(DeleteMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/delete-messages", body))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	payload := decodeBody(t, rr)
+	assert.Equal(t, false, payload["success"])
+	assert.Contains(t, payload["error"], "не удалено")
+
+	// Успешно удалённый mid убирается из истории, проблемный остаётся.
+	mids, err := database.GetMidFromAllMessages(unicID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"mid-fail"}, mids)
 }

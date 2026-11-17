@@ -28,7 +28,7 @@ func TestLoginAPIReturns429WhenRateLimited(t *testing.T) {
 	resetLoginLimiter(t)
 
 	for i := 0; i < 5; i++ {
-		require.True(t, loginLimiter.Allow("203.0.113.9|bob", 5))
+		loginLimiter.Record("203.0.113.9|bob")
 	}
 
 	req := httptest.NewRequest(http.MethodPost, "/api/login",

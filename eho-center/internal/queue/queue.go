@@ -319,10 +319,14 @@ func (m *Manager) run(ctx context.Context, id int64) {
 	for result := range results {
 		attempts := result.target.Attempts + 1
 		if result.err != nil {
-			_ = database.UpdateBroadcastTarget(result.target.ID, "error", "", truncateError(result.err.Error()), attempts)
+			updateTarget(func() error {
+				return database.UpdateBroadcastTarget(result.target.ID, "error", "", truncateError(result.err.Error()), attempts)
+			})
 			failedCount++
 		} else {
-			_ = database.UpdateBroadcastTarget(result.target.ID, "sent", result.mid, "", attempts)
+			updateTarget(func() error {
+				return database.UpdateBroadcastTarget(result.target.ID, "sent", result.mid, "", attempts)
+			})
 		}
 		done++
 
@@ -516,4 +520,18 @@ func truncateError(value string) string {
 		return value[:500]
 	}
 	return value
+}
+
+// updateTarget записывает статус адресата и повторяет попытку один раз.
+// Ошибка записи иначе потеряла бы статус цели: при рестарте она снова
+// считалась бы отправляемой, а прогресс разошёлся бы с БД.
+func updateTarget(update func() error) {
+	err := update()
+	if err == nil {
+		return
+	}
+	slog.Error("failed to update broadcast target, retrying", "error", err)
+	if retryErr := update(); retryErr != nil {
+		slog.Error("failed to update broadcast target after retry", "error", retryErr)
+	}
 }

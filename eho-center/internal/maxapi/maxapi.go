@@ -18,15 +18,21 @@ import (
 	"mime/multipart"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/textproto"
 	"net/url"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
 // DefaultBaseURL — базовый адрес платформенного API MAX.
 const DefaultBaseURL = "https://platform-api2.max.ru"
+
+// DefaultHTTPTimeout — таймаут HTTP-клиента MAX. Отдельные запросы
+// дополнительно ограничены контекстом вызывающего кода.
+const DefaultHTTPTimeout = 10 * time.Minute
 
 const (
 	maxAttempts    = 3
@@ -34,6 +40,13 @@ const (
 	maxErrorBody   = 8 << 10
 	maxUploadBody  = 1 << 20
 )
+
+// defaultUploadAllowedHosts — зона MAX, куда разрешено отправлять токен бота
+// при загрузке вложений. Переопределяется через UPLOAD_ALLOWED_HOSTS.
+var defaultUploadAllowedHosts = []string{"max.ru", "*.max.ru"}
+
+// imageTokenPattern находит токен изображения в ответе /uploads.
+var imageTokenPattern = regexp.MustCompile(`\{"token":\s*"([^"]+)"\}`)
 
 // APIError описывает неуспешный HTTP-ответ MAX API.
 type APIError struct {
@@ -61,10 +74,12 @@ func IsMessageNotFound(err error) bool {
 
 // Client — потокобезопасный клиент MAX API.
 type Client struct {
-	token      string
-	baseURL    string
-	http       *http.Client
-	retryDelay time.Duration
+	token              string
+	baseURL            string
+	http               *http.Client
+	retryDelay         time.Duration
+	uploadAuthHosts    []string
+	uploadAllowedHosts []string
 }
 
 // Option настраивает клиент при создании. Опции нужны интеграционным
@@ -99,6 +114,57 @@ func WithRetryDelay(delay time.Duration) Option {
 	}
 }
 
+// WithUploadAuthHosts разрешает отправлять токен бота на дополнительные
+// хосты загрузки (например, cdn.max.ru). По умолчанию токен уходит только
+// на хост baseURL. Хосты задаются без схемы и порта.
+func WithUploadAuthHosts(hosts ...string) Option {
+	return func(c *Client) {
+		for _, host := range hosts {
+			if value := strings.TrimSpace(host); value != "" {
+				c.uploadAuthHosts = append(c.uploadAuthHosts, value)
+			}
+		}
+	}
+}
+
+// WithUploadAllowedHosts задаёт хосты, на которые разрешено загружать файлы.
+// Поддерживаются точные имена (max.ru) и маска поддоменов (*.max.ru).
+// Хост baseURL разрешён всегда; пустой список оставляет значения по умолчанию.
+func WithUploadAllowedHosts(hosts ...string) Option {
+	return func(c *Client) {
+		cleaned := make([]string, 0, len(hosts))
+		for _, host := range hosts {
+			if value := strings.ToLower(strings.TrimSpace(host)); value != "" {
+				cleaned = append(cleaned, value)
+			}
+		}
+		if len(cleaned) > 0 {
+			c.uploadAllowedHosts = cleaned
+		}
+	}
+}
+
+// uploadHostAllowed проверяет хост по списку точных имён и масок "*.domain".
+// Маска *.max.ru покрывает только поддомены и не совпадает с самим max.ru.
+func uploadHostAllowed(host string, patterns []string) bool {
+	host = strings.ToLower(host)
+	for _, pattern := range patterns {
+		pattern = strings.ToLower(strings.TrimSpace(pattern))
+		switch {
+		case pattern == "":
+			continue
+		case strings.HasPrefix(pattern, "*."):
+			suffix := pattern[1:]
+			if len(host) > len(suffix) && strings.HasSuffix(host, suffix) {
+				return true
+			}
+		case pattern == host:
+			return true
+		}
+	}
+	return false
+}
+
 // New создаёт клиент. Один экземпляр используется всеми обработчиками
 // и очередью рассылок.
 func New(token string) *Client {
@@ -120,12 +186,13 @@ func New(token string) *Client {
 	transport.MaxIdleConnsPerHost = 20
 
 	return &Client{
-		token:      token,
-		baseURL:    DefaultBaseURL,
-		retryDelay: baseRetryDelay,
+		token:              token,
+		baseURL:            DefaultBaseURL,
+		retryDelay:         baseRetryDelay,
+		uploadAllowedHosts: append([]string(nil), defaultUploadAllowedHosts...),
 		http: &http.Client{
 			Transport: transport,
-			Timeout:   10 * time.Minute,
+			Timeout:   DefaultHTTPTimeout,
 		},
 	}
 }
@@ -251,6 +318,55 @@ func (c *Client) DeleteMessage(ctx context.Context, messageID string) error {
 	return nil
 }
 
+// uploadURLAllowed проверяет адрес загрузки из ответа MAX. Разрешён хост
+// API либо HTTPS-хост из UPLOAD_ALLOWED_HOSTS (по умолчанию max.ru /
+// *.max.ru). userinfo в URL отклоняется: https://max.ru@evil.example не
+// должен считаться адресом MAX.
+func (c *Client) uploadURLAllowed(rawURL string) bool {
+	base, err := url.Parse(c.baseURL)
+	if err != nil || base.Hostname() == "" {
+		return false
+	}
+	target, err := url.Parse(rawURL)
+	if err != nil || target.Hostname() == "" || target.User != nil {
+		return false
+	}
+	host := strings.ToLower(target.Hostname())
+	if strings.EqualFold(host, base.Hostname()) {
+		return target.Scheme == "http" || target.Scheme == "https"
+	}
+	if !strings.EqualFold(target.Scheme, "https") {
+		return false
+	}
+	return uploadHostAllowed(host, c.uploadAllowedHosts)
+}
+
+// uploadAuthAllowed сообщает, можно ли отправить токен бота на адрес
+// загрузки. По умолчанию это только точный хост baseURL; дополнительные
+// хосты добавляются через WithUploadAuthHosts.
+func (c *Client) uploadAuthAllowed(rawURL string) bool {
+	base, err := url.Parse(c.baseURL)
+	if err != nil {
+		return false
+	}
+	target, err := url.Parse(rawURL)
+	if err != nil || target.Host == "" || target.User != nil {
+		return false
+	}
+	if strings.EqualFold(target.Host, base.Host) {
+		return true
+	}
+	if !strings.EqualFold(target.Scheme, "https") {
+		return false
+	}
+	for _, host := range c.uploadAuthHosts {
+		if strings.EqualFold(target.Hostname(), host) {
+			return true
+		}
+	}
+	return false
+}
+
 // Upload загружает файл в MAX и возвращает токен вложения.
 //
 // src должен поддерживать Seek: при повторе запроса файл перечитывается
@@ -290,6 +406,9 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 	if target.URL == "" {
 		return "", errors.New("max api: upload url is empty")
 	}
+	if !c.uploadURLAllowed(target.URL) {
+		return "", errors.New("max api: refusing to upload to untrusted host")
+	}
 
 	uploadResp, err := c.do(ctx, func() (*http.Request, error) {
 		if _, err := src.Seek(0, io.SeekStart); err != nil {
@@ -327,7 +446,9 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 			return nil, err
 		}
 		req.Header.Set("Content-Type", contentType)
-		req.Header.Set("Authorization", c.token)
+		if c.uploadAuthAllowed(target.URL) {
+			req.Header.Set("Authorization", c.token)
+		}
 		return req, nil
 	})
 	if err != nil {
@@ -356,7 +477,7 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 		if err != nil {
 			return "", fmt.Errorf("encode photos: %w", err)
 		}
-		match := regexp.MustCompile(`\{"token":\s*"([^"]+)"\}`).FindSubmatch(photos)
+		match := imageTokenPattern.FindSubmatch(photos)
 		if len(match) < 2 {
 			return "", errors.New("max api: token not found in image response")
 		}
@@ -401,7 +522,11 @@ func (c *Client) do(ctx context.Context, newRequest func() (*http.Request, error
 		if err != nil {
 			return nil, err
 		}
-		req = req.WithContext(ctx)
+		var wroteRequest atomic.Bool
+		trace := &httptrace.ClientTrace{
+			WroteRequest: func(httptrace.WroteRequestInfo) { wroteRequest.Store(true) },
+		}
+		req = req.WithContext(httptrace.WithClientTrace(ctx, trace))
 
 		resp, err := c.http.Do(req)
 		if err != nil {
@@ -409,7 +534,9 @@ func (c *Client) do(ctx context.Context, newRequest func() (*http.Request, error
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			if attempt == maxAttempts {
+			// Неидемпотентный запрос безопасно повторить только если тело
+			// ещё не ушло: иначе MAX может получить дубль сообщения.
+			if attempt == maxAttempts || !retryableNetworkError(req.Method, wroteRequest.Load()) {
 				break
 			}
 			if err := sleepBackoff(ctx, attempt, 0, c.retryDelay); err != nil {
@@ -419,6 +546,11 @@ func (c *Client) do(ctx context.Context, newRequest func() (*http.Request, error
 		}
 
 		if !retryableStatus(resp.StatusCode) {
+			return resp, nil
+		}
+		// POST/PATCH не повторяем на 5xx: сервер мог уже применить запрос.
+		// 429 — явный отказ до обработки, его повторяем для любого метода.
+		if !idempotentMethod(req.Method) && resp.StatusCode != http.StatusTooManyRequests {
 			return resp, nil
 		}
 
@@ -451,6 +583,24 @@ func retryableStatus(status int) bool {
 	default:
 		return false
 	}
+}
+
+func idempotentMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions:
+		return true
+	default:
+		return false
+	}
+}
+
+// retryableNetworkError разрешает повтор сетевой ошибки. Для GET/PUT/DELETE
+// повтор безопасен; для POST/PATCH — только пока тело запроса не записано.
+func retryableNetworkError(method string, wroteRequest bool) bool {
+	if idempotentMethod(method) {
+		return true
+	}
+	return !wroteRequest
 }
 
 func sleepBackoff(ctx context.Context, attempt int, retryAfter, baseDelay time.Duration) error {

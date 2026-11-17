@@ -3,8 +3,8 @@ package handlers
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -12,19 +12,22 @@ import (
 	"eho-center/auth"
 	database "eho-center/database_module"
 	"eho-center/internal/config"
+	"eho-center/internal/security"
 	"eho-center/ratelimit"
 	"eho-center/util"
 
 	"golang.org/x/crypto/bcrypt"
 )
 
-var loginLimiter = ratelimit.New(15 * time.Minute)
+var (
+	loginLimiter    = ratelimit.New(15 * time.Minute)
+	passwordLimiter = ratelimit.New(15 * time.Minute)
+)
 
-// LoginPage отдаёт HTML-страницу логина.
-// func LoginPage(w http.ResponseWriter, r *http.Request) {
-// 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-// 	w.Write(loginHTML)
-// }
+// loginLimiterKey строит ключ по IP и имени пользователя в нижнем регистре.
+func loginLimiterKey(clientIP, username string) string {
+	return strings.ToLower(clientIP) + "|" + strings.ToLower(strings.TrimSpace(username))
+}
 
 // LoginAPI принимает JSON {username, password}, ставит cookie.
 func LoginAPI(w http.ResponseWriter, r *http.Request) {
@@ -37,11 +40,9 @@ func LoginAPI(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"error": "Некорректный JSON"}, http.StatusBadRequest)
 		return
 	}
-	clientIP, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		clientIP = r.RemoteAddr
-	}
-	if !loginLimiter.Allow(strings.ToLower(clientIP)+"|"+strings.ToLower(strings.TrimSpace(body.Username)), 5) {
+	clientIP := security.ClientIP(r)
+	loginKey := loginLimiterKey(clientIP, body.Username)
+	if loginLimiter.Exceeded(loginKey, 5) {
 		w.Header().Set("Retry-After", "900")
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Слишком много попыток входа", "code": "TOO_MANY_ATTEMPTS"}, http.StatusTooManyRequests)
 		return
@@ -49,6 +50,9 @@ func LoginAPI(w http.ResponseWriter, r *http.Request) {
 
 	if err := auth.Login(w, r, body.Username, body.Password); err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
+			// Считаем только неудачные попытки: успешный вход не должен
+			// расходовать лимит и блокировать пользователя.
+			loginLimiter.Record(loginKey)
 			util.WriteJSON(w, map[string]any{
 				"error": "Неверный логин или пароль",
 				"code":  "INVALID_CREDENTIALS",
@@ -59,6 +63,7 @@ func LoginAPI(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка входа"}, http.StatusInternalServerError)
 		return
 	}
+	loginLimiter.Reset(loginKey)
 
 	user, err := auth.UserByUsername(body.Username)
 	if err != nil {
@@ -109,6 +114,13 @@ func ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	passwordKey := fmt.Sprintf("user|%d", user.ID)
+	if passwordLimiter.Exceeded(passwordKey, 5) {
+		w.Header().Set("Retry-After", "900")
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Слишком много попыток смены пароля", "code": "TOO_MANY_ATTEMPTS"}, http.StatusTooManyRequests)
+		return
+	}
+
 	db := database.GetDB()
 	var currentHash string
 	if err := db.QueryRow(`SELECT password_hash FROM users WHERE id = ?`, user.ID).Scan(&currentHash); err != nil {
@@ -116,9 +128,11 @@ func ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(currentHash), []byte(reqBody.OldPassword)); err != nil {
+		passwordLimiter.Record(passwordKey)
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Неверный текущий пароль"}, http.StatusBadRequest)
 		return
 	}
+	passwordLimiter.Reset(passwordKey)
 
 	newHash, err := bcrypt.GenerateFromPassword([]byte(reqBody.NewPassword), bcrypt.DefaultCost)
 	if err != nil {

@@ -152,3 +152,35 @@ func TestOpenImportWorkbookEnforcesUnzipLimit(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, file.Close())
 }
+
+func TestImportRejectsInvalidHeader(t *testing.T) {
+	content := buildWorkbook(t, [][]any{
+		{"код", "адрес", "улица", "дом", "ук"},
+		{"chat-1", "Address", "Street", "1", "UK"},
+	})
+	rr := httptest.NewRecorder()
+
+	ImportExcel(rr, multipartRequest(t, "file", "bad-header.xlsx", content))
+
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+	var payload struct {
+		Success bool `json:"success"`
+		Rows    int  `json:"rows"`
+		Errors  []struct {
+			Row   int    `json:"row"`
+			Error string `json:"error"`
+		} `json:"errors"`
+	}
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &payload))
+	assert.False(t, payload.Success)
+	assert.Zero(t, payload.Rows)
+	require.Len(t, payload.Errors, 1)
+	assert.Equal(t, 1, payload.Errors[0].Row)
+	assert.Contains(t, payload.Errors[0].Error, "заголовок")
+}
+
+func TestImportXMLSizeLimitIsCapped(t *testing.T) {
+	assert.EqualValues(t, 16<<20, importXMLSizeLimit(0))
+	assert.EqualValues(t, 16<<20, importXMLSizeLimit(256<<20))
+	assert.EqualValues(t, 64, importXMLSizeLimit(64))
+}

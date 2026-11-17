@@ -107,3 +107,45 @@ func TestLimiterBoundsNumberOfKeys(t *testing.T) {
 	}
 	assert.False(t, limiter.Allow("client-a", 5))
 }
+
+func TestExceededRecordAndReset(t *testing.T) {
+	limiter := New(time.Minute)
+	defer limiter.Stop()
+
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	limiter.now = func() time.Time { return now }
+
+	// Проверка не записывает попытку.
+	assert.False(t, limiter.Exceeded("user|1", 2))
+	assert.False(t, limiter.Exceeded("user|1", 2))
+	limiter.Record("user|1")
+	assert.False(t, limiter.Exceeded("user|1", 2))
+	limiter.Record("user|1")
+	assert.True(t, limiter.Exceeded("user|1", 2))
+
+	// Успешный вход сбрасывает историю.
+	limiter.Reset("user|1")
+	assert.False(t, limiter.Exceeded("user|1", 2))
+
+	// После окна старые неудачи не учитываются.
+	limiter.Record("user|1")
+	now = now.Add(61 * time.Second)
+	assert.False(t, limiter.Exceeded("user|1", 2))
+}
+
+func TestHardKeyAgeLimitsLifetime(t *testing.T) {
+	limiter := New(48 * time.Hour)
+	defer limiter.Stop()
+
+	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	limiter.now = func() time.Time { return now }
+	limiter.maxAge = time.Hour
+
+	limiter.Record("old")
+	now = now.Add(2 * time.Hour)
+	assert.False(t, limiter.Exceeded("old", 1), "ключ старше maxAge должен считаться пустым")
+	limiter.cleanup(now)
+	limiter.mu.Lock()
+	defer limiter.mu.Unlock()
+	assert.NotContains(t, limiter.data, "old")
+}

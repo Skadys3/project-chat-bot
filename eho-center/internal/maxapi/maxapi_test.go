@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -64,7 +66,7 @@ func TestSendMessageRetriesAfter429(t *testing.T) {
 	assert.EqualValues(t, 2, atomic.LoadInt32(&requests))
 }
 
-func TestSendMessageReturnsAPIErrorAfterRetries(t *testing.T) {
+func TestSendMessageDoesNotRetryServerError(t *testing.T) {
 	var requests int32
 	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&requests, 1)
@@ -79,8 +81,39 @@ func TestSendMessageReturnsAPIErrorAfterRetries(t *testing.T) {
 	require.True(t, errors.As(err, &apiErr))
 	assert.Equal(t, http.StatusInternalServerError, apiErr.StatusCode)
 	assert.Contains(t, apiErr.Body, "temporary failure")
-	assert.EqualValues(t, maxAttempts, atomic.LoadInt32(&requests))
+	assert.EqualValues(t, 1, atomic.LoadInt32(&requests),
+		"POST /messages не повторяем на 5xx: возможен дубль сообщения")
 	assert.NotContains(t, err.Error(), "test-token")
+}
+
+func TestDeleteMessageRetriesServerError(t *testing.T) {
+	var requests int32
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodDelete, r.Method)
+		if atomic.AddInt32(&requests, 1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	require.NoError(t, client.DeleteMessage(context.Background(), "mid-1"))
+	assert.EqualValues(t, 2, atomic.LoadInt32(&requests), "DELETE идемпотентен и повторяется на 5xx")
+}
+
+func TestEditMessageRetriesServerError(t *testing.T) {
+	var requests int32
+	client := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPut, r.Method)
+		if atomic.AddInt32(&requests, 1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	require.NoError(t, client.EditMessage(context.Background(), "mid-1", map[string]any{"text": "edited"}))
+	assert.EqualValues(t, 2, atomic.LoadInt32(&requests), "PUT идемпотентен и повторяется на 5xx")
 }
 
 func TestSendMessageDoesNotRetryClientErrors(t *testing.T) {
@@ -146,4 +179,166 @@ func TestFileTypeFromMime(t *testing.T) {
 	assert.Equal(t, "audio", FileTypeFromMime("audio/ogg"))
 	assert.Equal(t, "file", FileTypeFromMime("application/pdf"))
 	assert.Equal(t, "file", FileTypeFromMime(""))
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestUploadRejectsUntrustedHost(t *testing.T) {
+	var requests, foreign int32
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		atomic.AddInt32(&requests, 1)
+		if r.URL.Host != "platform-api2.max.ru" {
+			atomic.AddInt32(&foreign, 1)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"url":"https://evil.example/upload"}`)),
+			Request:    r,
+		}, nil
+	})
+
+	client := NewWithOptions("test-token",
+		WithBaseURL("https://platform-api2.max.ru"),
+		WithRetryDelay(0),
+		WithHTTPClient(&http.Client{Transport: transport}),
+	)
+	_, err := client.Upload(context.Background(), strings.NewReader("payload"), "file.txt", "text/plain")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "untrusted host")
+	assert.Zero(t, atomic.LoadInt32(&foreign), "токен не должен уходить на чужой хост")
+	assert.EqualValues(t, 1, atomic.LoadInt32(&requests), "запрос на отклонённый адрес не выполняется")
+	assert.NotContains(t, err.Error(), "test-token")
+}
+
+func TestUploadAllowsSameHost(t *testing.T) {
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/uploads":
+			assert.Equal(t, "test-token", r.Header.Get("Authorization"))
+			require.NoError(t, json.NewEncoder(w).Encode(map[string]string{
+				"url": server.URL + "/upload-target",
+			}))
+		case "/upload-target":
+			assert.Equal(t, "test-token", r.Header.Get("Authorization"))
+			_, _ = w.Write([]byte(`{"token":"attachment-token"}`))
+		default:
+			t.Errorf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	client := NewWithOptions("test-token", WithBaseURL(server.URL), WithRetryDelay(0))
+	token, err := client.Upload(context.Background(), strings.NewReader("payload"), "file.txt", "text/plain")
+
+	require.NoError(t, err)
+	assert.Equal(t, "attachment-token", token)
+}
+
+func TestUploadURLAllowed(t *testing.T) {
+	client := NewWithOptions("token", WithBaseURL("https://platform-api2.max.ru"))
+	tests := []struct {
+		name string
+		url  string
+		want bool
+	}{
+		{name: "same host", url: "https://platform-api2.max.ru/upload", want: true},
+		{name: "max.ru", url: "https://max.ru/upload", want: true},
+		{name: "subdomain", url: "https://cdn.max.ru/upload", want: true},
+		{name: "http subdomain", url: "http://cdn.max.ru/upload", want: false},
+		{name: "suffix without dot", url: "https://evilmax.ru/upload", want: false},
+		{name: "lookalike", url: "https://max.ru.evil.example/upload", want: false},
+		{name: "userinfo in max.ru", url: "https://max.ru@evil.example/upload", want: false},
+		{name: "foreign host", url: "https://evil.example/upload", want: false},
+		{name: "relative url", url: "/upload", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, client.uploadURLAllowed(tc.url))
+		})
+	}
+}
+
+func TestUploadURLAllowedConfigurableHosts(t *testing.T) {
+	tests := []struct {
+		name  string
+		hosts []string
+		url   string
+		want  bool
+	}{
+		{name: "default max.ru", url: "https://max.ru/upload", want: true},
+		{name: "default subdomain", url: "https://cdn.max.ru/upload", want: true},
+		{name: "default foreign", url: "https://cdn.example/upload", want: false},
+		{name: "custom exact host", hosts: []string{"files.example"}, url: "https://files.example/upload", want: true},
+		{name: "custom subdomain mask", hosts: []string{"*.example"}, url: "https://cdn.example/upload", want: true},
+		{name: "mask does not cover apex", hosts: []string{"*.example"}, url: "https://example/upload", want: false},
+		{name: "mask keeps max.ru disabled", hosts: []string{"*.example"}, url: "https://cdn.max.ru/upload", want: false},
+		{name: "custom host rejects http", hosts: []string{"files.example"}, url: "http://files.example/upload", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := []Option{WithBaseURL("https://platform-api2.max.ru")}
+			if len(tc.hosts) > 0 {
+				opts = append(opts, WithUploadAllowedHosts(tc.hosts...))
+			}
+			client := NewWithOptions("token", opts...)
+			assert.Equal(t, tc.want, client.uploadURLAllowed(tc.url))
+		})
+	}
+}
+
+func TestUploadAuthAllowed(t *testing.T) {
+	const base = "https://platform-api2.max.ru"
+	tests := []struct {
+		name   string
+		hosts  []string
+		target string
+		want   bool
+	}{
+		{name: "same host", target: "https://platform-api2.max.ru/upload", want: true},
+		{name: "same host http", target: "http://platform-api2.max.ru/upload", want: true},
+		{name: "same host different port", target: "https://platform-api2.max.ru:8443/upload", want: false},
+		{name: "max.ru host without opt-in", target: "https://cdn.max.ru/upload", want: false},
+		{name: "userinfo", target: "https://max.ru@evil.example/upload", want: false},
+		{name: "foreign host with opt-in", hosts: []string{"cdn.max.ru"}, target: "https://evil.example/upload", want: false},
+		{name: "opt-in host", hosts: []string{"cdn.max.ru"}, target: "https://cdn.max.ru/upload", want: true},
+		{name: "opt-in host over http", hosts: []string{"cdn.max.ru"}, target: "http://cdn.max.ru/upload", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			client := NewWithOptions("token", WithBaseURL(base), WithUploadAuthHosts(tc.hosts...))
+			assert.Equal(t, tc.want, client.uploadAuthAllowed(tc.target))
+		})
+	}
+}
+
+// TestUploadOmitsTokenOnForeignPort проверяет (б): адрес загрузки может быть
+// разрешён по хосту, но токен уходит только на точный host:port базового URL.
+func TestUploadOmitsTokenOnForeignPort(t *testing.T) {
+	var uploadAuth string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uploadAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"token":"attachment-token"}`))
+	}))
+	t.Cleanup(target.Close)
+
+	base := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/uploads", r.URL.Path)
+		require.NoError(t, json.NewEncoder(w).Encode(map[string]string{
+			"url": target.URL + "/upload-target",
+		}))
+	}))
+	t.Cleanup(base.Close)
+
+	client := NewWithOptions("test-token", WithBaseURL(base.URL), WithRetryDelay(0))
+	token, err := client.Upload(context.Background(), strings.NewReader("payload"), "file.txt", "text/plain")
+
+	require.NoError(t, err)
+	assert.Equal(t, "attachment-token", token)
+	assert.Empty(t, uploadAuth, "на чужой host:port токен бота не отправляется")
 }

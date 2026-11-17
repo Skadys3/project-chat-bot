@@ -3,6 +3,7 @@
 package database
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -44,4 +45,39 @@ func TestCleanOldMessagesRemovesExpiredHistory(t *testing.T) {
 	var links int
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM all_messages WHERE unic_id = 1`).Scan(&links))
 	assert.Zero(t, links, "ссылки на удалённое сообщение не должны оставаться")
+}
+
+func TestMissingChatIDs(t *testing.T) {
+	initTestDB(t)
+
+	require.NoError(t, AddChat("chat-1", "Address", "Street", "1", "UK"))
+	require.NoError(t, AddChat("chat-2", "Address", "Street", "2", "UK"))
+
+	missing, err := MissingChatIDs([]string{"chat-2", "chat-1", "chat-3", "chat-3"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"chat-3", "chat-3"}, missing, "порядок входа сохраняется, дубли остаются")
+
+	missing, err = MissingChatIDs(nil)
+	require.NoError(t, err)
+	assert.Empty(t, missing)
+}
+
+func TestMissingChatIDsChunksLargeInput(t *testing.T) {
+	initTestDB(t)
+
+	const total = 1000
+	ids := make([]string, 0, total)
+	for i := 0; i < total/2; i++ {
+		id := fmt.Sprintf("chat-%04d", i)
+		require.NoError(t, AddChat(id, "Address", "Street", "1", "UK"))
+		ids = append(ids, id)
+	}
+	for i := total / 2; i < total; i++ {
+		ids = append(ids, fmt.Sprintf("chat-%04d", i))
+	}
+
+	missing, err := MissingChatIDs(ids)
+	require.NoError(t, err)
+	require.Len(t, missing, total/2)
+	assert.Equal(t, "chat-0500", missing[0])
 }

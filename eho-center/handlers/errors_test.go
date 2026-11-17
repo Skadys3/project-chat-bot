@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"eho-center/auth"
@@ -85,4 +86,55 @@ func TestChangePasswordRemovesBootstrapFile(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, rr.Code)
 	assert.NoFileExists(t, path, "временный пароль не должен оставаться на диске")
+}
+
+func TestGetMessagesHidesDatabaseErrors(t *testing.T) {
+	initHandlersDB(t)
+	require.NoError(t, database.GetDB().Close())
+
+	req := httptest.NewRequest(http.MethodGet, "/db/get_messages", nil)
+	rr := httptest.NewRecorder()
+	GetMessages(rr, req)
+
+	require.Equal(t, http.StatusInternalServerError, rr.Code)
+	assert.NotContains(t, rr.Body.String(), "sql:")
+	assert.NotContains(t, rr.Body.String(), "database")
+	assert.Contains(t, rr.Body.String(), "Ошибка поиска сообщений")
+}
+
+func TestAddChatHidesDatabaseErrors(t *testing.T) {
+	initHandlersDB(t)
+	require.NoError(t, database.GetDB().Close())
+
+	body, err := json.Marshal(map[string]string{
+		"chatid": "chat-1", "address": "Address", "street": "Street", "house": "1", "uk": "UK",
+	})
+	require.NoError(t, err)
+
+	req := httptest.NewRequest(http.MethodPost, "/db/add_chat", strings.NewReader(string(body)))
+	rr := httptest.NewRecorder()
+	AddChatToDb(rr, req)
+
+	require.Equal(t, http.StatusInternalServerError, rr.Code)
+	assert.NotContains(t, rr.Body.String(), "sql:")
+	assert.NotContains(t, rr.Body.String(), "database")
+	assert.Contains(t, rr.Body.String(), "Ошибка поиска чата")
+}
+
+func TestDecodeErrorsAreGenericAndRespectBodyLimit(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/db/add_chat", strings.NewReader(`{"chatid":`))
+	rr := httptest.NewRecorder()
+	AddChatToDb(rr, req)
+
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Contains(t, rr.Body.String(), "Некорректный JSON")
+	assert.NotContains(t, rr.Body.String(), "unexpected end")
+
+	limited := httptest.NewRequest(http.MethodPost, "/db/add_chat", strings.NewReader(`{"chatid":"1"}`))
+	rr = httptest.NewRecorder()
+	limited.Body = http.MaxBytesReader(rr, limited.Body, 4)
+	AddChatToDb(rr, limited)
+
+	require.Equal(t, http.StatusRequestEntityTooLarge, rr.Code)
+	assert.Contains(t, rr.Body.String(), "Некорректный JSON")
 }

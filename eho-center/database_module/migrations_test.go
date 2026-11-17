@@ -245,7 +245,7 @@ func TestMigrationsUpgradeLegacySchema(t *testing.T) {
 		}
 	}
 
-	chats, total, err := GetChatsPage("", "", "", "", 10, 0)
+	chats, total, err := GetChatsPage("", "", "", "", "", 10, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 1, total)
 	require.Len(t, chats, 1)
@@ -352,31 +352,36 @@ func TestChatsPagination(t *testing.T) {
 	require.NoError(t, AddChat("c4", "Address 4", "Мира", "4", "UK-2"))
 	require.NoError(t, AddChat("c5", "Address 5", "Садовая", "5", "UK-3"))
 
-	page, total, err := GetChatsPage("", "", "", "", 2, 0)
+	page, total, err := GetChatsPage("", "", "", "", "", 2, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 5, total)
 	require.Len(t, page, 2)
 	assert.Equal(t, "c1", page[0].ID)
 	assert.Equal(t, "c2", page[1].ID)
 
-	page, total, err = GetChatsPage("", "", "", "", 2, 4)
+	page, total, err = GetChatsPage("", "", "", "", "", 2, 4)
 	require.NoError(t, err)
 	assert.Equal(t, 5, total)
 	require.Len(t, page, 1)
 	assert.Equal(t, "c5", page[0].ID)
 
-	// Параметр street в текущем SQL фильтрует address (LIKE).
-	page, total, err = GetChatsPage("", "Address", "", "", 10, 0)
-	require.NoError(t, err)
-	assert.Equal(t, 5, total)
-	assert.Len(t, page, 5)
-
-	page, total, err = GetChatsPage("", "", "", "UK-2", 10, 0)
+	// street фильтрует колонку street, address — колонку address.
+	page, total, err = GetChatsPage("", "", "Мира", "", "", 10, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 2, total)
 	assert.Len(t, page, 2)
 
-	all, err := GetChats("", "", "", "")
+	page, total, err = GetChatsPage("", "Address", "", "", "", 10, 0)
+	require.NoError(t, err)
+	assert.Equal(t, 5, total)
+	assert.Len(t, page, 5)
+
+	page, total, err = GetChatsPage("", "", "", "", "UK-2", 10, 0)
+	require.NoError(t, err)
+	assert.Equal(t, 2, total)
+	assert.Len(t, page, 2)
+
+	all, err := GetChats("", "", "", "", "")
 	require.NoError(t, err)
 	assert.Len(t, all, 5)
 }
@@ -592,4 +597,41 @@ func TestRecoverRunningBroadcastsMarksInterruptedTargetsAsError(t *testing.T) {
 	pending, err := GetPendingTargets(id)
 	require.NoError(t, err)
 	assert.Empty(t, pending, "зависшая цель не должна попасть в автоматическую повторную отправку")
+}
+
+func TestGetChatsPageSearchesStreetAndAddressWithEscapedLike(t *testing.T) {
+	initTestDB(t)
+
+	require.NoError(t, AddChat("c1", "100% Address", "Ленина", "1", "UK-1"))
+	require.NoError(t, AddChat("c2", "1000 Address", "Ленина", "2", "UK-1"))
+	require.NoError(t, AddChat("c3", "Address_1", "Мира", "3", "UK-1"))
+	require.NoError(t, AddChat("c4", "AddressX1", "Мира", "4", "UK-1"))
+
+	page, total, err := GetChatsPage("", "", "Ленина", "", "", 10, 0)
+	require.NoError(t, err)
+	assert.Equal(t, 2, total, "street должен фильтровать одноимённую колонку")
+	assert.Len(t, page, 2)
+
+	page, total, err = GetChatsPage("", "100%", "", "", "", 10, 0)
+	require.NoError(t, err)
+	assert.Equal(t, 1, total, "%% в запросе должен искаться буквально")
+	require.Len(t, page, 1)
+	assert.Equal(t, "c1", page[0].ID)
+
+	page, total, err = GetChatsPage("", "Address_1", "", "", "", 10, 0)
+	require.NoError(t, err)
+	assert.Equal(t, 1, total, "_ в запросе должен искаться буквально")
+	require.Len(t, page, 1)
+	assert.Equal(t, "c3", page[0].ID)
+
+	page, total, err = GetChatsPage("", "", "", "", "UK_1", 10, 0)
+	require.NoError(t, err)
+	assert.Zero(t, total, "подчёркивание не должно работать как маска")
+	assert.Empty(t, page)
+}
+
+func TestEscapeLike(t *testing.T) {
+	assert.Equal(t, `%100\%%`, escapeLike("100%"))
+	assert.Equal(t, `%a\_b%`, escapeLike("a_b"))
+	assert.Equal(t, `%a\\b%`, escapeLike(`a\b`))
 }

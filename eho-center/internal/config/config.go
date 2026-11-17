@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,10 +20,20 @@ const (
 	BootstrapPasswordFile = ".admin-bootstrap-password"
 )
 
+// BootstrapPasswordPath возвращает путь к файлу временного пароля. В
+// контейнере с read_only-корнем путь выносится в tmpfs через
+// BOOTSTRAP_PASSWORD_FILE, иначе запись рядом с бинарником запрещена.
+func BootstrapPasswordPath() string {
+	if path := strings.TrimSpace(os.Getenv("BOOTSTRAP_PASSWORD_FILE")); path != "" {
+		return path
+	}
+	return BootstrapPasswordFile
+}
+
 // RemoveBootstrapPassword удаляет файл временного пароля. Отсутствие файла
 // ошибкой не считается: пароль мог быть задан через ADMIN_PASSWORD.
 func RemoveBootstrapPassword() error {
-	if err := os.Remove(BootstrapPasswordFile); err != nil && !os.IsNotExist(err) {
+	if err := os.Remove(BootstrapPasswordPath()); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil
@@ -35,10 +46,14 @@ type Config struct {
 	ListenAddr           string
 	SessionTTL           time.Duration
 	CookieSecure         bool
+	TrustedProxies       []string
 	HistoryRetentionDays int
 	SchedulerInterval    time.Duration
 	SendConcurrency      int
 	MaxUploadMB          int
+	MaxRecipients        int
+	MaxTextRunes         int
+	UploadAllowedHosts   []string
 	AdminUsername        string
 	AdminPassword        string
 }
@@ -75,6 +90,9 @@ func Load() (Config, error) {
 	if cfg.CookieSecure, err = boolean("COOKIE_SECURE", "false"); err != nil {
 		return Config{}, err
 	}
+	if cfg.TrustedProxies, err = proxyList("TRUSTED_PROXIES"); err != nil {
+		return Config{}, err
+	}
 	if cfg.HistoryRetentionDays, err = positiveInt("HISTORY_RETENTION_DAYS", "14"); err != nil {
 		return Config{}, err
 	}
@@ -82,6 +100,15 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.MaxUploadMB, err = positiveInt("MAX_UPLOAD_MB", "250"); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxRecipients, err = positiveInt("MAX_RECIPIENTS", "5000"); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxTextRunes, err = positiveInt("MAX_TEXT_RUNES", "4000"); err != nil {
+		return Config{}, err
+	}
+	if cfg.UploadAllowedHosts, err = hostList("UPLOAD_ALLOWED_HOSTS", "max.ru,*.max.ru"); err != nil {
 		return Config{}, err
 	}
 
@@ -134,6 +161,61 @@ func boolean(name, fallback string) (bool, error) {
 		return false, fmt.Errorf("%s must be true or false", name)
 	}
 	return parsed, nil
+}
+
+func proxyList(name string) ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	proxies := make([]string, 0, len(parts))
+	for _, part := range parts {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if _, _, err := net.ParseCIDR(entry); err != nil {
+				return nil, fmt.Errorf("%s: invalid CIDR %q", name, entry)
+			}
+		} else if net.ParseIP(entry) == nil {
+			return nil, fmt.Errorf("%s: invalid IP address %q", name, entry)
+		}
+		proxies = append(proxies, entry)
+	}
+	return proxies, nil
+}
+
+// hostList разбирает список допустимых хостов загрузки. Поддерживаются
+// точные имена и маска "*.domain"; схема, порт, путь и userinfo запрещены.
+func hostList(name, fallback string) ([]string, error) {
+	raw := valueOr(name, fallback)
+	parts := strings.Split(raw, ",")
+	hosts := make([]string, 0, len(parts))
+	for _, part := range parts {
+		entry := strings.ToLower(strings.TrimSpace(part))
+		if entry == "" {
+			continue
+		}
+		host := strings.TrimPrefix(entry, "*.")
+		if entry == "*" || host == "" ||
+			strings.ContainsAny(host, "/:@?#\\ \t") ||
+			strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") ||
+			strings.Contains(host, "..") {
+			return nil, fmt.Errorf("%s: invalid host %q", name, part)
+		}
+		for _, r := range host {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '-' && r != '.' {
+				return nil, fmt.Errorf("%s: invalid host %q", name, part)
+			}
+		}
+		hosts = append(hosts, entry)
+	}
+	if len(hosts) == 0 {
+		return nil, fmt.Errorf("%s must contain at least one host", name)
+	}
+	return hosts, nil
 }
 
 func positiveInt(name, fallback string) (int, error) {

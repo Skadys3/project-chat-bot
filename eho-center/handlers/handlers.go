@@ -17,14 +17,15 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"eho-center/auth"
 	database "eho-center/database_module"
 	"eho-center/internal/maxapi"
 	"eho-center/internal/queue"
 	"eho-center/progress"
-	"eho-center/ratelimit"
 	"eho-center/util"
 )
 
@@ -32,9 +33,60 @@ var (
 	maxAPI         *maxapi.Client
 	broadcastQueue *queue.Manager
 	maxUploadBytes int64 = 250 << 20
+
+	// maxRecipients — верхняя граница числа уникальных получателей рассылки.
+	// Значение задаётся через MAX_RECIPIENTS.
+	maxRecipients = 5000
+	// maxMessageTextRunes — лимит текста сообщения в символах (рунах, не
+	// байтах). Значение задаётся через MAX_TEXT_RUNES.
+	maxMessageTextRunes = 4000
 )
 
 var errMissingTokens = errors.New("не найдены токены для части вложений")
+
+const (
+	// maxSSEConnectionsPerUser ограничивает число одновременных SSE-потоков
+	// пользователя: вкладки и переподключения не должны копиться на сервере.
+	maxSSEConnectionsPerUser = 5
+	// maxConcurrentUploads ограничивает параллельные загрузки файлов.
+	maxConcurrentUploads = 2
+)
+
+// connectionGuard считает активные подключения по ключу пользователя.
+type connectionGuard struct {
+	mu     sync.Mutex
+	counts map[int64]int
+}
+
+func newConnectionGuard() *connectionGuard {
+	return &connectionGuard{counts: make(map[int64]int)}
+}
+
+// acquire занимает слот. false означает, что лимит уже исчерпан.
+func (g *connectionGuard) acquire(key int64, limit int) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.counts[key] >= limit {
+		return false
+	}
+	g.counts[key]++
+	return true
+}
+
+func (g *connectionGuard) release(key int64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.counts[key] <= 1 {
+		delete(g.counts, key)
+		return
+	}
+	g.counts[key]--
+}
+
+var (
+	sseGuard    = newConnectionGuard()
+	uploadSlots = make(chan struct{}, maxConcurrentUploads)
+)
 
 const (
 	// maxScheduleHorizon ограничивает горизонт планирования отложенных
@@ -47,17 +99,11 @@ const (
 
 // Handler сохраняет зависимости для вариантов API, которым нужен объект.
 type Handler struct {
-	DB              *database.DB
-	PasswordLimiter *ratelimit.Limiter
-	LoginLimiter    *ratelimit.Limiter
+	DB *database.DB
 }
 
 func NewHandler(db *database.DB) *Handler {
-	return &Handler{
-		DB:              db,
-		PasswordLimiter: ratelimit.New(15 * time.Minute),
-		LoginLimiter:    ratelimit.New(15 * time.Minute),
-	}
+	return &Handler{DB: db}
 }
 
 // ConfigureRuntime подключает единый клиент MAX API и общий лимит загрузки.
@@ -65,6 +111,17 @@ func ConfigureRuntime(client *maxapi.Client, maxUploadMB int) {
 	maxAPI = client
 	if maxUploadMB > 0 {
 		maxUploadBytes = int64(maxUploadMB) << 20
+	}
+}
+
+// ConfigureLimits задаёт ограничения рассылки из конфигурации.
+// Некорректные значения игнорируются, чтобы не отключить проверку.
+func ConfigureLimits(recipients, textRunes int) {
+	if recipients > 0 {
+		maxRecipients = recipients
+	}
+	if textRunes > 0 {
+		maxMessageTextRunes = textRunes
 	}
 }
 
@@ -92,6 +149,16 @@ func uploadLimitFor(mimeType string) int64 {
 // UploadFile принимает файл потоком, считает SHA-256, проверяет тип по
 // сигнатуре и загружает в MAX без буферизации всего файла в памяти.
 func UploadFile(w http.ResponseWriter, r *http.Request) {
+	// Не больше двух параллельных загрузок: каждая пишет временный файл
+	// и держит соединение с MAX.
+	select {
+	case uploadSlots <- struct{}{}:
+		defer func() { <-uploadSlots }()
+	default:
+		util.WriteJSON(w, map[string]any{"success": false, "file": "Слишком много одновременных загрузок"}, http.StatusTooManyRequests)
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 
 	reader, err := r.MultipartReader()
@@ -243,6 +310,12 @@ func EventsStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !sseGuard.acquire(user.ID, maxSSEConnectionsPerUser) {
+		http.Error(w, "too many connections", http.StatusTooManyRequests)
+		return
+	}
+	defer sseGuard.release(user.ID)
+
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -340,7 +413,6 @@ func cleanUploadedFiles(hashes, names []string, sizes []int64, types []string) {
 
 // SendMessages ставит рассылку в очередь и сразу возвращает её id.
 func SendMessages(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 	var reqBody struct {
 		Text   string   `json:"text"`
 		ChatID []string `json:"chatid"`
@@ -352,11 +424,19 @@ func SendMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
-	if len(reqBody.ChatID) == 0 || strings.TrimSpace(reqBody.Text) == "" {
+	if strings.TrimSpace(reqBody.Text) == "" {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет chatID или text"}, http.StatusBadRequest)
+		return
+	}
+	if utf8.RuneCountInString(reqBody.Text) > maxMessageTextRunes {
+		util.WriteJSON(w, map[string]any{"success": false, "error": fmt.Sprintf("Текст длиннее %d символов", maxMessageTextRunes)}, http.StatusBadRequest)
+		return
+	}
+	recipients, ok := validateRecipients(w, reqBody.ChatID)
+	if !ok {
 		return
 	}
 	if broadcastQueue == nil {
@@ -378,7 +458,7 @@ func SendMessages(w http.ResponseWriter, r *http.Request) {
 
 	message := queue.Message{
 		Text:        reqBody.Text,
-		ChatIDs:     reqBody.ChatID,
+		ChatIDs:     recipients,
 		Names:       reqBody.Names,
 		Sizes:       reqBody.Sizes,
 		Types:       reqBody.Types,
@@ -397,13 +477,12 @@ func SendMessages(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSON(w, map[string]any{
 		"success": true,
 		"id":      id,
-		"count":   len(reqBody.ChatID),
+		"count":   len(recipients),
 	}, http.StatusOK)
 }
 
 // ScheduleMessages — сохраняет рассылку в очередь отложенных задач.
 func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
 	var reqBody struct {
 		Text        string   `json:"text"`
 		ChatID      []string `json:"chatid"`
@@ -416,11 +495,15 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
 	if len(reqBody.ChatID) == 0 || strings.TrimSpace(reqBody.Text) == "" {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет chatID или text"}, http.StatusBadRequest)
+		return
+	}
+	if utf8.RuneCountInString(reqBody.Text) > maxMessageTextRunes {
+		util.WriteJSON(w, map[string]any{"success": false, "error": fmt.Sprintf("Текст длиннее %d символов", maxMessageTextRunes)}, http.StatusBadRequest)
 		return
 	}
 	if reqBody.ScheduledAt == "" {
@@ -445,6 +528,11 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	recipients, ok := validateRecipients(w, reqBody.ChatID)
+	if !ok {
+		return
+	}
+
 	user, ok := auth.UserFromContext(r.Context())
 	if !ok {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
@@ -459,7 +547,7 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 
 	payload := map[string]any{
 		"text":   reqBody.Text,
-		"chatid": reqBody.ChatID,
+		"chatid": recipients,
 		"names":  reqBody.Names,
 		"sizes":  reqBody.Sizes,
 		"types":  reqBody.Types,
@@ -485,7 +573,7 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		"success":      true,
 		"id":           id,
 		"scheduled_at": scheduledAt,
-		"count":        len(reqBody.ChatID),
+		"count":        len(recipients),
 	}, http.StatusOK)
 }
 
@@ -497,6 +585,79 @@ func clampDelay(delay int) int {
 		return 60000
 	}
 	return delay
+}
+
+// decodeErrorStatus отделяет превышение лимита тела от прочих ошибок
+// разбора JSON: клиенту не нужно знать подробности парсера.
+func decodeErrorStatus(err error) int {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
+}
+
+// maxAPIErrorMessage описывает ошибку MAX без тела ответа и токена бота.
+func maxAPIErrorMessage(err error) string {
+	var apiErr *maxapi.APIError
+	if errors.As(err, &apiErr) {
+		return fmt.Sprintf("Ошибка MAX API (код %d)", apiErr.StatusCode)
+	}
+	return "Ошибка MAX API"
+}
+
+// normalizeRecipients нормализует chatid: убирает пустые значения,
+// проверяет формат и дедуплицирует, сохраняя порядок первого появления.
+func normalizeRecipients(raw []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(raw))
+	recipients := make([]string, 0, len(raw))
+	for _, value := range raw {
+		if strings.TrimSpace(value) == "" {
+			continue
+		}
+		id, err := database.NormalizeChatID(value)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		recipients = append(recipients, id)
+	}
+	if len(recipients) > maxRecipients {
+		return nil, fmt.Errorf("не более %d получателей", maxRecipients)
+	}
+	return recipients, nil
+}
+
+// validateRecipients проверяет получателей и отвечает 400, если список пуст,
+// превышает лимит или содержит чаты, которых нет в таблице chats.
+func validateRecipients(w http.ResponseWriter, raw []string) ([]string, bool) {
+	recipients, err := normalizeRecipients(raw)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный chatID: " + err.Error()}, http.StatusBadRequest)
+		return nil, false
+	}
+	if len(recipients) == 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не указаны получатели"}, http.StatusBadRequest)
+		return nil, false
+	}
+	missing, err := database.MissingChatIDs(recipients)
+	if err != nil {
+		slog.Error("failed to check recipients", "error", err)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка проверки получателей"}, http.StatusInternalServerError)
+		return nil, false
+	}
+	if len(missing) > 0 {
+		util.WriteJSON(w, map[string]any{
+			"success":         false,
+			"error":           "Неизвестные chatID",
+			"unknown_chatids": missing,
+		}, http.StatusBadRequest)
+		return nil, false
+	}
+	return recipients, true
 }
 
 // parseScheduledAt разбирает время отложенной рассылки. Принимает RFC3339
@@ -552,7 +713,7 @@ func DeleteScheduled(w http.ResponseWriter, r *http.Request) {
 		ID int64 `json:"id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
 	if reqBody.ID == 0 {
@@ -584,7 +745,7 @@ func CancelBroadcast(w http.ResponseWriter, r *http.Request) {
 		ID int64 `json:"id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
 	if reqBody.ID == 0 {
@@ -621,7 +782,7 @@ func RetryBroadcast(w http.ResponseWriter, r *http.Request) {
 		ID int64 `json:"id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
 	if reqBody.ID == 0 {
@@ -713,11 +874,12 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 		Names      []string `json:"names"`
 		Sizes      []int64  `json:"sizes"`
 		Types      []string `json:"types"`
+		Hashes     []string `json:"hashes"`
 		FileUnicID []int64  `json:"file_unic_id"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
 
@@ -727,6 +889,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 	names := reqBody.Names
 	sizes := reqBody.Sizes
 	types := reqBody.Types
+	hashes := reqBody.Hashes
 	fileUnicIDs := reqBody.FileUnicID
 
 	if unicID == 0 {
@@ -740,44 +903,76 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 	sendError := false
 	sendErrorCount := 0
 
-	hasAttachments := len(sizes) > 0 && len(names) > 0 && len(types) > 0 && len(fileUnicIDs) > 0
-	if hasAttachments && (len(names) != len(types) || len(sizes) != len(types) || len(fileUnicIDs) != len(types)) {
+	// Legacy-массивы описывают уже существующие вложения (file_unic_id != 0)
+	// либо, для старого фронтенда, только что загруженные файлы без hash.
+	// Длины проверяются, даже если новых файлов в запросе нет.
+	if len(names) != len(types) || len(sizes) != len(types) || len(fileUnicIDs) != len(types) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Несовпадение длины массивов вложений"}, http.StatusBadRequest)
 		return
 	}
 
 	var attachments []map[string]any
-	if hasAttachments {
-		attachments = make([]map[string]any, 0, len(types))
-		for i, typeOne := range types {
-			var token string
-			if fileUnicIDs[i] != 0 {
-				t, err := database.GetTokenFromAttachments(names[i], sizes[i], typeOne, fileUnicIDs[i])
-				if err != nil {
-					util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токена из attachments"}, http.StatusInternalServerError)
-					return
-				}
-				token = t
-				oldTokens = append(oldTokens, token)
-			} else {
-				tokens, err := database.GetTokensFromTempStorage([]string{names[i]}, []int64{sizes[i]}, []string{typeOne})
-				if err != nil || len(tokens) == 0 {
-					util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токена из temp_storage"}, http.StatusInternalServerError)
-					return
-				}
-				token = tokens[0]
-				newTokens = append(newTokens, token)
-				newNames = append(newNames, names[i])
-				newSizes = append(newSizes, sizes[i])
-				newTypes = append(newTypes, typeOne)
-			}
+	// Новые файлы ищем по hash: имя, размер и тип берём из temp_storage,
+	// чтобы клиент не мог подменить тип вложения.
+	if len(hashes) > 0 {
+		uploads, err := database.GetUploadsByHashes(hashes)
+		if err != nil {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токенов по hash"}, http.StatusInternalServerError)
+			return
+		}
+		if len(uploads) != len(hashes) {
+			util.WriteJSON(w, map[string]any{"success": false, "error": errMissingTokens.Error()}, http.StatusBadRequest)
+			return
+		}
+		attachments = make([]map[string]any, 0, len(uploads)+len(types))
+		for _, upload := range uploads {
+			newTokens = append(newTokens, upload.Token)
+			newNames = append(newNames, upload.Name)
+			newSizes = append(newSizes, upload.Size)
+			newTypes = append(newTypes, upload.Type)
 			attachments = append(attachments, map[string]any{
-				"type": typeOne,
-				"payload": map[string]any{
-					"token": token,
-				},
+				"type":    upload.Type,
+				"payload": map[string]any{"token": upload.Token},
 			})
 		}
+	} else if len(types) > 0 {
+		attachments = make([]map[string]any, 0, len(types))
+	}
+
+	// Legacy-путь: существующие вложения берём из attachments по
+	// name+size+type, новые (без hash) — из temp_storage.
+	for i, typeOne := range types {
+		var token string
+		if fileUnicIDs[i] != 0 {
+			t, err := database.GetTokenFromAttachments(names[i], sizes[i], typeOne, fileUnicIDs[i])
+			if err != nil {
+				util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токена из attachments"}, http.StatusInternalServerError)
+				return
+			}
+			token = t
+			oldTokens = append(oldTokens, token)
+		} else {
+			// Новые файлы уже разрешены по hash — не дублируем их.
+			if len(hashes) > 0 {
+				continue
+			}
+			tokens, err := database.GetTokensFromTempStorage([]string{names[i]}, []int64{sizes[i]}, []string{typeOne})
+			if err != nil || len(tokens) == 0 {
+				util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токена из temp_storage"}, http.StatusInternalServerError)
+				return
+			}
+			token = tokens[0]
+			newTokens = append(newTokens, token)
+			newNames = append(newNames, names[i])
+			newSizes = append(newSizes, sizes[i])
+			newTypes = append(newTypes, typeOne)
+		}
+		attachments = append(attachments, map[string]any{
+			"type": typeOne,
+			"payload": map[string]any{
+				"token": token,
+			},
+		})
 	}
 	if attachments == nil {
 		attachments = []map[string]any{}
@@ -806,9 +1001,10 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		if err := maxAPI.EditMessage(opCtx, id, data); err != nil {
+			slog.Warn("failed to edit message", "error", err, "message_id", id)
 			sendError = true
 			sendErrorCount++
-			status = append(status, map[string]any{"success": false, "error": err.Error(), "messages": id})
+			status = append(status, map[string]any{"success": false, "error": maxAPIErrorMessage(err), "messages": id})
 		} else {
 			sendSuccess = true
 			status = append(status, map[string]any{"success": true, "message": "Отредактировано", "messages": id})
@@ -915,7 +1111,7 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 		UnicID int64 `json:"unic_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
 
@@ -954,8 +1150,9 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 				deletedMessages = append(deletedMessages, id)
 				status = append(status, map[string]any{"success": true, "message": "Удалено", "messages": id})
 			} else {
+				slog.Warn("failed to delete message", "error", err, "message_id", id)
 				sendError = true
-				status = append(status, map[string]any{"success": false, "error": err.Error(), "messages": id})
+				status = append(status, map[string]any{"success": false, "error": maxAPIErrorMessage(err), "messages": id})
 			}
 		} else {
 			sendSuccess = true
@@ -1041,7 +1238,7 @@ func GetSearch(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
 	if r.Method == http.MethodPost && r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка декодирования запроса: %v", err)}, http.StatusBadRequest)
+			util.WriteJSON(w, map[string]any{"error": "Некорректный JSON"}, decodeErrorStatus(err))
 			return
 		}
 	}
@@ -1053,11 +1250,12 @@ func GetSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	id := stringParam(r, body, "chatid", "id")
+	address := stringParam(r, body, "address")
 	street := stringParam(r, body, "street")
 	house := stringParam(r, body, "house")
 	uk := stringParam(r, body, "uk")
 
-	chats, total, err := database.GetChatsPage(id, street, house, uk, limit, offset)
+	chats, total, err := database.GetChatsPage(id, address, street, house, uk, limit, offset)
 	if err != nil {
 		slog.Error("failed to search chats", "error", err)
 		util.WriteJSON(w, map[string]any{"error": "Ошибка поиска чатов"}, http.StatusInternalServerError)
@@ -1096,7 +1294,8 @@ func GetMessages(w http.ResponseWriter, r *http.Request) {
 
 	messages, total, err := database.GetMessagesPage(limit, offset, dateFrom, dateTo)
 	if err != nil {
-		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка поиска в базе даных Messages: %v", err)}, http.StatusBadRequest)
+		slog.Error("failed to load messages", "error", err)
+		util.WriteJSON(w, map[string]any{"error": "Ошибка поиска сообщений"}, http.StatusInternalServerError)
 		return
 	}
 
@@ -1179,7 +1378,7 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка декодирования запроса: %v", err)}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
 
@@ -1191,13 +1390,14 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	reqBody.ChatID = chatID
 
 	if reqBody.ChatID == "" || reqBody.Street == "" || reqBody.Address == "" || reqBody.House == "" || reqBody.Uk == "" {
-		util.WriteJSON(w, map[string]any{"success": false, "add": false, "error": "Не хватает всех даных"}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "add": false, "error": "Заполните все поля"}, http.StatusBadRequest)
 		return
 	}
 
 	chatIDInDB, err := database.LookForChatID(reqBody.ChatID)
 	if err != nil {
-		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка поиска в Chats: %v", err)}, http.StatusBadRequest)
+		slog.Error("failed to look up chat", "error", err)
+		util.WriteJSON(w, map[string]any{"error": "Ошибка поиска чата"}, http.StatusInternalServerError)
 		return
 	}
 	if chatIDInDB {
@@ -1205,7 +1405,8 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := database.AddChat(reqBody.ChatID, reqBody.Address, reqBody.Street, reqBody.House, reqBody.Uk); err != nil {
-		util.WriteJSON(w, map[string]any{"error": fmt.Sprintf("Ошибка добавления в Chats: %v", err)}, http.StatusBadRequest)
+		slog.Error("failed to add chat", "error", err)
+		util.WriteJSON(w, map[string]any{"error": "Ошибка добавления чата"}, http.StatusInternalServerError)
 		return
 	}
 	util.WriteJSON(w, map[string]any{"success": true, "add": true}, http.StatusOK)
@@ -1219,8 +1420,8 @@ func DeleteChatToDb(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
 		util.WriteJSON(w, map[string]any{
 			"success": false,
-			"error":   fmt.Sprintf("Ошибка декодирования запроса: %v", err),
-		}, http.StatusBadRequest)
+			"error":   "Некорректный JSON",
+		}, decodeErrorStatus(err))
 		return
 	}
 
@@ -1233,10 +1434,11 @@ func DeleteChatToDb(w http.ResponseWriter, r *http.Request) {
 
 	deleted, err := database.DeleteChat(reqBody.ChatID)
 	if err != nil {
+		slog.Error("failed to delete chat", "error", err)
 		util.WriteJSON(w, map[string]any{
 			"success": false,
-			"error":   "Ошибка удаления чата из базы даных",
-		}, http.StatusBadRequest)
+			"error":   "Ошибка удаления чата из базы данных",
+		}, http.StatusInternalServerError)
 		return
 	}
 
@@ -1262,8 +1464,8 @@ func EditChatToDb(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
 		util.WriteJSON(w, map[string]any{
 			"success": false,
-			"error":   fmt.Sprintf("Ошибка декодирования запроса: %v", err),
-		}, http.StatusBadRequest)
+			"error":   "Некорректный JSON",
+		}, decodeErrorStatus(err))
 		return
 	}
 
@@ -1277,17 +1479,18 @@ func EditChatToDb(w http.ResponseWriter, r *http.Request) {
 	if reqBody.ChatID == "" || reqBody.Street == "" || reqBody.Address == "" || reqBody.House == "" || reqBody.Uk == "" {
 		util.WriteJSON(w, map[string]any{
 			"success": false,
-			"error":   "Не хватает всех даных",
+			"error":   "Заполните все поля",
 		}, http.StatusBadRequest)
 		return
 	}
 
 	changes, err := database.EditChat(reqBody.ChatID, reqBody.Street, reqBody.Address, reqBody.House, reqBody.Uk)
 	if err != nil {
+		slog.Error("failed to update chat", "error", err)
 		util.WriteJSON(w, map[string]any{
 			"success": false,
-			"error":   "Ошибка изменения чата в базе даных",
-		}, http.StatusBadRequest)
+			"error":   "Ошибка изменения чата в базе данных",
+		}, http.StatusInternalServerError)
 		return
 	}
 

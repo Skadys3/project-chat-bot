@@ -11,6 +11,7 @@ type Limiter struct {
 	mu      sync.Mutex
 	data    map[string][]time.Time
 	window  time.Duration
+	maxAge  time.Duration
 	maxKeys int
 	stop    chan struct{}
 	now     func() time.Time
@@ -21,11 +22,16 @@ type Limiter struct {
 // раздувал бы карту между запусками очистки.
 const maxKeysDefault = 100_000
 
+// maxKeyAgeDefault — жёсткий срок жизни ключа. Даже если окно настроено
+// больше суток, старые метки перестают учитываться.
+const maxKeyAgeDefault = 24 * time.Hour
+
 // New создаёт лимитер и запускает фоновую очистку.
 func New(window time.Duration) *Limiter {
 	l := &Limiter{
 		data:    make(map[string][]time.Time),
 		window:  window,
+		maxAge:  maxKeyAgeDefault,
 		maxKeys: maxKeysDefault,
 		stop:    make(chan struct{}),
 		now:     time.Now,
@@ -41,34 +47,79 @@ func (l *Limiter) Allow(key string, max int) bool {
 	return l.allowAt(key, max, l.now())
 }
 
+// Exceeded сообщает, исчерпан ли лимит по ключу, не записывая попытку.
+// Используется для входа: проверка идёт до аутентификации, а попытка
+// засчитывается только при ошибке пароля.
+func (l *Limiter) Exceeded(key string, max int) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.pruneLocked(key, l.now())
+	return len(l.data[key]) >= max
+}
+
+// Record записывает неудачную попытку по ключу.
+func (l *Limiter) Record(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	l.pruneLocked(key, now)
+	if _, exists := l.data[key]; !exists && len(l.data) >= l.maxKeys {
+		return
+	}
+	l.data[key] = append(l.data[key], now)
+}
+
+// Reset удаляет историю ключа, например после успешного входа.
+func (l *Limiter) Reset(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.data, key)
+}
+
 // allowAt — версия Allow с явным временем. Используется тестами,
 // чтобы не зависеть от системных часов.
 func (l *Limiter) allowAt(key string, max int, now time.Time) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	cutoff := now.Add(-l.window)
-
-	alive := l.data[key][:0]
-	for _, t := range l.data[key] {
-		if t.After(cutoff) {
-			alive = append(alive, t)
-		}
-	}
-
-	if len(alive) >= max {
-		l.data[key] = alive
+	l.pruneLocked(key, now)
+	if len(l.data[key]) >= max {
 		return false
 	}
-
 	if _, exists := l.data[key]; !exists && len(l.data) >= l.maxKeys {
 		// Карта заполнена: не запоминаем новый ключ, чтобы не расти без
 		// предела. Уже известные ключи продолжают ограничиваться.
 		return true
 	}
 
-	l.data[key] = append(alive, now)
+	l.data[key] = append(l.data[key], now)
 	return true
+}
+
+// pruneLocked оставляет только метки в пределах окна и жёсткого срока
+// жизни ключа. Вызывается под l.mu.
+func (l *Limiter) pruneLocked(key string, now time.Time) {
+	window := l.window
+	if l.maxAge > 0 && l.maxAge < window {
+		window = l.maxAge
+	}
+	cutoff := now.Add(-window)
+
+	times, ok := l.data[key]
+	if !ok {
+		return
+	}
+	alive := times[:0]
+	for _, t := range times {
+		if t.After(cutoff) {
+			alive = append(alive, t)
+		}
+	}
+	if len(alive) == 0 {
+		delete(l.data, key)
+		return
+	}
+	l.data[key] = alive
 }
 
 // Stop останавливает фоновую очистку (для тестов / graceful shutdown).
@@ -92,22 +143,10 @@ func (l *Limiter) cleanupLoop() {
 
 // cleanup удаляет истёкшие метки и пустые ключи.
 func (l *Limiter) cleanup(now time.Time) {
-	cutoff := now.Add(-l.window)
-
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	for key, times := range l.data {
-		alive := times[:0]
-		for _, t := range times {
-			if t.After(cutoff) {
-				alive = append(alive, t)
-			}
-		}
-		if len(alive) == 0 {
-			delete(l.data, key)
-		} else {
-			l.data[key] = alive
-		}
+	for key := range l.data {
+		l.pruneLocked(key, now)
 	}
 }

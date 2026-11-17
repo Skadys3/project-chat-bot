@@ -43,7 +43,11 @@ var staticFiles embed.FS
 //go:embed ministry_certs.pem
 var bundledMinistryCert []byte
 
-func configureHTTPTransport() error {
+// configureHTTPTransport собирает отдельный транспорт для запросов к MAX:
+// системные корневые сертификаты плюс сертификат ведомства. Глобальный
+// http.DefaultTransport не меняется, чтобы сторонние клиенты не получили
+// неожиданный набор доверенных сертификатов.
+func configureHTTPTransport() (*http.Transport, error) {
 	certPool, err := x509.SystemCertPool()
 	if err != nil || certPool == nil {
 		certPool = x509.NewCertPool()
@@ -51,27 +55,26 @@ func configureHTTPTransport() error {
 	if !certPool.AppendCertsFromPEM(bundledMinistryCert) {
 		executable, err := os.Executable()
 		if err != nil {
-			return fmt.Errorf("locate executable for certificate fallback: %w", err)
+			return nil, fmt.Errorf("locate executable for certificate fallback: %w", err)
 		}
 		certData, err := os.ReadFile(filepath.Join(filepath.Dir(executable), "ministry_certs.pem"))
 		if err != nil {
-			return fmt.Errorf("read embedded or adjacent ministry certificate: %w", err)
+			return nil, fmt.Errorf("read embedded or adjacent ministry certificate: %w", err)
 		}
 		if !certPool.AppendCertsFromPEM(certData) {
-			return fmt.Errorf("embedded and adjacent ministry certificates are invalid")
+			return nil, fmt.Errorf("embedded and adjacent ministry certificates are invalid")
 		}
 	}
 	transport, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
-		return fmt.Errorf("unexpected default HTTP transport type")
+		return nil, fmt.Errorf("unexpected default HTTP transport type")
 	}
 	transport = transport.Clone()
 	if transport.TLSClientConfig == nil {
 		transport.TLSClientConfig = &tls.Config{}
 	}
 	transport.TLSClientConfig.RootCAs = certPool
-	http.DefaultTransport = transport
-	return nil
+	return transport, nil
 }
 
 func main() {
@@ -88,14 +91,22 @@ func main() {
 	if *installShortcuts {
 		EnsureShortcuts()
 	}
-	if err := configureHTTPTransport(); err != nil {
+	transport, err := configureHTTPTransport()
+	if err != nil {
 		slog.Error("failed to configure trusted certificates", "error", err)
 		os.Exit(1)
 	}
 	auth.ConfigureSession(cfg.SessionTTL, cfg.CookieSecure)
-	security.Configure(cfg.CookieSecure)
-	apiClient := maxapi.New(cfg.MaxBotToken)
+	security.Configure(cfg.CookieSecure, cfg.TrustedProxies)
+	apiClient := maxapi.NewWithOptions(cfg.MaxBotToken,
+		maxapi.WithHTTPClient(&http.Client{
+			Transport: transport,
+			Timeout:   maxapi.DefaultHTTPTimeout,
+		}),
+		maxapi.WithUploadAllowedHosts(cfg.UploadAllowedHosts...),
+	)
 	handlers.ConfigureRuntime(apiClient, cfg.MaxUploadMB)
+	handlers.ConfigureLimits(cfg.MaxRecipients, cfg.MaxTextRunes)
 
 	staticFS, err := fs.Sub(staticFiles, "static")
 	if err != nil {
@@ -117,7 +128,7 @@ func main() {
 		os.Exit(1)
 	}
 	if generated {
-		slog.Warn("generated first administrator password; retrieve it from the local bootstrap file and change it immediately", "file", config.BootstrapPasswordFile, "must_change_password", true)
+		slog.Warn("generated first administrator password; retrieve it from the local bootstrap file and change it immediately", "file", config.BootstrapPasswordPath(), "must_change_password", true)
 	}
 
 	ready := &atomic.Bool{}
@@ -125,6 +136,10 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// Историю чистим не только на старте: долгоживущий процесс иначе
+	// копил бы сообщения сверх retention до следующего перезапуска.
+	go runHistoryCleanup(ctx, cfg.HistoryRetentionDays, time.Hour)
 
 	broadcastQueue := queue.New(ctx, apiClient, cfg.SendConcurrency)
 	handlers.ConfigureQueue(broadcastQueue)
@@ -217,6 +232,27 @@ func servePage(fsys fs.FS, name string) http.HandlerFunc {
 	}
 }
 
+// runHistoryCleanup раз в interval удаляет записи истории старше
+// retentionDays. Первый прогон делает main до запуска сервера, поэтому
+// здесь только периодические запуски.
+func runHistoryCleanup(ctx context.Context, retentionDays int, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := database.CleanOldMessages(retentionDays); err != nil {
+				slog.Error("failed to prune message history", "error", err)
+			}
+		}
+	}
+}
+
 func ensureAdminUser(cfg config.Config) (bool, error) {
 	db := database.GetDB()
 	var count int
@@ -241,7 +277,7 @@ func ensureAdminUser(cfg config.Config) (bool, error) {
 	}
 	if err := auth.CreateUserWithMustChange(cfg.AdminUsername, password, generated); err != nil {
 		if generated {
-			_ = os.Remove(config.BootstrapPasswordFile)
+			_ = os.Remove(config.BootstrapPasswordPath())
 		}
 		return false, err
 	}
@@ -249,17 +285,18 @@ func ensureAdminUser(cfg config.Config) (bool, error) {
 }
 
 func saveBootstrapPassword(password string) error {
-	file, err := os.OpenFile(config.BootstrapPasswordFile, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	path := config.BootstrapPasswordPath()
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return fmt.Errorf("create local administrator bootstrap file: %w", err)
 	}
 	if _, err := file.WriteString(password + "\n"); err != nil {
 		_ = file.Close()
-		_ = os.Remove(config.BootstrapPasswordFile)
+		_ = os.Remove(path)
 		return fmt.Errorf("write local administrator bootstrap file: %w", err)
 	}
 	if err := file.Close(); err != nil {
-		_ = os.Remove(config.BootstrapPasswordFile)
+		_ = os.Remove(path)
 		return fmt.Errorf("close local administrator bootstrap file: %w", err)
 	}
 	return nil

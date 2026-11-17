@@ -398,9 +398,17 @@ func NormalizeChatID(raw string) (string, error) {
 	return id, nil
 }
 
+// escapeLike готовит шаблон LIKE с ESCAPE '\': спецсимволы %, _ и сам
+// обратный слэш экранируются, чтобы поиск "50%" не превращался в маску.
+func escapeLike(value string) string {
+	escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(value)
+	return "%" + escaped + "%"
+}
+
 // GetChatsPage возвращает страницу чатов и общее количество подходящих строк.
+// address и street ищутся по одноимённым колонкам независимо друг от друга.
 // limit <= 0 означает отсутствие ограничения (для внутренних вызовов).
-func GetChatsPage(id, street, house, uk string, limit, offset int) ([]Chat, int, error) {
+func GetChatsPage(id, address, street, house, uk string, limit, offset int) ([]Chat, int, error) {
 	d := defaultDB
 	if d == nil || d.DB == nil {
 		return nil, 0, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
@@ -413,17 +421,21 @@ func GetChatsPage(id, street, house, uk string, limit, offset int) ([]Chat, int,
 		conditions = append(conditions, "id = ?")
 		params = append(params, id)
 	}
+	if address != "" {
+		conditions = append(conditions, `address LIKE ? ESCAPE '\'`)
+		params = append(params, escapeLike(address))
+	}
 	if street != "" {
-		conditions = append(conditions, "address LIKE ?")
-		params = append(params, "%"+street+"%")
+		conditions = append(conditions, `street LIKE ? ESCAPE '\'`)
+		params = append(params, escapeLike(street))
 	}
 	if house != "" {
 		conditions = append(conditions, "house = ?")
 		params = append(params, house)
 	}
 	if uk != "" {
-		conditions = append(conditions, "uk LIKE ?")
-		params = append(params, "%"+uk+"%")
+		conditions = append(conditions, `uk LIKE ? ESCAPE '\'`)
+		params = append(params, escapeLike(uk))
 	}
 
 	where := ""
@@ -465,8 +477,8 @@ func GetChatsPage(id, street, house, uk string, limit, offset int) ([]Chat, int,
 }
 
 // GetChats оставлен для вызовов, которым нужен полный список.
-func GetChats(id, street, house, uk string) ([]Chat, error) {
-	chats, _, err := GetChatsPage(id, street, house, uk, 0, 0)
+func GetChats(id, address, street, house, uk string) ([]Chat, error) {
+	chats, _, err := GetChatsPage(id, address, street, house, uk, 0, 0)
 	return chats, err
 }
 
@@ -533,6 +545,61 @@ func LookForChatID(chatID string) (bool, error) {
 	return true, nil
 }
 
+// MissingChatIDs возвращает идентификаторы из ids, которых нет в таблице
+// chats. Порядок входного списка сохраняется. Запросы идут порциями, чтобы
+// не упереться в лимит параметров SQLite при большой рассылке.
+func MissingChatIDs(ids []string) ([]string, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+
+	known := make(map[string]struct{}, len(ids))
+	const chunkSize = 400
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]interface{}, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		err := func() error {
+			rows, err := d.Query(`SELECT id FROM chats WHERE id IN (`+strings.Join(placeholders, ", ")+`)`, args...)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					return err
+				}
+				known[id] = struct{}{}
+			}
+			return rows.Err()
+		}()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	missing := make([]string, 0)
+	for _, id := range ids {
+		if _, ok := known[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	return missing, nil
+}
+
 //================UNIC MESSAGES===================
 
 // AddNewMessagesInf сохраняет информацию об отправленной рассылке.
@@ -548,7 +615,10 @@ func AddNewMessagesInf(mids []string, text string, names []string, sizes []int64
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	today := time.Now().Format("2006-01-02")
+	// Дату храним в UTC: retention сравнивает её с date('now'), которая в
+	// SQLite всегда UTC. Иначе в не-UTC поясе запись могла бы удалиться на
+	// день раньше срока.
+	today := time.Now().UTC().Format("2006-01-02")
 
 	res, err := tx.Exec(
 		`INSERT INTO unic_messages(text, attachments, date) VALUES(?, ?, ?)`,
@@ -966,6 +1036,35 @@ func GetTokensByHashes(hashes []string) ([]string, error) {
 		tokens = append(tokens, token)
 	}
 	return tokens, nil
+}
+
+// GetUploadsByHashes возвращает параметры ранее загруженных файлов по SHA-256
+// в порядке переданных hash. Отсутствующие hash пропускаются: вызывающий код
+// видит несовпадение длины и сообщает об устаревшем кеше загрузок.
+func GetUploadsByHashes(hashes []string) ([]NewAttachment, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
+	}
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+
+	uploads := make([]NewAttachment, 0, len(hashes))
+	for _, hash := range hashes {
+		var upload NewAttachment
+		err := d.QueryRow(
+			`SELECT name, size, token, type FROM temp_storage WHERE hash = ? LIMIT 1`, hash).
+			Scan(&upload.Name, &upload.Size, &upload.Token, &upload.Type)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("ошибка при получении вложений по hash: %w", err)
+		}
+		uploads = append(uploads, upload)
+	}
+	return uploads, nil
 }
 
 // CleanTempFilesByHash удаляет из temp_storage записи по SHA-256.

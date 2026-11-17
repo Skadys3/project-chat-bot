@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 
 	database "eho-center/database_module"
@@ -32,8 +33,17 @@ func openImportWorkbook(r io.Reader, unzipLimit int64) (*excelize.File, error) {
 	}
 	return excelize.OpenReader(r, excelize.Options{
 		UnzipSizeLimit:    unzipLimit,
-		UnzipXMLSizeLimit: min(unzipLimit, int64(maxImportXMLBytes)),
+		UnzipXMLSizeLimit: importXMLSizeLimit(unzipLimit),
 	})
+}
+
+// importXMLSizeLimit ограничивает XML листа 16 МБ независимо от общего
+// лимита распаковки: крупный XML excelize выгружает во временные файлы.
+func importXMLSizeLimit(unzipLimit int64) int64 {
+	if unzipLimit <= 0 {
+		unzipLimit = maxImportUnzipBytes
+	}
+	return min(unzipLimit, int64(maxImportXMLBytes))
 }
 
 // importRowError — ошибка конкретной строки Excel.
@@ -86,11 +96,6 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 
 	records, rowErrors, err := readImportRows(rows)
-	if err != nil {
-		slog.Error("failed to parse import rows", "error", err)
-		util.WriteJSON(w, "ошибка чтения Excel-файла", http.StatusInternalServerError)
-		return
-	}
 	if len(rowErrors) > 0 {
 		// Ничего не пишем, пока в файле есть ошибки: импорт атомарен.
 		util.WriteJSON(w, map[string]any{
@@ -100,6 +105,38 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 			"rows":    0,
 		}, http.StatusBadRequest)
 		return
+	}
+	if err != nil {
+		slog.Error("failed to parse import rows", "error", err)
+		util.WriteJSON(w, "ошибка чтения Excel-файла", http.StatusInternalServerError)
+		return
+	}
+
+	// confirm отсутствует — старое поведение с немедленной записью.
+	// confirm=false (или иное значение, кроме true) — только предпросмотр:
+	// считаем added/updated, но не пишем. confirm=true — запись.
+	if rawConfirm, present := r.Form["confirm"]; present {
+		confirmed := false
+		if parsed, parseErr := strconv.ParseBool(strings.TrimSpace(firstValue(rawConfirm))); parseErr == nil {
+			confirmed = parsed
+		}
+		if !confirmed {
+			added, updated, err := countImportRows(records)
+			if err != nil {
+				slog.Error("failed to preview imported rows", "error", err)
+				util.WriteJSON(w, "ошибка проверки данных", http.StatusInternalServerError)
+				return
+			}
+			util.WriteJSON(w, map[string]any{
+				"success": true,
+				"preview": true,
+				"rows":    len(records),
+				"added":   added,
+				"updated": updated,
+				"file":    header.Filename,
+			}, http.StatusOK)
+			return
+		}
 	}
 
 	added, updated, err := saveImportRows(records)
@@ -116,6 +153,23 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 		"updated": updated,
 		"file":    header.Filename,
 	}, http.StatusOK)
+}
+
+// importHeaderColumns — обязательные колонки файла импорта.
+var importHeaderColumns = []string{"id", "address", "street", "house", "uk"}
+
+// validateImportHeader проверяет первую строку файла: колонки должны идти
+// в ожидаемом порядке. Регистр и пробелы по краям не важны.
+func validateImportHeader(cols []string) error {
+	if len(cols) < len(importHeaderColumns) {
+		return fmt.Errorf("неверный заголовок: ожидается %s", strings.Join(importHeaderColumns, ", "))
+	}
+	for i, want := range importHeaderColumns {
+		if !strings.EqualFold(strings.TrimSpace(cols[i]), want) {
+			return fmt.Errorf("неверный заголовок: ожидается %s", strings.Join(importHeaderColumns, ", "))
+		}
+	}
+	return nil
 }
 
 // readImportRows читает и валидирует все строки, не обращаясь к БД.
@@ -136,6 +190,10 @@ func readImportRows(rows *excelize.Rows) ([]importRow, []importRowError, error) 
 
 		rowNum++
 		if rowNum == 1 { // заголовок
+			if err := validateImportHeader(cols); err != nil {
+				rowErrors = append(rowErrors, importRowError{Row: 1, Error: err.Error()})
+				return nil, rowErrors, err
+			}
 			continue
 		}
 		if isEmptyRow(cols) { // пустой хвост Excel
@@ -221,6 +279,36 @@ func saveImportRows(records []importRow) (added, updated int, err error) {
 		return 0, 0, err
 	}
 	return added, updated, nil
+}
+
+// countImportRows считает added/updated без записи: используется для
+// предпросмотра, чтобы пользователь подтвердил импорт до изменения БД.
+func countImportRows(records []importRow) (added, updated int, err error) {
+	db := database.GetDB()
+	if db == nil || db.DB == nil {
+		return 0, 0, errors.New("соединение с БД не инициализировано")
+	}
+	for _, record := range records {
+		var exists int
+		err := db.QueryRow(`SELECT 1 FROM chats WHERE id = ?`, record.id).Scan(&exists)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			added++
+		case err != nil:
+			return 0, 0, err
+		default:
+			updated++
+		}
+	}
+	return added, updated, nil
+}
+
+// firstValue возвращает первое значение параметра формы или пустую строку.
+func firstValue(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	return values[0]
 }
 
 func isEmptyRow(cols []string) bool {

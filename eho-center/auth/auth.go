@@ -13,6 +13,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	database "eho-center/database_module"
+	"eho-center/internal/security"
 )
 
 const (
@@ -140,7 +141,7 @@ func Login(w http.ResponseWriter, r *http.Request, username, password string) er
 		Value:    token,
 		Path:     "/",
 		HttpOnly: true, // JS не должен читать токен
-		Secure:   cookieSecure || r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+		Secure:   cookieSecure || security.IsHTTPS(r),
 		SameSite: http.SameSiteLaxMode, // защита от CSRF
 		Expires:  expiresAt,
 		MaxAge:   int(sessionTTL.Seconds()),
@@ -177,7 +178,7 @@ func Logout(w http.ResponseWriter, r *http.Request) error {
 		Path:     "/",
 		HttpOnly: true,
 		MaxAge:   -1,
-		Secure:   cookieSecure || r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+		Secure:   cookieSecure || security.IsHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 	return nil

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	database "eho-center/database_module"
+	"eho-center/internal/security"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -256,4 +257,48 @@ func TestLoginUnknownUserPerformsPasswordHash(t *testing.T) {
 
 	assert.GreaterOrEqual(t, time.Since(start), 5*time.Millisecond,
 		"проверка несуществующего логина должна занимать время bcrypt")
+}
+
+func TestLoginUnknownUserTimingMatchesKnownUser(t *testing.T) {
+	initAuthDB(t)
+	require.NoError(t, CreateUser("known", "correct-password"))
+
+	measure := func(username string) time.Duration {
+		start := time.Now()
+		err := Login(httptest.NewRecorder(), loginRequest(username, "wrong-password"), username, "wrong-password")
+		require.ErrorIs(t, err, ErrInvalidCredentials)
+		return time.Since(start)
+	}
+
+	// Прогрев: первый вызов оплачивает ленивую инициализацию bcrypt и БД.
+	measure("known")
+	measure("nobody")
+
+	known := measure("known")
+	unknown := measure("nobody")
+	require.Positive(t, known)
+
+	// Обе ветки должны выполнить ровно один bcrypt-раунд. Порог с запасом:
+	// тест не измеряет абсолютное время, а ловит пропуск сравнения хеша.
+	assert.GreaterOrEqual(t, unknown, known/3,
+		"время ответа для несуществующего логина не должно быть заметно меньше bcrypt")
+}
+
+func TestLoginCookieSecureBehindTrustedProxy(t *testing.T) {
+	initAuthDB(t)
+	require.NoError(t, CreateUser("alice", "correct-password"))
+
+	security.Configure(false, []string{"203.0.113.10"})
+	t.Cleanup(func() { security.Configure(false, nil) })
+
+	req := loginRequest("alice", "correct-password")
+	req.Header.Set("X-Forwarded-Proto", "https")
+
+	rr := httptest.NewRecorder()
+	require.NoError(t, Login(rr, req, "alice", "correct-password"))
+
+	cookies := rr.Result().Cookies()
+	require.Len(t, cookies, 1)
+	assert.True(t, cookies[0].Secure, "за доверенным proxy cookie должна быть Secure")
+	assert.True(t, cookies[0].HttpOnly)
 }

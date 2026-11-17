@@ -1,0 +1,63 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestProxyList(t *testing.T) {
+	t.Setenv("TRUSTED_PROXIES", " 10.0.0.1, 192.168.0.0/16 ,")
+	proxies, err := proxyList("TRUSTED_PROXIES")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"10.0.0.1", "192.168.0.0/16"}, proxies)
+
+	t.Setenv("TRUSTED_PROXIES", "not-an-ip")
+	_, err = proxyList("TRUSTED_PROXIES")
+	assert.Error(t, err)
+
+	t.Setenv("TRUSTED_PROXIES", "10.0.0.0/33")
+	_, err = proxyList("TRUSTED_PROXIES")
+	assert.Error(t, err)
+
+	t.Setenv("TRUSTED_PROXIES", "")
+	proxies, err = proxyList("TRUSTED_PROXIES")
+	require.NoError(t, err)
+	assert.Empty(t, proxies)
+}
+
+func TestBootstrapPasswordPath(t *testing.T) {
+	t.Setenv("BOOTSTRAP_PASSWORD_FILE", "")
+	assert.Equal(t, BootstrapPasswordFile, BootstrapPasswordPath())
+
+	t.Setenv("BOOTSTRAP_PASSWORD_FILE", "  /tmp/.admin-bootstrap-password  ")
+	assert.Equal(t, "/tmp/.admin-bootstrap-password", BootstrapPasswordPath())
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "bootstrap")
+	require.NoError(t, os.WriteFile(path, []byte("temporary\n"), 0600))
+	t.Setenv("BOOTSTRAP_PASSWORD_FILE", path)
+	require.NoError(t, RemoveBootstrapPassword())
+	_, err := os.Stat(path)
+	assert.True(t, os.IsNotExist(err), "RemoveBootstrapPassword должен удалять файл по переопределённому пути")
+}
+
+func TestHostList(t *testing.T) {
+	t.Setenv("UPLOAD_ALLOWED_HOSTS", " MAX.RU , *.max.ru , *.cdn.example ")
+	hosts, err := hostList("UPLOAD_ALLOWED_HOSTS", "ignored")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"max.ru", "*.max.ru", "*.cdn.example"}, hosts)
+
+	for _, raw := range []string{"*", "max.ru/evil", "https://max.ru", "max.ru:443", "max.ru?x=1", "*.", "*.max..ru", " max.ru, "} {
+		t.Setenv("UPLOAD_ALLOWED_HOSTS", raw)
+		_, err := hostList("UPLOAD_ALLOWED_HOSTS", "ignored")
+		if raw == " max.ru, " {
+			require.NoError(t, err, "trailing comma is not an error")
+			continue
+		}
+		assert.Error(t, err, "expected %q to be rejected", raw)
+	}
+}

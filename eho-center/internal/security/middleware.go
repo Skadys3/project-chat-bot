@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -25,9 +26,133 @@ func bodyLimitExempt(path string) bool {
 	return path == "/api/upload_file" || path == "/api/import/excel"
 }
 
-var cookieSecure bool
+var (
+	cookieSecure   bool
+	trustedProxies proxySet
+)
 
-func Configure(secure bool) { cookieSecure = secure }
+// proxySet — разобранный список доверенных reverse proxy: отдельные IP и
+// подсети.
+type proxySet struct {
+	ips  []net.IP
+	nets []*net.IPNet
+}
+
+// Configure задаёт режим cookie и адреса reverse proxy, которым доверяем
+// заголовок X-Forwarded-Proto. Пустой список означает, что заголовку не
+// верим ни от кого.
+func Configure(secure bool, proxies []string) {
+	cookieSecure = secure
+	trustedProxies = parseProxies(proxies)
+}
+
+func parseProxies(values []string) proxySet {
+	var set proxySet
+	for _, raw := range values {
+		entry := strings.TrimSpace(raw)
+		if entry == "" {
+			continue
+		}
+		if strings.Contains(entry, "/") {
+			if _, network, err := net.ParseCIDR(entry); err == nil {
+				set.nets = append(set.nets, network)
+			}
+			continue
+		}
+		if ip := net.ParseIP(entry); ip != nil {
+			set.ips = append(set.ips, ip)
+		}
+	}
+	return set
+}
+
+func (s proxySet) contains(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	for _, candidate := range s.ips {
+		if candidate.Equal(ip) {
+			return true
+		}
+	}
+	for _, network := range s.nets {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func remoteIP(r *http.Request) net.IP {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	return net.ParseIP(strings.Trim(host, "[]"))
+}
+
+// parseForwardedIP разбирает адрес из X-Forwarded-For: допускаются IPv4,
+// IPv6 и варианты с портом.
+func parseForwardedIP(raw string) net.IP {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return nil
+	}
+	if host, _, err := net.SplitHostPort(value); err == nil {
+		value = host
+	}
+	return net.ParseIP(strings.Trim(value, "[]"))
+}
+
+// ClientIP возвращает IP клиента с учётом доверенных reverse proxy.
+// Заголовку X-Forwarded-For верим только когда непосредственный peer входит
+// в TRUSTED_PROXIES. Цепочку смотрим справа налево и берём первый адрес, не
+// входящий в доверенные: крайний левый адрес контролирует сам клиент.
+func ClientIP(r *http.Request) string {
+	peer := remoteIP(r)
+	peerText := r.RemoteAddr
+	if peer != nil {
+		peerText = peer.String()
+	}
+	if !trustedProxies.contains(peer) {
+		return peerText
+	}
+
+	values := r.Header.Values("X-Forwarded-For")
+	if len(values) == 0 {
+		return peerText
+	}
+	entries := strings.Split(strings.Join(values, ","), ",")
+	for i := len(entries) - 1; i >= 0; i-- {
+		entry := strings.TrimSpace(entries[i])
+		if entry == "" {
+			continue
+		}
+		ip := parseForwardedIP(entry)
+		if ip == nil {
+			// Некорректный элемент цепочки не даёт оснований доверять
+			// адресам левее него.
+			return peerText
+		}
+		if !trustedProxies.contains(ip) {
+			return ip.String()
+		}
+	}
+	return peerText
+}
+
+// IsHTTPS сообщает, что запрос пришёл по HTTPS: напрямую, либо через
+// доверенный reverse proxy с X-Forwarded-Proto: https. Заголовку от
+// недоверенного адреса не верим.
+func IsHTTPS(r *http.Request) bool {
+	if cookieSecure || r.TLS != nil {
+		return true
+	}
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		return false
+	}
+	return trustedProxies.contains(remoteIP(r))
+}
 
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -35,8 +160,9 @@ func Middleware(next http.Handler) http.Handler {
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+		if IsHTTPS(r) {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 		}
 		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/db/") || strings.HasSuffix(r.URL.Path, ".html") || r.URL.Path == "/" || r.URL.Path == "/login" {
@@ -60,7 +186,7 @@ func Middleware(next http.Handler) http.Handler {
 					return
 				}
 				value := hex.EncodeToString(token)
-				http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: value, Path: "/", SameSite: http.SameSiteLaxMode, Secure: cookieSecure || r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https", Expires: time.Now().Add(24 * time.Hour)})
+				http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: value, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: IsHTTPS(r), Expires: time.Now().Add(24 * time.Hour)})
 				cookie = &http.Cookie{Value: value}
 			}
 			w.Header().Set("Content-Type", "application/json; charset=utf-8")

@@ -32,3 +32,27 @@ func TestEmbeddedPagesReferenceExistingAssets(t *testing.T) {
 		}
 	}
 }
+
+// TestPagesDeclareViewport страхует от потери meta viewport: без неё
+// интерфейс на телефоне рендерится в десктопном масштабе.
+func TestPagesDeclareViewport(t *testing.T) {
+	for _, page := range []string{"static/index.html", "static/index1.html"} {
+		data, err := staticFiles.ReadFile(page)
+		require.NoError(t, err)
+		assert.Contains(t, string(data), `name="viewport"`, "%s должен объявлять viewport", page)
+	}
+}
+
+// TestScriptConfirmsSendAndClearsDraftOnLogout проверяет требования к
+// фронтенду, которые легко потерять при рефакторинге script.js.
+func TestScriptConfirmsSendAndClearsDraftOnLogout(t *testing.T) {
+	data, err := staticFiles.ReadFile("static/script.js")
+	require.NoError(t, err)
+	script := string(data)
+
+	assert.Contains(t, script, "чатов? «", "перед отправкой должно быть подтверждение с числом чатов и началом текста")
+	assert.Contains(t, script, "Вложений: ${uploadedFiles.length}", "в подтверждении должно быть число вложений")
+	assert.Contains(t, script, "localStorage.removeItem('draftText')", "черновик должен удаляться при выходе")
+	assert.Contains(t, script, "localStorage.removeItem('uploadedFiles')", "список файлов должен удаляться при выходе")
+	assert.Contains(t, script, "sendButton.disabled = true", "кнопка отправки должна блокироваться на время запроса")
+}

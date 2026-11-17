@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 )
 
 // RequireAuth — обёртка для хендлеров, требующих авторизации.
@@ -57,19 +58,5 @@ func UserFromContext(ctx context.Context) (*User, bool) {
 
 // wantsHTML — эвристика: браузер шлёт Accept: text/html.
 func wantsHTML(r *http.Request) bool {
-	return r.Header.Get("Accept") != "" &&
-		contains(r.Header.Get("Accept"), "text/html")
-}
-
-func contains(s, sub string) bool {
-	return len(s) >= len(sub) && (s == sub || indexOf(s, sub) >= 0)
-}
-
-func indexOf(s, sub string) int {
-	for i := 0; i+len(sub) <= len(s); i++ {
-		if s[i:i+len(sub)] == sub {
-			return i
-		}
-	}
-	return -1
+	return strings.Contains(r.Header.Get("Accept"), "text/html")
 }

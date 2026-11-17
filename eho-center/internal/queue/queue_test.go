@@ -5,6 +5,7 @@ package queue
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -237,4 +238,56 @@ func TestManagerRecoversStuckBroadcast(t *testing.T) {
 	broadcast := waitForBroadcast(t, id, "completed")
 	assert.Equal(t, 1, broadcast.Sent)
 	assert.Equal(t, 0, broadcast.Failed)
+}
+
+func TestUpdateTargetRetriesOnce(t *testing.T) {
+	calls := 0
+	updateTarget(func() error {
+		calls++
+		if calls == 1 {
+			return errors.New("injected failure")
+		}
+		return nil
+	})
+	assert.Equal(t, 2, calls, "после ошибки запись статуса повторяется один раз")
+}
+
+func TestUpdateTargetStopsAfterSecondFailure(t *testing.T) {
+	calls := 0
+	updateTarget(func() error {
+		calls++
+		return errors.New("injected failure")
+	})
+	assert.Equal(t, 2, calls, "вторая ошибка логируется, но новых попыток нет")
+}
+
+func TestBroadcastRetriesTargetStatusUpdate(t *testing.T) {
+	manager := setupQueueTest(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid-retry"}}}`))
+	})
+
+	db := database.GetDB()
+	// Маркер и триггер роняют ровно одну запись терминального статуса.
+	// MarkBroadcastTargetSending ставит 'sending' и под условие не попадает.
+	_, err := db.Exec(`CREATE TABLE fail_marker(id INTEGER)`)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO fail_marker(id) VALUES(1)`)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TRIGGER fail_once BEFORE UPDATE OF status ON broadcast_targets
+		WHEN NEW.status IN ('sent', 'error') AND (SELECT COUNT(*) FROM fail_marker) > 0
+		BEGIN
+			DELETE FROM fail_marker;
+			SELECT RAISE(FAIL, 'injected update failure');
+		END`)
+	require.NoError(t, err)
+
+	id, err := manager.Create(1, "send", Message{Text: "hello", ChatIDs: []string{"chat-a"}}, 0)
+	require.NoError(t, err)
+
+	broadcast := waitForBroadcast(t, id, "completed")
+	assert.Equal(t, 1, broadcast.Sent)
+
+	var marker int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM fail_marker`).Scan(&marker))
+	assert.Zero(t, marker, "сбой записи должен был случиться, а повтор — восстановить статус")
 }
