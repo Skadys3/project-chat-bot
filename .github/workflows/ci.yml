@@ -29,10 +29,10 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: ${{ matrix.module }}/go.mod
           cache: true
@@ -76,16 +76,36 @@ jobs:
         env:
           CGO_ENABLED: "0"
 
-      - name: Coverage gate
+      # «Трещотка» по пакетам: пороги чуть ниже фактических значений,
+      # eho-center-legacy в гейт не входит. Пакетные прогоны используют
+      # кеш предыдущего шага, поэтому стоят недорого.
+      - name: Coverage ratchet
         if: matrix.module == 'eho-center'
+        env:
+          CGO_ENABLED: "1"
         run: |
+          set -euo pipefail
+          echo "### Покрытие eho-center (трещотка)" >> "$GITHUB_STEP_SUMMARY"
+          check() {
+            pkg="$1"
+            min="$2"
+            out="cover-${pkg//\//_}.out"
+            go test -covermode=atomic -coverprofile="$out" "./$pkg/..."
+            total="$(go tool cover -func="$out" | awk '/^total:/ {gsub(/%/,"",$3); print $3}')"
+            echo "$pkg: ${total}% (минимум ${min}%)"
+            echo "- \`$pkg\`: **${total}%** (минимум ${min}%)" >> "$GITHUB_STEP_SUMMARY"
+            if awk "BEGIN { exit !(${total} < ${min}) }"; then
+              echo "::error::Покрытие $pkg ${total}% ниже порога ${min}%"
+              exit 1
+            fi
+          }
+          check handlers 47
+          check scheduler 44
+          check internal/maxapi 76
+          check database_module 45
+
           total="$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/,"",$3); print $3}')"
-          echo "Total coverage: ${total}%"
-          {
-            echo "### Покрытие eho-center"
-            echo ""
-            echo "Итог: **${total}%** (порог 35%)"
-          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Итог по модулю: **${total}%** (минимум 35%)" >> "$GITHUB_STEP_SUMMARY"
           if awk "BEGIN { exit !(${total} < 35) }"; then
             echo "::error::Покрытие ${total}% ниже порога 35%"
             exit 1
@@ -93,18 +113,60 @@ jobs:
 
       - name: Upload coverage
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-${{ matrix.module }}
           path: ${{ matrix.module }}/coverage.out
           if-no-files-found: ignore
 
       - name: golangci-lint
-        uses: golangci/golangci-lint-action@v8
+        uses: golangci/golangci-lint-action@4afd733a84b1f43292c63897423277bb7f4313a9 # v8
         with:
           version: v2.15.0
           working-directory: ${{ matrix.module }}
           args: --config=../.golangci.yml
+
+  govulncheck:
+    name: govulncheck (${{ matrix.module }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        module: ["eho-center", "eho-center-legacy"]
+    defaults:
+      run:
+        working-directory: ${{ matrix.module }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: ${{ matrix.module }}/go.mod
+          cache: true
+          cache-dependency-path: ${{ matrix.module }}/go.sum
+
+      - name: Install C compiler for SQLCipher
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc libc6-dev
+
+      - name: Install govulncheck
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
+
+      - name: Run govulncheck
+        run: |
+          bin="$(go env GOPATH)/bin/govulncheck"
+          if "$bin" ./...; then
+            exit 0
+          fi
+          if [ "${{ matrix.module }}" = "eho-center-legacy" ]; then
+            echo "::warning::govulncheck сообщает об уязвимостях в eho-center-legacy; модуль заморожен, CI не блокируется"
+            exit 0
+          fi
+          exit 1
 
   docker:
     name: Docker image
@@ -112,7 +174,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Build eho-center image
         run: docker build --build-arg VERSION="${GITHUB_SHA:0:12}" -t eho-center:ci eho-center
@@ -149,10 +211,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
 
@@ -166,3 +228,6 @@ jobs:
 
       - name: XSS escaping and innerHTML interpolation
         run: node scripts/check-static.mjs eho-center/static/script.js eho-center-legacy/static/script.js
+
+      - name: Backup .env parser test
+        run: bash scripts/backup_env_test.sh

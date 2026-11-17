@@ -3,6 +3,7 @@
 
 <head>
     <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>ЭХО Центра</title>
     <link rel="stylesheet" href="/static/style.css">
     <script src="/static/vendor/purify.min.js"></script>
@@ -14,51 +15,55 @@
     <div class="app show" id="appContainer">
         <header class="header">
             <span class="header-icon"></span>
-            <h1 title="42">ЭХО Центра</h1>
+            <h1>ЭХО Центра</h1>
             <div class="header-controls">
                 <span class="user-badge" id="userBadge">Разработано Центральным РЖА</span>
 
-                <button class="settings-btn" id="settingsBtn" title="Открыть настройки">
-                    <svg class="icon">
+                <button class="settings-btn" id="settingsBtn" title="Открыть настройки" aria-label="Настройки">
+                    <svg class="icon" aria-hidden="true">
                         <use href="/static/sprite.svg#icon-settings"></use>
                     </svg>
                 </button>
 
-                <span class="header-sub">v42.0</span>
             </div>
         </header>
 
         <!-- Навигация -->
-        <nav class="tabs" id="tabNav">
-            <button class="tab-btn active" data-tab="send" title="Перейти к созданию нового сообщения">
-                <svg class="icon">
+        <nav class="tabs" id="tabNav" role="tablist" aria-label="Разделы">
+            <button class="tab-btn active" id="tabBtn-send" data-tab="send" role="tab"
+                aria-selected="true" aria-controls="tab-send" title="Перейти к созданию нового сообщения">
+                <svg class="icon" aria-hidden="true">
                     <use href="/static/sprite.svg#icon-send"></use>
                 </svg> Отправка
             </button>
-            <button class="tab-btn" data-tab="messages" title="Посмотреть историю отправленных сообщений">
-                <svg class="icon">
+            <button class="tab-btn" id="tabBtn-messages" data-tab="messages" role="tab"
+                aria-selected="false" aria-controls="tab-messages" title="Посмотреть историю отправленных сообщений">
+                <svg class="icon" aria-hidden="true">
                     <use href="/static/sprite.svg#icon-history"></use>
                 </svg> История
             </button>
-            <button class="tab-btn" data-tab="editor" title="Добавить новые чаты или изменить данные">
-                <svg class="icon">
+            <button class="tab-btn" id="tabBtn-editor" data-tab="editor" role="tab"
+                aria-selected="false" aria-controls="tab-editor" title="Добавить новые чаты или изменить данные">
+                <svg class="icon" aria-hidden="true">
                     <use href="/static/sprite.svg#icon-edit"></use>
                 </svg> Редактор
             </button>
-            <button class="tab-btn" data-tab="scheduled" title="Посмотреть статус отложенных сообщений">
-                <svg class="icon">
+            <button class="tab-btn" id="tabBtn-scheduled" data-tab="scheduled" role="tab"
+                aria-selected="false" aria-controls="tab-scheduled" title="Посмотреть статус отложенных сообщений">
+                <svg class="icon" aria-hidden="true">
                     <use href="/static/sprite.svg#icon-clock"></use>
                 </svg> Запланированные
             </button>
-            <button class="tab-btn" data-tab="instruction" title="Открыть подробную инструкцию">
-                <svg class="icon">
+            <button class="tab-btn" id="tabBtn-instruction" data-tab="instruction" role="tab"
+                aria-selected="false" aria-controls="tab-instruction" title="Открыть подробную инструкцию">
+                <svg class="icon" aria-hidden="true">
                     <use href="/static/sprite.svg#icon-book"></use>
                 </svg> Инструкция
             </button>
         </nav>
 
         <!-- ===== ВКЛАДКА: ОТПРАВКА ===== -->
-        <div class="tab-content active" id="tab-send">
+        <div class="tab-content active" id="tab-send" role="tabpanel" aria-labelledby="tabBtn-send">
             <section class="card" title="Здесь вы вводите сам текст сообщения и прикрепляете файлы.">
                 <div class="card-title">Сообщение</div>
                 <label style="font-weight:500; font-size:14px; display:block; margin-bottom:4px;">Текст</label>
@@ -86,9 +91,9 @@
                 </div>
                 <input type="file" id="fileInput" style="display: none;" multiple />
 
-                <div class="progress" id="uploadProgress">
+                <div class="progress" id="uploadProgress" role="status" aria-live="polite">
                     <span>⏳ Загружено <span id="uploadedCount">0</span> из <span id="totalCount">0</span></span>
-                    <div class="bar" id="uploadBar" style="width:0%"></div>
+                    <div class="bar" id="uploadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="width:0%"></div>
                 </div>
 
                 <div class="files-info" id="filesInfo">
@@ -107,9 +112,9 @@
                 </div>
 
                 <div class="add-chat-form">
-                    <input type="text" id="searchChatAddress" style="flex:5;" placeholder="Адресс">
+                    <input type="text" id="searchChatAddress" style="flex:5;" placeholder="Адрес">
                     <input type="text" id="searchChatUk" style="flex:5;" placeholder="УК">
-                    <button class="btn btn-icon" id="searchChatBtn" title="Поиск">
+                    <button class="btn btn-icon" id="searchChatBtn" title="Поиск" aria-label="Поиск чатов">
                         <svg class="icon">
                             <use href="/static/sprite.svg#icon-search"></use>
                         </svg>
@@ -148,13 +153,14 @@
 
                 <div id="timeEstimate" class="time-estimate" style="display:none;"></div>
 
-                <div id="progressIndicator" class="progress-indicator">
+                <div id="progressIndicator" class="progress-indicator" role="status" aria-live="polite">
                     <div class="progress-text">
                         <span id="progressLabel">Отправка...</span>
                         <span id="progressPercent">0%</span>
                     </div>
                     <div class="progress-bar">
-                        <div class="progress-fill" id="progressFill" style="width:0%;"></div>
+                        <div class="progress-fill" id="progressFill" role="progressbar" aria-valuemin="0"
+                            aria-valuemax="100" aria-valuenow="0" style="width:0%;"></div>
                     </div>
                 </div>
 
@@ -167,7 +173,7 @@
         </div>
 
         <!-- ===== ВКЛАДКА: СООБЩЕНИЯ ===== -->
-        <div class="tab-content" id="tab-messages">
+        <div class="tab-content" id="tab-messages" role="tabpanel" aria-labelledby="tabBtn-messages">
             <section class="card" title="Список всех ранее отправленных сообщений.">
                 <div class="card-title">История рассылок</div>
 
@@ -203,9 +209,10 @@
                     </div>
                     <input type="file" id="editFileInput" multiple style="display:none;" />
                 </div>
-                <div class="progress" id="editUploadProgress">
+                <div class="progress" id="editUploadProgress" role="status" aria-live="polite">
                     <span>⏳ Загружено <span id="editUploadedCount">0</span> из <span id="editTotalCount">0</span></span>
-                    <div class="bar" id="editUploadBar" style="width:0%"></div>
+                    <div class="bar" id="editUploadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+                        aria-valuenow="0" style="width:0%"></div>
                 </div>
                 <div class="files-info" id="editFilesInfo">
                     <strong>Файлы для редактирования</strong>
@@ -222,12 +229,12 @@
         </div>
 
         <!-- ===== ВКЛАДКА: РЕДАКТОР ===== -->
-        <div class="tab-content" id="tab-editor">
+        <div class="tab-content" id="tab-editor" role="tabpanel" aria-labelledby="tabBtn-editor">
             <section class="card" title="Внесите ID чата и адрес, чтобы добавить новый чат.">
                 <div class="card-title">Добавить чат</div>
 
                 <div class="add-chat-form">
-                    <input type="text" id="newChatAddress" style="flex:1;" placeholder="Адресс дома">
+                    <input type="text" id="newChatAddress" style="flex:1;" placeholder="Адрес дома">
                 </div>
                 <div class="add-chat-form">
                     <input type="text" id="newChatUk" style="flex:1;" placeholder="УК">
@@ -256,10 +263,11 @@
                     </div>
                     <input type="file" id="ImportFileInput" multiple style="display:none;" />
                 </div>
-                <div class="progress" id="ImportUploadProgress">
+                <div class="progress" id="ImportUploadProgress" role="status" aria-live="polite">
                     <span>⏳ Загружено <span id="ImportUploadedCount">0</span> из <span
                             id="ImportTotalCount">0</span></span>
-                    <div class="bar" id="ImportUploadBar" style="width:0%"></div>
+                    <div class="bar" id="ImportUploadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+                        aria-valuenow="0" style="width:0%"></div>
                 </div>
 
                 <button class="btn btn-primary" id="exportBdBtn">Экспорт в xlsx</button>
@@ -271,9 +279,9 @@
                 <div class="card-title">Список чатов</div>
 
                 <div class="add-chat-form">
-                    <input type="text" id="editSearchChatAddress" style="flex:5;" placeholder="Адресс">
+                    <input type="text" id="editSearchChatAddress" style="flex:5;" placeholder="Адрес">
                     <input type="text" id="editSearchChatUk" style="flex:5;" placeholder="УК">
-                    <button class="btn btn-icon" id="editSearchChatBtn" title="Поиск">
+                    <button class="btn btn-icon" id="editSearchChatBtn" title="Поиск" aria-label="Поиск чатов для редактирования">
                         <svg class="icon">
                             <use href="/static/sprite.svg#icon-search"></use>
                         </svg>
@@ -302,7 +310,7 @@
                 <div class="card-title">Редактировать информацию о чате</div>
 
                 <div class="add-chat-form">
-                    <input type="text" id="editChatAddress" style="flex:1;" placeholder="Адресс дома">
+                    <input type="text" id="editChatAddress" style="flex:1;" placeholder="Адрес дома">
                 </div>
                 <div class="add-chat-form">
                     <input type="text" id="editChatUk" style="flex:1;" placeholder="УК">
@@ -322,11 +330,11 @@
         </div>
 
         <!-- ===== ВКЛАДКА: ЗАПЛАНИРОВАННЫЕ ===== -->
-        <div class="tab-content" id="tab-scheduled">
+        <div class="tab-content" id="tab-scheduled" role="tabpanel" aria-labelledby="tabBtn-scheduled">
             <section class="card" title="Список отложенных сообщений.">
                 <div class="card-title">
                     Запланированные задачи
-                    <button class="btn btn-icon" id="refreshScheduledBtn" title="Обновить" style="margin-left:auto;">
+                    <button class="btn btn-icon" id="refreshScheduledBtn" title="Обновить" aria-label="Обновить список" style="margin-left:auto;">
                         <svg class="icon">
                             <use href="/static/sprite.svg#icon-refresh"></use>
                         </svg>
@@ -340,7 +348,7 @@
         </div>
 
         <!-- ===== ВКЛАДКА: ИНСТРУКЦИЯ ===== -->
-        <div class="tab-content" id="tab-instruction">
+        <div class="tab-content" id="tab-instruction" role="tabpanel" aria-labelledby="tabBtn-instruction">
             <section class="card" title="Подробное руководство по работе с сайтом.">
                 <div class="card-title">
                     <svg class="icon">
@@ -402,13 +410,15 @@
             </section>
         </div>
 
-        <div class="toast-container" id="toastContainer"></div>
+        <div class="toast-container" id="toastContainer" aria-live="polite" aria-atomic="true"></div>
 
         <!-- ===== ПРЕДПРОСМОТР В СТИЛЕ MAX ===== -->
-        <div class="modal-overlay" id="previewModal">
+        <div class="modal-overlay" id="previewModal" role="dialog" aria-modal="true"
+            aria-labelledby="previewModalTitle">
             <div class="modal-box max-preview-box">
-                <button class="modal-close" id="closePreviewBtn" title="Закрыть предпросмотр">&times;</button>
-                <div class="modal-title" style="margin-bottom: 0;">Предпросмотр сообщения</div>
+                <button class="modal-close" id="closePreviewBtn" title="Закрыть предпросмотр"
+                    aria-label="Закрыть предпросмотр">&times;</button>
+                <div class="modal-title" id="previewModalTitle" style="margin-bottom: 0;">Предпросмотр сообщения</div>
                 <div class="max-chat-bg">
                     <div class="max-message-row">
                         <div class="max-avatar">Э</div>
@@ -426,18 +436,20 @@
         </div>
 
         <!-- ===== ОКНО НАСТРОЕК ===== -->
-        <div class="modal-overlay" id="settingsModal">
+        <div class="modal-overlay" id="settingsModal" role="dialog" aria-modal="true"
+            aria-labelledby="settingsModalTitle">
             <div class="modal-box" style="max-width: 450px;">
-                <button class="modal-close" id="closeSettingsBtn" title="Закрыть настройки">&times;</button>
-                <div class="modal-title">
-                    <svg class="icon">
+                <button class="modal-close" id="closeSettingsBtn" title="Закрыть настройки"
+                    aria-label="Закрыть настройки">&times;</button>
+                <div class="modal-title" id="settingsModalTitle">
+                    <svg class="icon" aria-hidden="true">
                         <use href="/static/sprite.svg#icon-settings"></use>
                     </svg> Настройки
                 </div>
 
-                <div class="settings-tabs">
-                    <button class="settings-tab active" data-stab="general">Основные</button>
-                    <button class="settings-tab" data-stab="security">Безопасность</button>
+                <div class="settings-tabs" role="tablist" aria-label="Настройки">
+                    <button class="settings-tab active" data-stab="general" role="tab" aria-selected="true">Основные</button>
+                    <button class="settings-tab" data-stab="security" role="tab" aria-selected="false">Безопасность</button>
                 </div>
 
                 <!-- Вкладка: Основные -->
@@ -533,9 +545,10 @@
         </div>
 
         <!-- ===== ОКНО ПОДТВЕРЖДЕНИЯ ===== -->
-        <div class="modal-overlay" id="confirmModal">
+        <div class="modal-overlay" id="confirmModal" role="dialog" aria-modal="true"
+            aria-labelledby="confirmModalTitle">
             <div class="modal-box" style="max-width: 400px; text-align: center; padding: 30px 24px;">
-                <div class="modal-title" style="margin-bottom: 12px; font-size: 20px;">Подтверждение</div>
+                <div class="modal-title" id="confirmModalTitle" style="margin-bottom: 12px; font-size: 20px;">Подтверждение</div>
                 <div id="confirmMessage"
                     style="color: var(--text-secondary); margin-bottom: 24px; line-height: 1.5; font-size: 15px;">
                     Вы уверены, что хотите это сделать?
@@ -550,10 +563,11 @@
         </div>
 
         <!-- ==================== ПЛАВАЮЩИЙ ПРОГРЕСС ОПЕРАЦИИ ==================== -->
-        <div id="progress-box" class="progress-box">
+        <div id="progress-box" class="progress-box" role="status" aria-live="polite" aria-atomic="true">
             <div id="progress-message" class="progress-message">Ожидание...</div>
             <div class="progress-track">
-                <div id="progress-bar" class="progress-track-bar"></div>
+                <div id="progress-bar" class="progress-track-bar" role="progressbar" aria-valuemin="0"
+                    aria-valuemax="100" aria-valuenow="0"></div>
             </div>
             <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:8px;">
                 <div id="progress-counter" class="progress-counter">0 / 0</div>

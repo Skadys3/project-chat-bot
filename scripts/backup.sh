@@ -10,20 +10,33 @@
 #   scripts/backup.sh
 #   scripts/backup.sh --verify backups/eho-20260101T030405Z.db
 #
-# Environment (usually read from the repository root .env):
+# Environment (usually read from the repository root .env without executing it):
 #   DB_PATH                 default db/eho.db
 #   DB_PASSWORD             required
 #   BACKUP_DIR              default <repo>/backups
 #   BACKUP_RETENTION_DAYS   default 14 (0 disables pruning)
 #   APP_DIR                 directory used to resolve a relative DB_PATH
 #   ENV_FILE                default <repo>/.env
+#   BOOTSTRAP_PASSWORD_FILE optional override used by the application, not here
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT_DIR/.env}"
+
+# .env читается как данные, а не исполняется: значения с "$(...)",
+# обратными кавычками и кавычками не ломают скрипт. Переменные окружения
+# имеют приоритет над файлом.
+# shellcheck source=lib/env.sh
+. "$SCRIPT_DIR/lib/env.sh"
+
+DB_PASSWORD="${DB_PASSWORD:-$(read_env_value DB_PASSWORD "$ENV_FILE")}"
+DB_PATH="${DB_PATH:-$(read_env_value DB_PATH "$ENV_FILE")}"
+BACKUP_DIR="${BACKUP_DIR:-$(read_env_value BACKUP_DIR "$ENV_FILE")}"
 BACKUP_DIR="${BACKUP_DIR:-$ROOT_DIR/backups}"
+BACKUP_RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-$(read_env_value BACKUP_RETENTION_DAYS "$ENV_FILE")}"
 BACKUP_RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-14}"
+APP_DIR="${APP_DIR:-$(read_env_value APP_DIR "$ENV_FILE")}"
 APP_DIR="${APP_DIR:-$ROOT_DIR}"
 
 usage() {
@@ -60,13 +73,6 @@ case "${1:-}" in
         exit 2
         ;;
 esac
-
-if [[ -f "$ENV_FILE" ]]; then
-    set -a
-    # shellcheck disable=SC1090
-    . "$ENV_FILE"
-    set +a
-fi
 
 DB_PASSWORD="${DB_PASSWORD:-}"
 DB_PATH="${DB_PATH:-db/eho.db}"

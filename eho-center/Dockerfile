@@ -33,8 +33,10 @@ COPY --from=builder --chown=app:app /out/eho-center /app/eho-center
 
 USER app
 
+# UploadFile создаёт временные файлы через os.CreateTemp("") → TMPDIR=/tmp.
 ENV LISTEN_ADDR=0.0.0.0:3000 \
     DB_PATH=/app/db/eho.db \
+    TMPDIR=/tmp \
     TZ=UTC
 
 EXPOSE 3000

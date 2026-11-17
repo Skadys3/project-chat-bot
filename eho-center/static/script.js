@@ -148,10 +148,17 @@ const tabContents = {
 const savedTab = localStorage.getItem('activeTab') || 'send';
 
 function activateTab(tabId) {
-    Object.values(tabContents).forEach(el => { if (el) el.classList.remove('active'); });
-    const target = tabContents[tabId];
-    if (target) target.classList.add('active');
-    tabBtns.forEach(btn => { btn.classList.toggle('active', btn.dataset.tab === tabId); });
+    Object.entries(tabContents).forEach(([id, el]) => {
+        if (!el) return;
+        const active = id === tabId;
+        el.classList.toggle('active', active);
+        el.setAttribute('aria-hidden', active ? 'false' : 'true');
+    });
+    tabBtns.forEach(btn => {
+        const active = btn.dataset.tab === tabId;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+    });
     localStorage.setItem('activeTab', tabId);
 }
 
@@ -195,7 +202,9 @@ setupDropZone('dropZoneImport', 'ImportFileInput');
 function showStatus(message, type = 'info', duration = 4000) {
     const toastEl = document.createElement('div');
     toastEl.className = `toast ${type}`;
-    toastEl.innerHTML = `<span>${escapeHtml(message)}</span><button class="toast-close">&times;</button>`;
+    toastEl.setAttribute('role', 'status');
+    toastEl.setAttribute('aria-live', 'polite');
+    toastEl.innerHTML = `<span>${escapeHtml(message)}</span><button class="toast-close" aria-label="Закрыть уведомление">&times;</button>`;
     if (!toastContainer) return;
     toastContainer.appendChild(toastEl);
     toastEl.querySelector('.toast-close').addEventListener('click', () => {
@@ -208,6 +217,26 @@ function showStatus(message, type = 'info', duration = 4000) {
             setTimeout(() => toastEl.remove(), 300);
         }
     }, duration);
+}
+
+/* Модальные окна: фокус внутрь при открытии и возврат при закрытии. */
+const modalFocusReturn = new Map();
+function openModal(modal) {
+    if (!modal) return;
+    modalFocusReturn.set(modal, document.activeElement);
+    modal.classList.add('show');
+    const box = modal.querySelector('.modal-box');
+    if (box) {
+        box.setAttribute('tabindex', '-1');
+        box.focus();
+    }
+}
+function closeModal(modal) {
+    if (!modal) return;
+    modal.classList.remove('show');
+    const previous = modalFocusReturn.get(modal);
+    modalFocusReturn.delete(modal);
+    if (previous && previous.isConnected && typeof previous.focus === 'function') previous.focus();
 }
 
 function translitText(text) {
@@ -667,10 +696,10 @@ async function uploadFile() {
         const allBytesSent = files.every((f, idx) => perFileLoaded[idx] >= f.size);
 
         if (allBytesSent && totalBytes > 0) {
-            uploadBar.style.width = '100%'; uploadBar.classList.add('pulse');
+            uploadBar.style.width = '100%'; uploadBar.setAttribute('aria-valuenow', '100'); uploadBar.classList.add('pulse');
             uploadedCountSpan.textContent = '—'; totalCountSpan.textContent = 'Обработка на сервере…';
         } else {
-            uploadBar.style.width = percent + '%'; uploadBar.classList.remove('pulse');
+            uploadBar.style.width = percent + '%'; uploadBar.setAttribute('aria-valuenow', String(percent)); uploadBar.classList.remove('pulse');
             uploadedCountSpan.textContent = (loadedBytes / 1024 / 1024).toFixed(1);
             totalCountSpan.textContent = (totalBytes / 1024 / 1024).toFixed(1) + ' МБ';
         }
@@ -705,7 +734,7 @@ async function uploadFile() {
     sendButton.disabled = false;
     document.getElementById('dropZoneSend').classList.remove('disabled');
     uploadProgress.style.display = 'none';
-    uploadBar.classList.remove('pulse'); uploadBar.style.width = '0%';
+    uploadBar.classList.remove('pulse'); uploadBar.style.width = '0%'; uploadBar.setAttribute('aria-valuenow', '0');
 
     if (newFiles.length > 0) showStatus(`✅ Загружено файлов: ${newFiles.length}`, 'success');
     else showStatus('❌ Ни один файл не загружен', 'error');
@@ -732,10 +761,10 @@ async function uploadEditFile() {
         const allBytesSent = files.every((f, idx) => perFileLoaded[idx] >= f.size);
 
         if (allBytesSent && totalBytes > 0) {
-            editUploadBar.style.width = '100%'; editUploadBar.classList.add('pulse');
+            editUploadBar.style.width = '100%'; editUploadBar.setAttribute('aria-valuenow', '100'); editUploadBar.classList.add('pulse');
             editUploadedCount.textContent = '—'; editTotalCount.textContent = 'Обработка…';
         } else {
-            editUploadBar.style.width = percent + '%'; editUploadBar.classList.remove('pulse');
+            editUploadBar.style.width = percent + '%'; editUploadBar.setAttribute('aria-valuenow', String(percent)); editUploadBar.classList.remove('pulse');
             editUploadedCount.textContent = (loadedBytes / 1024 / 1024).toFixed(1);
             editTotalCount.textContent = (totalBytes / 1024 / 1024).toFixed(1) + ' МБ';
         }
@@ -767,7 +796,7 @@ async function uploadEditFile() {
     editSendButton.disabled = false;
     document.getElementById('dropZoneEdit').classList.remove('disabled');
     editUploadProgress.style.display = 'none';
-    editUploadBar.classList.remove('pulse'); editUploadBar.style.width = '0%';
+    editUploadBar.classList.remove('pulse'); editUploadBar.style.width = '0%'; editUploadBar.setAttribute('aria-valuenow', '0');
 
     if (newFiles.length > 0) showStatus(`✅ Загружено файлов: ${newFiles.length}`, 'success');
 }
@@ -780,17 +809,29 @@ async function importExcelFile() {
     ImportUploadProgress.style.display = 'block';
     ImportTotalCount.textContent = files.length; ImportUploadedCount.textContent = '0';
 
-    const formData = new FormData(); formData.append('file', files[0]);
+    const file = files[0];
     try {
-        const response = await fetch('/api/import/excel', { method: 'POST', body: formData });
-        if ((response.headers.get('Content-Type') || '').includes('application/json')) {
-            const data = await response.json();
-            if (!response.ok || data.success === false) showStatus(`❌ ${data}`, 'error');
-            else showStatus(`✅ Импортированно строк: ${data.rows}`, 'success');
+        // Сначала предпросмотр: сервер считает added/updated, но не пишет.
+        const previewForm = new FormData(); previewForm.append('file', file); previewForm.append('confirm', 'false');
+        const previewResp = await fetch('/api/import/excel', { method: 'POST', body: previewForm });
+        const preview = await previewResp.json().catch(() => ({}));
+        if (!previewResp.ok || preview.success === false) {
+            showStatus(`❌ ${preview.error || 'Ошибка чтения файла'}`, 'error');
+        } else {
+            showConfirm(`Импортировать ${preview.rows} строк: добавить ${preview.added}, обновить ${preview.updated}?`, async () => {
+                // Подтверждение: повторяем тот же файл с confirm=true.
+                const applyForm = new FormData(); applyForm.append('file', file); applyForm.append('confirm', 'true');
+                try {
+                    const resp = await fetch('/api/import/excel', { method: 'POST', body: applyForm });
+                    const data = await resp.json().catch(() => ({}));
+                    if (!resp.ok || data.success === false) showStatus(`❌ ${data.error || 'Ошибка импорта'}`, 'error');
+                    else showStatus(`✅ Импортировано строк: ${data.rows} (добавлено ${data.added}, обновлено ${data.updated})`, 'success');
+                } catch (err) { showStatus('❌ Нет соединения с сервером', 'error'); }
+            });
         }
-    } catch (err) { console.error(err); }
+    } catch (err) { console.error(err); showStatus('❌ Нет соединения с сервером', 'error'); }
 
-    ImportUploadedCount.textContent = '1'; document.getElementById('ImportUploadBar').style.width = '100%';
+    ImportUploadedCount.textContent = '1'; const importBar = document.getElementById('ImportUploadBar'); importBar.style.width = '100%'; importBar.setAttribute('aria-valuenow', '100');
     exportBdBtn.disabled = false; dropZoneImport.classList.remove('disabled'); ImportUploadProgress.style.display = 'none';
 }
 
@@ -815,8 +856,8 @@ async function sendMessage(chatId, text, names, sizes, type, hashes) {
     sendButton.disabled = false; selectAllBtn.disabled = false;
 }
 
-async function editMessage(message, names, sizes, type, unic_id, file_unic_id) {
-    const data = { unic_id, text: message, names, sizes, types: type, file_unic_id };
+async function editMessage(message, names, sizes, type, unic_id, file_unic_id, hashes) {
+    const data = { unic_id, text: message, names, sizes, types: type, file_unic_id, hashes: hashes || [] };
     editSendButton.disabled = true;
     try {
         const result = await runTask('/api/edit-message', data);
@@ -920,15 +961,17 @@ function showPreview(message_text, message_files) {
     } else if (files.length === 0) {
         previewTextEl.innerHTML = '(пустое сообщение)';
     }
-    previewModal.classList.add('show');
+    openModal(previewModal);
 }
 
-function closePreview() { previewModal.classList.remove('show'); }
+function closePreview() { closeModal(previewModal); }
 
 /* ============================================================
    11. АВТАРИЗАЦИЯ
    ============================================================ */
 async function logout() {
+    // Черновик и список файлов не должны переживать выход из аккаунта.
+    try { localStorage.removeItem('draftText'); localStorage.removeItem('uploadedFiles'); } catch (e) { }
     try {
         const resp = await fetch('/api/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
         if (!resp.ok) { const data = await resp.json().catch(() => ({})); throw new Error(data.error || ('HTTP ' + resp.status)); }
@@ -973,6 +1016,7 @@ function updateProgress(ev) {
     counter.textContent = `${ev.current || 0} / ${ev.total || 0}`;
     const percent = ev.total > 0 ? (ev.current / ev.total) * 100 : 0;
     bar.style.width = percent + '%';
+    bar.setAttribute('aria-valuenow', String(Math.round(percent)));
     bar.style.background = ev.type === 'error' ? '#e53935' : '#4CAF50';
     renderProgressActions(ev);
 }
@@ -1190,11 +1234,11 @@ let confirmCallback = null;
 function showConfirm(text, callback) {
     confirmMessage.textContent = text;
     confirmCallback = callback;
-    confirmModal.classList.add('show');
+    openModal(confirmModal);
 }
-confirmYesBtn.addEventListener('click', () => { confirmModal.classList.remove('show'); if (confirmCallback) { confirmCallback(); confirmCallback = null; } });
-confirmNoBtn.addEventListener('click', () => { confirmModal.classList.remove('show'); confirmCallback = null; });
-confirmModal.addEventListener('click', (e) => { if (e.target === confirmModal) { confirmModal.classList.remove('show'); confirmCallback = null; } });
+confirmYesBtn.addEventListener('click', () => { closeModal(confirmModal); if (confirmCallback) { confirmCallback(); confirmCallback = null; } });
+confirmNoBtn.addEventListener('click', () => { closeModal(confirmModal); confirmCallback = null; });
+confirmModal.addEventListener('click', (e) => { if (e.target === confirmModal) { closeModal(confirmModal); confirmCallback = null; } });
 
 /* ============================================================
    15. НАСТРОЙКИ И БЕЗОПАСНОСТЬ
@@ -1203,12 +1247,12 @@ confirmModal.addEventListener('click', (e) => { if (e.target === confirmModal) {
 settingsBtn.addEventListener('click', () => {
     let savedDelay = parseInt(localStorage.getItem('defaultDelay')) || 1000;
     settingsDefaultDelay.value = savedDelay;
-    settingsModal.classList.add('show');
+    openModal(settingsModal);
 });
 
 // Закрытие окна настроек
-closeSettingsBtn.addEventListener('click', () => { settingsModal.classList.remove('show'); });
-settingsModal.addEventListener('click', (e) => { if (e.target === settingsModal) settingsModal.classList.remove('show'); });
+closeSettingsBtn.addEventListener('click', () => { closeModal(settingsModal); });
+settingsModal.addEventListener('click', (e) => { if (e.target === settingsModal) closeModal(settingsModal); });
 
 
 const themeBtnText = document.getElementById('themeBtnText');
@@ -1295,6 +1339,9 @@ document.querySelectorAll('.settings-tab').forEach(tab => {
         document.querySelectorAll('.settings-content').forEach(c => c.classList.remove('active'));
 
         tab.classList.add('active');
+        document.querySelectorAll('.settings-tab').forEach(t => {
+            t.setAttribute('aria-selected', t === tab ? 'true' : 'false');
+        });
         document.getElementById('stab-' + tab.dataset.stab).classList.add('active');
     });
 });
@@ -1370,7 +1417,7 @@ changePasswordBtn.addEventListener('click', async () => {
                 window.location.replace('/');
                 return;
             }
-            settingsModal.classList.remove('show');
+            closeModal(settingsModal);
         } else {
             showStatus('❌ ' + data.error, 'error');
         }
@@ -1386,7 +1433,7 @@ changePasswordBtn.addEventListener('click', async () => {
    16. ИВЕНТЫ
    ============================================================ */
 if (mustChangePassword) {
-    settingsModal.classList.add('show');
+    openModal(settingsModal);
     document.querySelector('.settings-tab[data-stab="security"]')?.click();
 } else {
     loadChats(); loadEditSearchChats(); loadMessages();
@@ -1401,6 +1448,7 @@ const exportMessagesBtn = document.getElementById('exportMessagesBtn');
 if (exportMessagesBtn) exportMessagesBtn.addEventListener('click', () => { window.location.href = '/api/export/excel?table=messages'; });
 
 sendButton.addEventListener('click', () => {
+    if (sendButton.disabled) return;
     const chatId = get_selected_chatid();
     const message = messageInput.value.trim();
     const names = get_array_files_name(uploadedFiles);
@@ -1415,29 +1463,43 @@ sendButton.addEventListener('click', () => {
     else if ((image_video_count > 0) && (file_audio_count > 0)) { showStatus('Фото/Видео и Аудио/Файл не могут быть в одном сообщении', 'error'); }
     else if (file_audio_count > 1) { showStatus('Больше 1 Файла/Аудио не могут быть в одном сообщении', 'error'); }
     else if (!message) { showStatus('Введите сообщение', 'error'); }
-    else if (scheduleToggle.checked) {
-        if (!scheduledAt.value) return showStatus('Укажите дату и время отправки', 'error');
-        scheduleMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles), scheduledAt.value);
-    } else { sendMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles)); }
+    else if (scheduleToggle.checked && !scheduledAt.value) { showStatus('Укажите дату и время отправки', 'error'); }
+    else {
+        const action = scheduleToggle.checked ? 'Запланировать' : 'Отправить';
+        const preview = message.length > 80 ? message.slice(0, 80) + '…' : message;
+        showConfirm(`${action} в ${chatId.length} чатов? «${preview}» Вложений: ${uploadedFiles.length}`, () => {
+            if (scheduleToggle.checked) {
+                scheduleMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles), scheduledAt.value);
+            } else {
+                sendMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles));
+            }
+        });
+    }
 });
 
 editSendButton.addEventListener('click', () => {
     const message = editText.value.trim();
-    const names = get_array_files_name(editUploadedFiles);
-    const sizes = get_array_files_size(editUploadedFiles);
-    const type = get_array_files_type(editUploadedFiles);
-    const file_unic_id = get_array_files_unic_id(editUploadedFiles);
+    // Существующие вложения отправляем legacy-массивами, новые — по hash:
+    // сервер возьмёт их имя, размер и тип из temp_storage.
+    const existingFiles = editUploadedFiles.filter(f => f.unic_id);
+    const newFiles = editUploadedFiles.filter(f => !f.unic_id);
+    const names = get_array_files_name(existingFiles);
+    const sizes = get_array_files_size(existingFiles);
+    const type = get_array_files_type(existingFiles);
+    const file_unic_id = get_array_files_unic_id(existingFiles);
+    const hashes = newFiles.map(f => f.hash).filter(Boolean);
     const unic_id = unicid.value;
 
     let image_video_count = 0; let file_audio_count = 0;
-    for (const t of type) { if (t === "image" || t === "video") image_video_count++; else file_audio_count++; }
+    for (const t of get_array_files_type(editUploadedFiles)) { if (t === "image" || t === "video") image_video_count++; else file_audio_count++; }
 
     if (!message) { showStatus('Введите сообщение', 'error'); }
     else if ((image_video_count + file_audio_count) > 12) { showStatus('Нельзя отослать больше 12 вложений', 'error'); }
     else if ((image_video_count > 0) && (file_audio_count > 0)) { showStatus('Фото/Видео и Аудио/Файл не могут быть в одном сообщении', 'error'); }
     else if (file_audio_count > 1) { showStatus('Больше 1 Файла/Аудио не могут быть в одном сообщении', 'error'); }
     else if (!unic_id) { showStatus('Уникальный ID сообщения не найден', 'error'); }
-    else { editMessage(message, names, sizes, type, Number(unic_id), file_unic_id); }
+    else if (newFiles.length > 0 && hashes.length !== newFiles.length) { showStatus('Не все файлы загружены, повторите загрузку', 'error'); }
+    else { editMessage(message, names, sizes, type, Number(unic_id), file_unic_id, hashes); }
 });
 
 editCancleButton.addEventListener('click', clearEditCard);
@@ -1521,13 +1583,13 @@ document.addEventListener('keydown', (e) => {
 
     if (e.key === 'Escape') {
         if (previewModal.classList.contains('show')) closePreview();
-        if (confirmModal.classList.contains('show')) { confirmModal.classList.remove('show'); confirmCallback = null; }
+        if (confirmModal.classList.contains('show')) { closeModal(confirmModal); confirmCallback = null; }
         if (settingsModal.classList.contains('show')) {
             // Принудительно убираем фокус с поля задержки, чтобы сработало сохранение
             if (document.activeElement === settingsDefaultDelay) {
                 settingsDefaultDelay.blur();
             }
-            settingsModal.classList.remove('show');
+            closeModal(settingsModal);
         }
     }
 });

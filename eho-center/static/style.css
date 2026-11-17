@@ -204,6 +204,19 @@ select {
     transform: scale(0.97);
 }
 
+.btn:focus-visible,
+.tab-btn:focus-visible,
+.btn-icon:focus-visible,
+.settings-btn:focus-visible,
+.modal-close:focus-visible {
+    outline: 3px solid var(--accent-blue);
+    outline-offset: 2px;
+}
+
+.modal-box:focus:not(:focus-visible) {
+    outline: none;
+}
+
 .btn:disabled {
     opacity: 0.5;
     pointer-events: none;
@@ -1634,4 +1647,61 @@ button[id="refreshScheduledBtn"] .icon {
     height: 22px;
     margin: 0;
     /* Убираем отступы иконки */
+}
+
+/* ==================== УЗКИЕ ЭКРАНЫ ==================== */
+@media (max-width: 720px) {
+    .header {
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+
+    .tabs {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: thin;
+    }
+
+    .tab-btn {
+        flex: 0 0 auto;
+        white-space: nowrap;
+        padding: 8px 12px;
+    }
+
+    .add-chat-form {
+        flex-direction: column;
+        align-items: stretch;
+    }
+
+    .add-chat-form input[type="text"],
+    .add-chat-form .btn {
+        flex: 1 1 auto !important;
+        width: 100%;
+    }
+
+    .toast-container {
+        left: 12px;
+        right: 12px;
+        max-width: none;
+    }
+
+    .progress-box {
+        left: 12px;
+        right: 12px;
+        bottom: 12px;
+        min-width: 0;
+    }
+
+    .modal-overlay {
+        padding: 10px;
+    }
+
+    .modal-box {
+        padding: 18px;
+    }
+
+    .flex-row {
+        flex-wrap: wrap;
+    }
 }

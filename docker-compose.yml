@@ -13,6 +13,10 @@ services:
       # server must listen on all interfaces so Docker can forward traffic.
       LISTEN_ADDR: 0.0.0.0:3000
       DB_PATH: /app/db/eho.db
+      # Временные загрузки и bootstrap-пароль пишутся в tmpfs: корень
+      # контейнера смонтирован только для чтения.
+      TMPDIR: /tmp
+      BOOTSTRAP_PASSWORD_FILE: /tmp/.admin-bootstrap-password
     ports:
       - "127.0.0.1:${EHO_PORT:-3000}:3000"
     volumes:
@@ -20,6 +24,14 @@ services:
       # scripts/backup.sh. Create it first: install -d -m 0700 -o 10001 -g 10001 db
       - ./db:/app/db
     init: true
+    # Корень образа только для чтения. Все записи идут в volume ./db и tmpfs /tmp.
+    read_only: true
+    # MAX_UPLOAD_MB по умолчанию 250 МБ, одновременно допускаются две
+    # загрузки: 768 МБ покрывают оба временных файла и bootstrap-пароль.
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=768m,mode=1777
+    mem_limit: 1g
+    pids_limit: 256
     stop_grace_period: 40s
     security_opt:
       - no-new-privileges:true
