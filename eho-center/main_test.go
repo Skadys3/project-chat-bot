@@ -57,6 +57,49 @@ func TestFlagSetStopsAtBinaryPath(t *testing.T) {
 	require.Error(t, checkUnexpectedArgs(fs.Args()))
 }
 
+func TestVacuumAndVerifyBackup(t *testing.T) {
+	_, cfg := initResetTestDB(t)
+	require.NoError(t, auth.CreateUserWithMustChange("admin", "old-admin-password", false))
+	// CLI-режим стартует без открытой БД: закрываем соединение, иначе
+	// повторный Init потеряет старый дескриптор.
+	require.NoError(t, database.GetDB().Close())
+
+	dest := filepath.Join(t.TempDir(), "backup.db")
+	var vacuumOut bytes.Buffer
+	require.NoError(t, vacuumDatabase(cfg, dest, &vacuumOut))
+	assert.Equal(t, dest+"\n", vacuumOut.String())
+
+	info, err := os.Stat(dest)
+	require.NoError(t, err)
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, os.FileMode(0600), info.Mode().Perm(), "бэкап должен быть недоступен другим")
+	}
+
+	var verifyOut bytes.Buffer
+	require.NoError(t, verifyBackupFile(cfg, dest, &verifyOut))
+	assert.Contains(t, verifyOut.String(), "verified: "+dest)
+
+	err = verifyBackupFile(config.Config{DBPath: cfg.DBPath, DBPassword: "wrong-password"}, dest, &bytes.Buffer{})
+	require.Error(t, err, "чужой DB_PASSWORD не должен проходить проверку бэкапа")
+}
+
+func TestVacuumDatabaseMissing(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Config{DBPath: filepath.Join(dir, "missing", "eho.db"), DBPassword: "db-password"}
+
+	err := vacuumDatabase(cfg, filepath.Join(dir, "backup.db"), &bytes.Buffer{})
+	require.ErrorContains(t, err, "database not found")
+}
+
+func TestVerifyBackupMissingFile(t *testing.T) {
+	_, cfg := initResetTestDB(t)
+
+	var out bytes.Buffer
+	err := verifyBackupFile(cfg, filepath.Join(t.TempDir(), "missing.db"), &out)
+	require.ErrorContains(t, err, "backup not found")
+	assert.Empty(t, out.String())
+}
+
 func TestSaveBootstrapPasswordUsesDatabaseDirectory(t *testing.T) {
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "data", "eho.db")

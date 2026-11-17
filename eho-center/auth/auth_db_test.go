@@ -259,29 +259,23 @@ func TestLoginUnknownUserPerformsPasswordHash(t *testing.T) {
 		"проверка несуществующего логина должна занимать время bcrypt")
 }
 
-func TestLoginUnknownUserTimingMatchesKnownUser(t *testing.T) {
+func TestLoginUnknownUserRunsBcrypt(t *testing.T) {
 	initAuthDB(t)
 	require.NoError(t, CreateUser("known", "correct-password"))
 
-	measure := func(username string) time.Duration {
-		start := time.Now()
-		err := Login(httptest.NewRecorder(), loginRequest(username, "wrong-password"), username, "wrong-password")
-		require.ErrorIs(t, err, ErrInvalidCredentials)
-		return time.Since(start)
+	calls := 0
+	previous := compareHashAndPassword
+	compareHashAndPassword = func(hash, password []byte) error {
+		calls++
+		assert.Equal(t, dummyPasswordHash, hash, "для несуществующего логина нужен dummy-хеш")
+		assert.Equal(t, []byte("wrong-password"), password)
+		return previous(hash, password)
 	}
+	t.Cleanup(func() { compareHashAndPassword = previous })
 
-	// Прогрев: первый вызов оплачивает ленивую инициализацию bcrypt и БД.
-	measure("known")
-	measure("nobody")
-
-	known := measure("known")
-	unknown := measure("nobody")
-	require.Positive(t, known)
-
-	// Обе ветки должны выполнить ровно один bcrypt-раунд. Порог с запасом:
-	// тест не измеряет абсолютное время, а ловит пропуск сравнения хеша.
-	assert.GreaterOrEqual(t, unknown, known/3,
-		"время ответа для несуществующего логина не должно быть заметно меньше bcrypt")
+	err := Login(httptest.NewRecorder(), loginRequest("nobody", "wrong-password"), "nobody", "wrong-password")
+	require.ErrorIs(t, err, ErrInvalidCredentials)
+	assert.Equal(t, 1, calls, "bcrypt должен вызываться и для несуществующего логина")
 }
 
 func TestLoginCookieSecureBehindTrustedProxy(t *testing.T) {

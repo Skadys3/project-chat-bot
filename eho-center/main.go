@@ -87,6 +87,8 @@ func main() {
 	installShortcuts := flag.Bool("install-shortcuts", false, "create desktop shortcuts (Linux only)")
 	resetAdmin := flag.Bool("reset-admin-password", false, "reset an administrator password, print it to stdout, and exit")
 	resetUser := flag.String("user", "", "username for -reset-admin-password (default: first user by id)")
+	vacuumInto := flag.String("vacuum-into", "", "write an encrypted snapshot of the database to FILE and exit")
+	verifyBackup := flag.String("verify-backup", "", "verify an encrypted backup FILE and exit")
 	flag.Usage = func() {
 		out := flag.CommandLine.Output()
 		fmt.Fprintf(out, "Usage: eho-center [flags]\n\n")
@@ -101,14 +103,32 @@ func main() {
 	}
 
 	slog.SetDefault(slog.New(logging.NewHandler(os.Stderr)))
-	cfg, err := config.Load()
+	cliMode := *resetAdmin || *vacuumInto != "" || *verifyBackup != ""
+	var cfg config.Config
+	var err error
+	if cliMode {
+		// CLI-командам нужны только DB_PATH и DB_PASSWORD: токен бота не
+		// требуется, чтобы сброс и бэкап работали без секрета MAX.
+		cfg, err = config.LoadCLI()
+	} else {
+		cfg, err = config.Load()
+	}
 	if err != nil {
 		slog.Error("invalid application configuration", "error", err)
 		os.Exit(1)
 	}
-	if *resetAdmin {
-		if err := resetAdminPassword(cfg, *resetUser, os.Stdout); err != nil {
-			fmt.Fprintf(os.Stderr, "reset-admin-password: %v\n", err)
+	if cliMode {
+		var cliErr error
+		switch {
+		case *resetAdmin:
+			cliErr = resetAdminPassword(cfg, *resetUser, os.Stdout)
+		case *vacuumInto != "":
+			cliErr = vacuumDatabase(cfg, *vacuumInto, os.Stdout)
+		default:
+			cliErr = verifyBackupFile(cfg, *verifyBackup, os.Stdout)
+		}
+		if cliErr != nil {
+			fmt.Fprintf(os.Stderr, "eho-center: %v\n", cliErr)
 			os.Exit(1)
 		}
 		return
@@ -157,7 +177,7 @@ func main() {
 	}
 
 	ready := &atomic.Bool{}
-	healthHandler := health.New(version, database.GetDB(), ready.Load)
+	healthHandler := health.New(version, database.GetDB(), ready.Load, cfg.HealthDetailToken)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -289,10 +309,9 @@ func checkUnexpectedArgs(args []string) error {
 		strings.Join(args, " "))
 }
 
-// resetAdminPassword открывает БД по обычной конфигурации, задаёт выбранному
-// пользователю новый пароль, требует его смены и завершает все сессии. Пароль
-// печатается только в out (stdout), в логи он не попадает.
-func resetAdminPassword(cfg config.Config, username string, out io.Writer) error {
+// openExistingDatabase проверяет, что файл БД существует, и открывает его.
+// Так CLI-команды не создают пустую базу по опечатке в DB_PATH.
+func openExistingDatabase(cfg config.Config) error {
 	if _, err := os.Stat(cfg.DBPath); err != nil {
 		if os.IsNotExist(err) {
 			return fmt.Errorf("database not found: %s", cfg.DBPath)
@@ -302,11 +321,51 @@ func resetAdminPassword(cfg config.Config, username string, out io.Writer) error
 	if err := database.Init(database.Config{Path: cfg.DBPath, Password: cfg.DBPassword}); err != nil {
 		return fmt.Errorf("open database %s: %w", cfg.DBPath, err)
 	}
-	defer func() {
-		if db := database.GetDB(); db != nil {
-			_ = db.Close()
+	return nil
+}
+
+func closeDatabase() {
+	if db := database.GetDB(); db != nil {
+		_ = db.Close()
+	}
+}
+
+// vacuumDatabase пишет снимок базы в dest и печатает путь в out.
+func vacuumDatabase(cfg config.Config, dest string, out io.Writer) error {
+	if err := openExistingDatabase(cfg); err != nil {
+		return err
+	}
+	defer closeDatabase()
+	if err := database.VacuumInto(dest); err != nil {
+		return err
+	}
+	_, err := fmt.Fprintln(out, dest)
+	return err
+}
+
+// verifyBackupFile проверяет готовый бэкап, не открывая рабочую базу.
+func verifyBackupFile(cfg config.Config, path string, out io.Writer) error {
+	if _, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("backup not found: %s", path)
 		}
-	}()
+		return fmt.Errorf("check backup: %w", err)
+	}
+	if err := database.VerifyBackup(path, cfg.DBPassword); err != nil {
+		return fmt.Errorf("verify backup %s: %w", path, err)
+	}
+	_, err := fmt.Fprintf(out, "verified: %s\n", path)
+	return err
+}
+
+// resetAdminPassword открывает БД по обычной конфигурации, задаёт выбранному
+// пользователю новый пароль, требует его смены и завершает все сессии. Пароль
+// печатается только в out (stdout), в логи он не попадает.
+func resetAdminPassword(cfg config.Config, username string, out io.Writer) error {
+	if err := openExistingDatabase(cfg); err != nil {
+		return err
+	}
+	defer closeDatabase()
 
 	db := database.GetDB()
 	var (

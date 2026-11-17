@@ -66,9 +66,38 @@ type Config struct {
 	UploadAllowedHosts   []string
 	AdminUsername        string
 	AdminPassword        string
+	HealthDetailToken    string
 }
 
 func Load() (Config, error) {
+	cfg, err := load()
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxBotToken, err = required("MAX_BOT_TOKEN"); err != nil {
+		return Config{}, err
+	}
+	if cfg.DBPassword, err = required("DB_PASSWORD"); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// LoadCLI читает конфигурацию автономных команд (-reset-admin-password,
+// -vacuum-into, -verify-backup). Токен бота им не нужен: достаточно
+// DB_PATH и DB_PASSWORD.
+func LoadCLI() (Config, error) {
+	cfg, err := load()
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg.DBPassword, err = required("DB_PASSWORD"); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func load() (Config, error) {
 	if err := godotenv.Load(); err != nil {
 		if !os.IsNotExist(err) {
 			return Config{}, fmt.Errorf("load .env: %w", err)
@@ -80,12 +109,6 @@ func Load() (Config, error) {
 
 	var cfg Config
 	var err error
-	if cfg.MaxBotToken, err = required("MAX_BOT_TOKEN"); err != nil {
-		return Config{}, err
-	}
-	if cfg.DBPassword, err = required("DB_PASSWORD"); err != nil {
-		return Config{}, err
-	}
 
 	cfg.DBPath = valueOr("DB_PATH", defaultDBPath)
 	cfg.ListenAddr = valueOr("LISTEN_ADDR", "127.0.0.1:3000")
@@ -126,6 +149,7 @@ func Load() (Config, error) {
 	if cfg.AdminPassword == "CHANGE_ME" {
 		cfg.AdminPassword = ""
 	}
+	cfg.HealthDetailToken = strings.TrimSpace(os.Getenv("HEALTH_DETAIL_TOKEN"))
 	if strings.TrimSpace(cfg.AdminUsername) == "" {
 		return Config{}, fmt.Errorf("ADMIN_USERNAME must not be empty")
 	}

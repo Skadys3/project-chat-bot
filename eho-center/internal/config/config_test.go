@@ -71,3 +71,25 @@ func TestHostList(t *testing.T) {
 		assert.Error(t, err, "expected %q to be rejected", raw)
 	}
 }
+
+func TestLoadCLIRequiresOnlyDatabaseSettings(t *testing.T) {
+	t.Setenv("MAX_BOT_TOKEN", "")
+	t.Setenv("DB_PATH", "")
+	t.Setenv("DB_PASSWORD", "db-password")
+	t.Setenv("HEALTH_DETAIL_TOKEN", "")
+
+	cfg, err := LoadCLI()
+	require.NoError(t, err)
+	assert.Equal(t, "db-password", cfg.DBPassword)
+	assert.Empty(t, cfg.MaxBotToken, "CLI-командам токен бота не нужен")
+	assert.Equal(t, "db/eho.db", cfg.DBPath)
+
+	_, err = Load()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "MAX_BOT_TOKEN")
+
+	t.Setenv("DB_PASSWORD", "CHANGE_ME")
+	_, err = LoadCLI()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "DB_PASSWORD")
+}

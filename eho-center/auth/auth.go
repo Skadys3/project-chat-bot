@@ -34,6 +34,10 @@ var (
 	ErrSessionExpired     = errors.New("auth: сессия истекла")
 )
 
+// compareHashAndPassword отделён в переменную, чтобы тест мог детерминированно
+// проверить вызов bcrypt для несуществующего логина без измерения времени.
+var compareHashAndPassword = bcrypt.CompareHashAndPassword
+
 // dummyPasswordHash — заведомо валидный bcrypt-хеш. Его проверка занимает
 // столько же времени, сколько проверка пароля реального пользователя,
 // поэтому по задержке ответа нельзя определить, существует ли логин.
@@ -103,7 +107,7 @@ func Login(w http.ResponseWriter, r *http.Request, username, password string) er
 		// Выполняем bcrypt вхолостую, чтобы время ответа не выдавало
 		// отсутствие пользователя.
 		if len(dummyPasswordHash) > 0 {
-			_ = bcrypt.CompareHashAndPassword(dummyPasswordHash, []byte(password))
+			_ = compareHashAndPassword(dummyPasswordHash, []byte(password))
 		}
 		return ErrInvalidCredentials
 	}
@@ -111,7 +115,7 @@ func Login(w http.ResponseWriter, r *http.Request, username, password string) er
 		return fmt.Errorf("auth: query user: %w", err)
 	}
 
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
+	if err := compareHashAndPassword([]byte(hash), []byte(password)); err != nil {
 		return ErrInvalidCredentials
 	}
 

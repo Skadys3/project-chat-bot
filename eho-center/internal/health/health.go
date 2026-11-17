@@ -3,12 +3,18 @@ package health
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"net"
 	"net/http"
 	"time"
 )
 
 const checkTimeout = 2 * time.Second
+
+// DetailTokenHeader передаёт токен, разрешающий подробный ответ (версия,
+// состояние БД). Без него подробности видят только запросы с loopback.
+const DetailTokenHeader = "X-Health-Detail-Token"
 
 // Database is the subset of *database.DB used by the health checks.
 type Database interface {
@@ -17,22 +23,28 @@ type Database interface {
 
 // Handler answers /healthz and /readyz.
 type Handler struct {
-	version string
-	db      Database
-	ready   func() bool
+	version     string
+	db          Database
+	ready       func() bool
+	detailToken string
 }
 
-// New creates a health handler. ready may be nil; a nil function means the
-// process is considered ready as soon as the HTTP server is accepting requests.
-func New(version string, db Database, ready func() bool) *Handler {
-	return &Handler{version: version, db: db, ready: ready}
+// New создаёт health-обработчик. ready может быть nil: тогда процесс
+// считается готовым сразу после старта HTTP-сервера. detailToken пустой
+// означает, что подробный ответ отдаётся только запросам с loopback.
+func New(version string, db Database, ready func() bool, detailToken string) *Handler {
+	return &Handler{version: version, db: db, ready: ready, detailToken: detailToken}
 }
 
 type response struct {
 	Status   string `json:"status"`
-	Version  string `json:"version"`
-	Database string `json:"database"`
+	Version  string `json:"version,omitempty"`
+	Database string `json:"database,omitempty"`
 	Ready    *bool  `json:"ready,omitempty"`
+}
+
+type statusOnly struct {
+	Status string `json:"status"`
 }
 
 // Healthz reports process liveness together with a database ping.
@@ -44,6 +56,37 @@ func (h *Handler) Healthz(w http.ResponseWriter, r *http.Request) {
 // the database ping and the application readiness flag.
 func (h *Handler) Readyz(w http.ResponseWriter, r *http.Request) {
 	h.respond(w, r, true)
+}
+
+// proxyHeaders — признаки запроса, прошедшего через reverse proxy или
+// балансировщик. Если они есть, loopback-адрес ничего не доказывает:
+// прокси на том же хосте тоже выглядит как 127.0.0.1.
+var proxyHeaders = []string{
+	"X-Forwarded-For",
+	"X-Forwarded-Host",
+	"X-Real-IP",
+	"Forwarded",
+}
+
+// allowsDetails: подробности получает только запрос с правильным
+// X-Health-Detail-Token (пустой токен выключает условие) либо локальный
+// запрос без прокси-заголовков (Docker HEALTHCHECK, отладка на хосте).
+func (h *Handler) allowsDetails(r *http.Request) bool {
+	if h.detailToken != "" &&
+		subtle.ConstantTimeCompare([]byte(r.Header.Get(DetailTokenHeader)), []byte(h.detailToken)) == 1 {
+		return true
+	}
+	for _, name := range proxyHeaders {
+		if r.Header.Get(name) != "" {
+			return false
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (h *Handler) respond(w http.ResponseWriter, r *http.Request, readiness bool) {
@@ -81,5 +124,9 @@ func (h *Handler) respond(w http.ResponseWriter, r *http.Request, readiness bool
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
+	if !h.allowsDetails(r) {
+		_ = json.NewEncoder(w).Encode(statusOnly{Status: body.Status})
+		return
+	}
 	_ = json.NewEncoder(w).Encode(body)
 }

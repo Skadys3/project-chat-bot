@@ -1841,6 +1841,58 @@ func AppendMidsToUnic(unicID int64, mids []string) error {
 	return tx.Commit()
 }
 
+// VacuumInto записывает согласованный шифрованный снимок базы в dest.
+// Файл создаётся с правами 0600: бэкап содержит те же секреты, что и БД.
+func VacuumInto(dest string) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: соединение не инициализировано")
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0700); err != nil {
+		return fmt.Errorf("create backup directory: %w", err)
+	}
+	escaped := strings.ReplaceAll(dest, "'", "''")
+	if _, err := d.Exec(`VACUUM INTO '` + escaped + `'`); err != nil {
+		return fmt.Errorf("vacuum into %s: %w", dest, err)
+	}
+	if err := os.Chmod(dest, 0600); err != nil {
+		return fmt.Errorf("chmod backup: %w", err)
+	}
+	return nil
+}
+
+// VerifyBackup открывает копию только для чтения и проверяет целостность и
+// обязательные таблицы. Миграции не применяются: бэкап не изменяется.
+func VerifyBackup(path, password string) error {
+	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma_key=%s&_busy_timeout=5000",
+		path, url.QueryEscape(password))
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+
+	var integrity string
+	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		return fmt.Errorf("integrity_check: %w", err)
+	}
+	if integrity != "ok" {
+		return fmt.Errorf("integrity_check failed: %s", integrity)
+	}
+
+	var tables int
+	if err := db.QueryRow(
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('users','chats','broadcasts','schema_migrations')`,
+	).Scan(&tables); err != nil {
+		return err
+	}
+	if tables != 4 {
+		return fmt.Errorf("backup is missing required tables (found %d/4)", tables)
+	}
+	return nil
+}
+
 // ResetUserPassword задаёт новый хеш пароля, требует смену пароля при
 // следующем входе и завершает все сессии пользователя.
 func ResetUserPassword(userID int64, newHash string) error {
