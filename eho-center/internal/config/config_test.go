@@ -31,7 +31,11 @@ func TestProxyList(t *testing.T) {
 
 func TestBootstrapPasswordPath(t *testing.T) {
 	t.Setenv("BOOTSTRAP_PASSWORD_FILE", "")
-	assert.Equal(t, BootstrapPasswordFile, BootstrapPasswordPath())
+	t.Setenv("DB_PATH", filepath.Join("data", "eho.db"))
+	assert.Equal(t, filepath.Join("data", BootstrapPasswordFile), BootstrapPasswordPath())
+
+	t.Setenv("DB_PATH", "")
+	assert.Equal(t, filepath.Join("db", BootstrapPasswordFile), BootstrapPasswordPath())
 
 	t.Setenv("BOOTSTRAP_PASSWORD_FILE", "  /tmp/.admin-bootstrap-password  ")
 	assert.Equal(t, "/tmp/.admin-bootstrap-password", BootstrapPasswordPath())
@@ -40,9 +44,15 @@ func TestBootstrapPasswordPath(t *testing.T) {
 	path := filepath.Join(dir, "bootstrap")
 	require.NoError(t, os.WriteFile(path, []byte("temporary\n"), 0600))
 	t.Setenv("BOOTSTRAP_PASSWORD_FILE", path)
-	require.NoError(t, RemoveBootstrapPassword())
-	_, err := os.Stat(path)
+	removed, err := RemoveBootstrapPassword()
+	require.NoError(t, err)
+	assert.True(t, removed)
+	_, err = os.Stat(path)
 	assert.True(t, os.IsNotExist(err), "RemoveBootstrapPassword должен удалять файл по переопределённому пути")
+
+	removed, err = RemoveBootstrapPassword()
+	require.NoError(t, err)
+	assert.False(t, removed, "повторное удаление не считается ошибкой или удалением")
 }
 
 func TestHostList(t *testing.T) {

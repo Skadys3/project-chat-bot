@@ -150,8 +150,11 @@ func ChangePassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Пароль сменён — временный пароль из bootstrap-файла больше не нужен.
-	if err := config.RemoveBootstrapPassword(); err != nil {
+	removed, err := config.RemoveBootstrapPassword()
+	if err != nil {
 		slog.Warn("failed to remove bootstrap password file", "error", err)
+	} else if removed {
+		slog.Info("bootstrap password file removed", "file", config.BootstrapPasswordPath())
 	}
 
 	util.WriteJSON(w, map[string]any{"success": true, "message": "Пароль успешно изменен"}, http.StatusOK)

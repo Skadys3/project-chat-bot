@@ -67,7 +67,7 @@ go run .
 | `ADMIN_USERNAME` | нет | `admin` | Имя первого администратора |
 | `ADMIN_PASSWORD` | нет | генерируется | Пароль первого администратора |
 
-Если `ADMIN_PASSWORD` не задан или равен `CHANGE_ME`, при первом запуске создаётся случайный пароль. Он записывается в игнорируемый файл `.admin-bootstrap-password` в рабочем каталоге, а учётная запись получает признак обязательной смены пароля. Прочитайте файл, смените пароль в интерфейсе и удалите файл. Пароль `admin/admin` по умолчанию не создаётся.
+Если `ADMIN_PASSWORD` не задан или равен `CHANGE_ME`, при первом запуске создаётся случайный пароль. Он записывается в файл `.admin-bootstrap-password` в каталоге `DB_PATH` (в Compose — `/app/db`, права `0600`; путь можно переопределить `BOOTSTRAP_PASSWORD_FILE`), а учётная запись получает признак обязательной смены пароля. Файл лежит в томе с БД и переживает перезапуск; после успешной смены пароля он удаляется автоматически, в лог пишется `bootstrap password file removed`, а при создании — WARN с путём, но без самого пароля. Пароль `admin/admin` по умолчанию не создаётся.
 
 ## Рассылка и надёжность
 
@@ -165,7 +165,7 @@ docker compose up -d --build
 Корень контейнера смонтирован только для чтения (`read_only: true`), запись разрешена только в два места:
 
 - `./db` → `/app/db` — зашифрованная база (`DB_PATH=/app/db/eho.db`);
-- tmpfs `/tmp` (`size=768m`, `noexec`, `nosuid`) — временные файлы загрузки (`UploadFile` → `os.CreateTemp`) и файл bootstrap-пароля (`BOOTSTRAP_PASSWORD_FILE=/tmp/.admin-bootstrap-password`).
+- tmpfs `/tmp` (`size=768m`, `noexec`, `nosuid`) — только временные файлы загрузки (`UploadFile` → `os.CreateTemp`). Bootstrap-пароль хранится в томе рядом с БД: `<каталог DB_PATH>/.admin-bootstrap-password`.
 
 Экспорт Excel собирается в памяти и стримится в HTTP-ответ, поэтому временных файлов не создаёт. Дополнительно заданы `mem_limit: 1g`, `pids_limit: 256`, `cap_drop: ALL` и `no-new-privileges`.
 
@@ -177,13 +177,13 @@ curl -fsS http://127.0.0.1:3000/healthz
 docker inspect -f '{{.HostConfig.ReadonlyRootfs}}' "$(docker compose ps -q eho-center)"   # true
 docker compose exec eho-center sh -c 'touch /app/should-fail' \
   && echo "ОШИБКА: корень доступен на запись" || echo "ok: корень только для чтения"
-docker compose exec eho-center cat /tmp/.admin-bootstrap-password   # если пароль сгенерирован
+docker compose exec eho-center cat /app/db/.admin-bootstrap-password   # если пароль сгенерирован
 docker compose logs -f
 ```
 
 Ручной чек-лист:
 
-1. Войти с bootstrap-паролем и сменить его — файл `/tmp/.admin-bootstrap-password` исчезает.
+1. Войти с bootstrap-паролем и сменить его — файл `/app/db/.admin-bootstrap-password` исчезает.
 2. Загрузить файл больше 10 МБ (например, видео 25 МБ) — загрузка проходит, `df -h /tmp` в контейнере остаётся в пределах 768 МБ.
 3. Отправить рассылку в тестовый чат и увидеть запись в «Истории».
 4. Нажать «Экспорт в xlsx» — файл скачивается, новых файлов в контейнере не появляется.
@@ -194,6 +194,26 @@ docker compose logs -f
 docker compose logs -f
 docker compose down
 ```
+
+#### Сброс пароля администратора
+
+Если bootstrap-файл потерян или пароль забыт, новый пароль можно задать из командной строки. В образе задан `ENTRYPOINT ["/app/eho-center"]`, а в `docker-compose.yml` нет переопределения `entrypoint`/`command`, поэтому достаточно передать только флаги:
+
+```bash
+docker compose run --rm eho-center -reset-admin-password
+docker compose run --rm eho-center -reset-admin-password -user admin
+```
+
+Явный вариант с `--entrypoint` работает так же и не зависит от `ENTRYPOINT` образа:
+
+```bash
+docker compose run --rm --entrypoint /app/eho-center eho-center -reset-admin-password
+docker compose run --rm --entrypoint /app/eho-center eho-center -reset-admin-password -user admin
+```
+
+Не указывайте путь к бинарнику ещё раз (`docker compose run ... eho-center /app/eho-center -reset-admin-password`): он попадёт в позиционные аргументы, разбор флагов остановится, а сервер запустится. Начиная с этой версии такие аргументы отклоняются с кодом 2 и сообщением «неожиданные аргументы».
+
+Команда не запускает HTTP-сервер: открывает БД из тома, генерирует новый пароль, ставит `must_change_password=1`, удаляет все сессии выбранного пользователя и печатает пароль только в stdout. В файлы и логи ничего не пишется; при `read_only` это работает, потому что база находится в томе `./db`. Без `-user` выбирается первый пользователь по `id`, с `-user NAME` — по имени. Код возврата 0 при успехе и 1 при ошибке (нет БД, неверный `DB_PASSWORD`, пользователь не найден).
 
 Сборка образа вручную:
 
@@ -365,7 +385,7 @@ curl -fsS http://127.0.0.1:3000/readyz
 
 ## Роли и модель доступа
 
-Первый аккаунт создаётся при старте. Если `ADMIN_PASSWORD` не задан или равен `CHANGE_ME`, случайный пароль записывается в игнорируемый локальный файл `.admin-bootstrap-password`, а аккаунт помечается как требующий смены пароля. До смены пароля все аутентифицированные API, кроме `/api/change-password` и `/api/logout`, возвращают ошибку. Смените пароль сразу после первого входа и удалите bootstrap-файл. Не задавайте общий или стандартный пароль `admin/admin`.
+Первый аккаунт создаётся при старте. Если `ADMIN_PASSWORD` не задан или равен `CHANGE_ME`, случайный пароль записывается в `<каталог DB_PATH>/.admin-bootstrap-password` (в Compose — `/app/db`, права `0600`) и переживает перезапуск, а аккаунт помечается как требующий смены пароля. До смены пароля все аутентифицированные API, кроме `/api/change-password` и `/api/logout`, возвращают ошибку. После смены пароля файл удаляется автоматически. Если файл потерян, используйте `-reset-admin-password`. Не задавайте общий или стандартный пароль `admin/admin`.
 
 Каждый пользователь владеет своими отложенными рассылками: чтение и удаление ограничены `user_id` владельца, проверка выполняется на уровне базы. Список чатов и история сообщений общие для всех аутентифицированных пользователей. Попытки входа ограничены по IP и имени пользователя и при превышении возвращают HTTP 429 с `Retry-After`. IP клиента берётся из `RemoteAddr`; `X-Forwarded-For` учитывается только за адресами из `TRUSTED_PROXIES` — цепочка разбирается справа налево, поэтому подделанный клиентом левый адрес не обходит лимит. Cookie сессии имеют `HttpOnly` и `SameSite=Lax`, а при `COOKIE_SECURE=true` — ещё и `Secure`. Запросы, изменяющие состояние, требуют CSRF-токен; ответы содержат ограничивающую Content Security Policy.
 

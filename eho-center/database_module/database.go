@@ -1841,6 +1841,29 @@ func AppendMidsToUnic(unicID int64, mids []string) error {
 	return tx.Commit()
 }
 
+// ResetUserPassword задаёт новый хеш пароля, требует смену пароля при
+// следующем входе и завершает все сессии пользователя.
+func ResetUserPassword(userID int64, newHash string) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: соединение не инициализировано")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(
+		`UPDATE users SET password_hash = ?, must_change_password = 1 WHERE id = ?`,
+		newHash, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // UpdateUserPassword обновляет хеш пароля пользователя по его ID.
 func UpdateUserPassword(userID int64, newHash, currentToken string) error {
 	d := defaultDB

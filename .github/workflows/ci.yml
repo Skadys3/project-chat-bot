@@ -179,6 +179,28 @@ jobs:
       - name: Build eho-center image
         run: docker build --build-arg VERSION="${GITHUB_SHA:0:12}" -t eho-center:ci eho-center
 
+      # Проверяет цепочку ENTRYPOINT → CLI: сброс пароля не должен поднимать
+      # HTTP-сервер. Каталог /app/db в образе пуст, поэтому ожидаем код 1 и
+      # понятное сообщение об отсутствии базы.
+      - name: CLI reset password through entrypoint
+        run: |
+          set +e
+          output="$(docker run --rm --entrypoint /app/eho-center \
+            -e MAX_BOT_TOKEN=ci-placeholder \
+            -e DB_PASSWORD=ci-only-password \
+            eho-center:ci -reset-admin-password 2>&1)"
+          status=$?
+          set -e
+          printf '%s\n' "$output"
+          if [ "$status" -ne 1 ]; then
+            echo "::error::ожидался код возврата 1 без базы, получен $status"
+            exit 1
+          fi
+          if ! grep -q "database not found" <<<"$output"; then
+            echo "::error::в выводе нет сообщения database not found"
+            exit 1
+          fi
+
       - name: Build eho-center-legacy image
         run: docker build --build-arg VERSION="${GITHUB_SHA:0:12}" -t eho-center-legacy:ci eho-center-legacy
 

@@ -15,28 +15,38 @@ import (
 )
 
 const (
-	// BootstrapPasswordFile — файл с временным паролем администратора.
-	// Создаётся при первом запуске и удаляется после смены пароля.
+	// BootstrapPasswordFile — имя файла с временным паролем администратора.
+	// По умолчанию лежит рядом с базой, то есть в том же томе, что и БД.
 	BootstrapPasswordFile = ".admin-bootstrap-password"
+	defaultDBPath         = "db/eho.db"
 )
 
-// BootstrapPasswordPath возвращает путь к файлу временного пароля. В
-// контейнере с read_only-корнем путь выносится в tmpfs через
-// BOOTSTRAP_PASSWORD_FILE, иначе запись рядом с бинарником запрещена.
+// BootstrapPasswordPath возвращает путь к файлу временного пароля. По
+// умолчанию это каталог DB_PATH: файл должен переживать restart контейнера,
+// поэтому tmpfs для него не подходит. Явный BOOTSTRAP_PASSWORD_FILE имеет
+// приоритет.
 func BootstrapPasswordPath() string {
 	if path := strings.TrimSpace(os.Getenv("BOOTSTRAP_PASSWORD_FILE")); path != "" {
 		return path
 	}
-	return BootstrapPasswordFile
+	dbPath := strings.TrimSpace(os.Getenv("DB_PATH"))
+	if dbPath == "" {
+		dbPath = defaultDBPath
+	}
+	return filepath.Join(filepath.Dir(dbPath), BootstrapPasswordFile)
 }
 
 // RemoveBootstrapPassword удаляет файл временного пароля. Отсутствие файла
 // ошибкой не считается: пароль мог быть задан через ADMIN_PASSWORD.
-func RemoveBootstrapPassword() error {
-	if err := os.Remove(BootstrapPasswordPath()); err != nil && !os.IsNotExist(err) {
-		return err
+// Возвращает true, только если файл действительно был удалён.
+func RemoveBootstrapPassword() (bool, error) {
+	if err := os.Remove(BootstrapPasswordPath()); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
 	}
-	return nil
+	return true, nil
 }
 
 type Config struct {
@@ -77,7 +87,7 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 
-	cfg.DBPath = valueOr("DB_PATH", "db/eho.db")
+	cfg.DBPath = valueOr("DB_PATH", defaultDBPath)
 	cfg.ListenAddr = valueOr("LISTEN_ADDR", "127.0.0.1:3000")
 	cfg.AdminUsername = valueOr("ADMIN_USERNAME", "admin")
 

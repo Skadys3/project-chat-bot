@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"database/sql"
 	"embed"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -16,9 +18,12 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 
 	"eho-center/auth"
 	database "eho-center/database_module"
@@ -80,13 +85,33 @@ func configureHTTPTransport() (*http.Transport, error) {
 func main() {
 	openBrowserOnStart := flag.Bool("open-browser", false, "open the web UI in the default browser after startup")
 	installShortcuts := flag.Bool("install-shortcuts", false, "create desktop shortcuts (Linux only)")
+	resetAdmin := flag.Bool("reset-admin-password", false, "reset an administrator password, print it to stdout, and exit")
+	resetUser := flag.String("user", "", "username for -reset-admin-password (default: first user by id)")
+	flag.Usage = func() {
+		out := flag.CommandLine.Output()
+		fmt.Fprintf(out, "Usage: eho-center [flags]\n\n")
+		flag.PrintDefaults()
+		fmt.Fprintln(out, "\nDocker: docker compose run --rm --entrypoint /app/eho-center eho-center -reset-admin-password")
+	}
 	flag.Parse()
+	if err := checkUnexpectedArgs(flag.Args()); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		flag.Usage()
+		os.Exit(2)
+	}
 
 	slog.SetDefault(slog.New(logging.NewHandler(os.Stderr)))
 	cfg, err := config.Load()
 	if err != nil {
 		slog.Error("invalid application configuration", "error", err)
 		os.Exit(1)
+	}
+	if *resetAdmin {
+		if err := resetAdminPassword(cfg, *resetUser, os.Stdout); err != nil {
+			fmt.Fprintf(os.Stderr, "reset-admin-password: %v\n", err)
+			os.Exit(1)
+		}
+		return
 	}
 	if *installShortcuts {
 		EnsureShortcuts()
@@ -128,7 +153,7 @@ func main() {
 		os.Exit(1)
 	}
 	if generated {
-		slog.Warn("generated first administrator password; retrieve it from the local bootstrap file and change it immediately", "file", config.BootstrapPasswordPath(), "must_change_password", true)
+		slog.Warn("generated first administrator password; retrieve it from the bootstrap file and change it immediately", "file", config.BootstrapPasswordPath(), "must_change_password", true)
 	}
 
 	ready := &atomic.Bool{}
@@ -251,6 +276,76 @@ func runHistoryCleanup(ctx context.Context, retentionDays int, interval time.Dur
 			}
 		}
 	}
+}
+
+// checkUnexpectedArgs отклоняет позиционные аргументы. Go-flag прекращает
+// разбор на первом не-флаге, поэтому лишний путь к бинарнику
+// (`/app/eho-center -reset-admin-password`) молча запускал HTTP-сервер.
+func checkUnexpectedArgs(args []string) error {
+	if len(args) == 0 {
+		return nil
+	}
+	return fmt.Errorf("неожиданные аргументы: %s; возможно, вы указали путь к бинарнику повторно",
+		strings.Join(args, " "))
+}
+
+// resetAdminPassword открывает БД по обычной конфигурации, задаёт выбранному
+// пользователю новый пароль, требует его смены и завершает все сессии. Пароль
+// печатается только в out (stdout), в логи он не попадает.
+func resetAdminPassword(cfg config.Config, username string, out io.Writer) error {
+	if _, err := os.Stat(cfg.DBPath); err != nil {
+		if os.IsNotExist(err) {
+			return fmt.Errorf("database not found: %s", cfg.DBPath)
+		}
+		return fmt.Errorf("check database: %w", err)
+	}
+	if err := database.Init(database.Config{Path: cfg.DBPath, Password: cfg.DBPassword}); err != nil {
+		return fmt.Errorf("open database %s: %w", cfg.DBPath, err)
+	}
+	defer func() {
+		if db := database.GetDB(); db != nil {
+			_ = db.Close()
+		}
+	}()
+
+	db := database.GetDB()
+	var (
+		userID   int64
+		userName string
+	)
+	var err error
+	if username != "" {
+		err = db.QueryRow(`SELECT id, username FROM users WHERE username = ?`, username).
+			Scan(&userID, &userName)
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("user %q not found", username)
+		}
+	} else {
+		err = db.QueryRow(`SELECT id, username FROM users ORDER BY id LIMIT 1`).
+			Scan(&userID, &userName)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("administrator not found; start the application once to create it")
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("look up user: %w", err)
+	}
+
+	password, err := config.GenerateBootstrapPassword()
+	if err != nil {
+		return err
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return fmt.Errorf("hash password: %w", err)
+	}
+	if err := database.ResetUserPassword(userID, string(hash)); err != nil {
+		return fmt.Errorf("save password: %w", err)
+	}
+	if _, err := fmt.Fprintln(out, password); err != nil {
+		return fmt.Errorf("write password: %w", err)
+	}
+	return nil
 }
 
 func ensureAdminUser(cfg config.Config) (bool, error) {

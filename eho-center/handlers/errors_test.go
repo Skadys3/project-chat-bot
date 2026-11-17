@@ -72,7 +72,12 @@ func TestChangePasswordRemovesBootstrapFile(t *testing.T) {
 
 	dir := t.TempDir()
 	t.Chdir(dir)
-	path := filepath.Join(dir, config.BootstrapPasswordFile)
+	dbPath := filepath.Join(dir, "data", "eho.db")
+	t.Setenv("DB_PATH", dbPath)
+	t.Setenv("BOOTSTRAP_PASSWORD_FILE", "")
+	require.NoError(t, os.MkdirAll(filepath.Dir(dbPath), 0700))
+	path := config.BootstrapPasswordPath()
+	require.Equal(t, filepath.Join(dir, "data", config.BootstrapPasswordFile), path)
 	require.NoError(t, os.WriteFile(path, []byte("temporary-password\n"), 0600))
 
 	body, err := json.Marshal(map[string]string{
