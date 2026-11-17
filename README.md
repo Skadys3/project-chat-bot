@@ -66,6 +66,7 @@ go run .
 | `UPLOAD_ALLOWED_HOSTS` | нет | `max.ru,*.max.ru` | Хосты загрузки из ответа MAX; точные имена и маска `*.domain` |
 | `ADMIN_USERNAME` | нет | `admin` | Имя первого администратора |
 | `ADMIN_PASSWORD` | нет | генерируется | Пароль первого администратора |
+| `HEALTH_DETAIL_TOKEN` | нет | пусто | Токен заголовка `X-Health-Detail-Token` для подробного `/healthz` и `/readyz`; пусто — подробности только с loopback без прокси-заголовков |
 
 Если `ADMIN_PASSWORD` не задан или равен `CHANGE_ME`, при первом запуске создаётся случайный пароль. Он записывается в файл `.admin-bootstrap-password` в каталоге `DB_PATH` (в Compose — `/app/db`, права `0600`; путь можно переопределить `BOOTSTRAP_PASSWORD_FILE`), а учётная запись получает признак обязательной смены пароля. Файл лежит в томе с БД и переживает перезапуск; после успешной смены пароля он удаляется автоматически, в лог пишется `bootstrap password file removed`, а при создании — WARN с путём, но без самого пароля. Пароль `admin/admin` по умолчанию не создаётся.
 
@@ -123,22 +124,33 @@ HTTP-сервер использует таймауты чтения загол�
   node scripts/check-static.mjs eho-center/static/script.js eho-center-legacy/static/script.js
   ```
 
-- GitHub Actions (`.github/workflows/ci.yml`) запускает `gofmt`, `go vet`, `go build`, `go test -race` с профилем покрытия и `golangci-lint` для обеих копий, собирает оба Docker-образа, стартует контейнер и опрашивает `/healthz`, а также проверяет фронтенд через `node --check` и `scripts/check-static.mjs`. Отдельный job `govulncheck` блокирует CI для `eho-center` и только предупреждает для замороженного `eho-center-legacy`. Дополнительно CI падает, если `go mod tidy` меняет `go.mod`/`go.sum`, если тесты без CGO перестали проходить, или если покрытие пакетов `handlers`, `scheduler`, `internal/maxapi`, `database_module` опускается ниже порогов-«трещоток» (47%, 44%, 76%, 45%); профиль покрытия сохраняется артефактом `coverage-eho-center` и `coverage-eho-center-legacy`. Dependabot (`.github/dependabot.yml`) обновляет `gomod` обоих модулей, GitHub Actions и Docker-образы. Проверка фронтенда подтверждает, что `escapeHtml` нейтрализует `<img src=x onerror=alert(1)>`, а шаблоны `innerHTML` экранируют подставляемые данные.
+- GitHub Actions (`.github/workflows/ci.yml`) запускает `gofmt`, `go vet`, `go build`, `go test -race` с профилем покрытия и `golangci-lint` для обеих копий, собирает оба Docker-образа, стартует контейнер и опрашивает `/healthz`, проверяет CLI-сброс пароля через `ENTRYPOINT` и отсутствие базы, а также проверяет фронтенд через `node --check` и `scripts/check-static.mjs`. Отдельный job `govulncheck` блокирует CI для `eho-center` и только предупреждает для замороженного `eho-center-legacy`. Дополнительно CI падает, если `go mod tidy` меняет `go.mod`/`go.sum`, если тесты без CGO перестали проходить, или если покрытие пакетов `handlers`, `scheduler`, `internal/maxapi`, `database_module` опускается ниже порогов-«трещоток» (47%, 44%, 76%, 45%); профиль покрытия сохраняется артефактом `coverage-eho-center` и `coverage-eho-center-legacy`. Dependabot (`.github/dependabot.yml`) обновляет `gomod` обоих модулей, GitHub Actions и Docker-образы. Проверка фронтенда подтверждает, что `escapeHtml` нейтрализует `<img src=x onerror=alert(1)>`, а шаблоны `innerHTML` экранируют подставляемые данные.
+
+- Действия закреплены полными SHA, рядом указан точный тег (например, `# v4.4.0`). Проверить соответствие SHA тегу можно через GitHub API:
+
+  ```bash
+  gh api repos/actions/checkout/git/ref/tags/v4.4.0 --jq '.object.sha'
+  ```
+
+  Для аннотированных тегов сверяйте `object.type` и при необходимости `object.url` (тег указывает на commit, а не на tag-объект). Без `gh` используйте `git ls-remote --tags https://github.com/actions/checkout.git v4.4.0`.
 
 ## Health-проверки
 
-Оба эндпоинта не требуют аутентификации и возвращают JSON, поэтому подходят для Docker, systemd и балансировщиков:
+Оба эндпоинта не требуют аутентификации. Неавторизованному клиенту отдаётся только `{"status":"ok"}` (или `unhealthy`/`not_ready` с HTTP 503): без версии и состояния базы. Подробный ответ (`version`, `database`, `ready`) отдаётся только при одном из условий:
 
-- `GET /healthz` — liveness. Проверяет доступность SQLCipher и возвращает `{ "status": "ok", "version": "<версия сборки>", "database": "ok" }` с HTTP 200 либо HTTP 503, если база недоступна.
-- `GET /readyz` — readiness. Выполняет ту же проверку базы и дополнительно сообщает флаг `ready`, который выставляется после запуска планировщика и очереди рассылки и сбрасывается при завершении.
+- заголовок `X-Health-Detail-Token` совпадает с `HEALTH_DETAIL_TOKEN` (сравнение constant-time); пустой `HEALTH_DETAIL_TOKEN` выключает это условие;
+- `RemoteAddr` — loopback **и** в запросе нет ни одного из заголовков `X-Forwarded-For`, `X-Forwarded-Host`, `X-Real-IP`, `Forwarded`. Это покрывает Docker HEALTHCHECK и локальную отладку, но не reverse proxy на том же хосте: прокси добавляет один из этих заголовков, и подробности не отдаются.
 
-В контейнерном образе настроен `HEALTHCHECK`, вызывающий `/healthz`. Версия приложения задаётся при сборке через `--build-arg VERSION=...` или `-ldflags "-X main.version=..."`.
+- `GET /healthz` — liveness. Проверяет доступность SQLCipher; доверенному клиенту возвращает `{ "status": "ok", "version": "<версия сборки>", "database": "ok" }` с HTTP 200 либо HTTP 503, если база недоступна.
+- `GET /readyz` — readiness. Выполняет ту же проверку базы и в подробном ответе дополнительно сообщает флаг `ready`, который выставляется после запуска планировщика и очереди рассылки и сбрасывается при завершении.
+
+Docker `HEALTHCHECK` и CI проверяют только HTTP-код `/healthz`, поэтому минимального ответа достаточно. Версия приложения задаётся при сборке через `--build-arg VERSION=...` или `-ldflags "-X main.version=..."`.
 
 ## Развёртывание
 
 ### Docker Compose
 
-Compose собирает `eho-center/`, публикует порт только на loopback и монтирует `./db` как `/app/db`.
+Compose собирает `eho-center/`, публикует порт только на loopback и хранит базу в именованном томе `eho-db` (`/app/db`).
 
 ```bash
 cp .env.example .env
@@ -164,7 +176,8 @@ docker compose up -d --build
 
 Корень контейнера смонтирован только для чтения (`read_only: true`), запись разрешена только в два места:
 
-- `./db` → `/app/db` — зашифрованная база (`DB_PATH=/app/db/eho.db`);
+- том `eho-db` → `/app/db` — зашифрованная база (`DB_PATH=/app/db/eho.db`) и файл bootstrap-пароля. Том наследует владельца каталога из образа (`app`, UID/GID 10001), поэтому `read_only: true` не мешает записи;
+- bind-mount `${BACKUP_DIR:-./backups}` → `/backups` — только готовые файлы бэкапов; каталог должен быть доступен на запись UID 10001;
 - tmpfs `/tmp` (`size=768m`, `noexec`, `nosuid`) — только временные файлы загрузки (`UploadFile` → `os.CreateTemp`). Bootstrap-пароль хранится в томе рядом с БД: `<каталог DB_PATH>/.admin-bootstrap-password`.
 
 Экспорт Excel собирается в памяти и стримится в HTTP-ответ, поэтому временных файлов не создаёт. Дополнительно заданы `mem_limit: 1g`, `pids_limit: 256`, `cap_drop: ALL` и `no-new-privileges`.
@@ -213,7 +226,46 @@ docker compose run --rm --entrypoint /app/eho-center eho-center -reset-admin-pas
 
 Не указывайте путь к бинарнику ещё раз (`docker compose run ... eho-center /app/eho-center -reset-admin-password`): он попадёт в позиционные аргументы, разбор флагов остановится, а сервер запустится. Начиная с этой версии такие аргументы отклоняются с кодом 2 и сообщением «неожиданные аргументы».
 
-Команда не запускает HTTP-сервер: открывает БД из тома, генерирует новый пароль, ставит `must_change_password=1`, удаляет все сессии выбранного пользователя и печатает пароль только в stdout. В файлы и логи ничего не пишется; при `read_only` это работает, потому что база находится в томе `./db`. Без `-user` выбирается первый пользователь по `id`, с `-user NAME` — по имени. Код возврата 0 при успехе и 1 при ошибке (нет БД, неверный `DB_PASSWORD`, пользователь не найден).
+Команда не запускает HTTP-сервер: открывает БД из тома, генерирует новый пароль, ставит `must_change_password=1`, удаляет все сессии выбранного пользователя и печатает пароль только в stdout. В файлы и логи ничего не пишется; при `read_only` это работает, потому что база находится в томе `eho-db`. Без `-user` выбирается первый пользователь по `id`, с `-user NAME` — по имени. Код возврата 0 при успехе и 1 при ошибке (нет БД, неверный `DB_PASSWORD`, пользователь не найден).
+
+#### Перенос существующей базы в том
+
+Compose больше не использует bind-mount `./db`: SQLite в режиме WAL на диске Windows (`/mnt/c`) не гарантирует блокировки и fsync, поэтому база живёт в именованном томе `eho-db`. Перенос выполняется один раз, при остановленном сервисе:
+
+```bash
+docker compose stop
+sudo install -d -m 0700 -o 10001 -g 10001 backups   # только если каталога ещё нет
+docker run --rm \
+  -v eho-db:/target \
+  -v "$PWD/db:/source:ro" \
+  alpine:3.22 sh -c 'cp -a /source/. /target/ && chown -R 10001:10001 /target && find /target -maxdepth 1 -name "eho.db*" -exec chmod 600 {} +'
+docker compose up -d --wait
+curl -fsS http://127.0.0.1:3000/healthz
+```
+
+Проверьте вход под прежним паролем. Старый `./db` не удаляйте: это резерв, храните его минимум 30 дней (например, `mv db db.backup-$(date +%F)`), удаляйте только после этого срока.
+
+`-v eho-db:/target` подключает том по фиксированному имени (переопределяется `EHO_DB_VOLUME`). `cp -a /source/. /target/` переносит и `.admin-bootstrap-password`; `chown` возвращает владельца `10001:10001`, а `chmod 600` не расширяет права файлов БД. Не используйте `chmod -R 777`.
+
+Просмотр содержимого тома:
+
+```bash
+docker run --rm -v eho-db:/data alpine:3.22 ls -la /data
+```
+
+Ручное копирование `eho.db` допустимо только при остановленном контейнере: WAL-файлы должны попасть в копию вместе с базой. Для работающего сервиса используйте `scripts/backup.sh` с `BACKUP_MODE=docker` — он делает `VACUUM INTO` внутри контейнера (см. «Бэкапы»).
+
+Восстановление из тома:
+
+```bash
+docker compose stop
+docker run --rm -v eho-db:/target -v "$PWD/backups:/backup:ro" alpine:3.22 \
+  sh -c 'rm -f /target/eho.db /target/eho.db-wal /target/eho.db-shm && cp -a /backup/eho-20260101T030405Z.db /target/eho.db && chown 10001:10001 /target/eho.db && chmod 600 /target/eho.db'
+docker compose up -d --wait
+curl -fsS http://127.0.0.1:3000/readyz
+```
+
+**Не запускайте `eho-center.exe` (Windows) и контейнер на одной и той же базе одновременно.** У них разные владельцы файлов и блокировки, а WAL не рассчитан на два хоста: используйте один экземпляр или отдельные копии БД.
 
 Сборка образа вручную:
 
@@ -268,26 +320,13 @@ curl -fsS http://127.0.0.1:3000/healthz
 EHO_PORT=3001 docker compose up -d --build
 ```
 
-Compose монтирует в контейнер каталог `./db` из корня репозитория. При запуске там создаётся новая база, а рабочая база модуля лежит в `eho-center/db/eho.db`. Чтобы использовать её, скопируйте файл и перезапустите сервис; `DB_PASSWORD` в корневом `.env` должен совпадать с ключом, которым база зашифрована:
+Compose хранит базу в именованном томе `eho-db`, а не в каталоге репозитория: SQLite WAL на `/mnt/c` (drvfs) не гарантирует блокировки и сброс на диск. Если база осталась в `./db` или `eho-center/db`, выполните «Перенос существующей базы в том».
+
+Том находится в файловой системе Docker (в WSL2 — ext4 внутри виртуального диска), поэтому отдельный `docker-compose.override.yml` с `/home/<пользователь>/eho-db` больше не нужен. Для второй копии задайте другой том и порт:
 
 ```bash
-docker compose down
-rm -f db/eho.db db/eho.db-wal db/eho.db-shm
-cp eho-center/db/eho.db db/eho.db
-docker compose up -d
-curl -fsS http://127.0.0.1:3000/readyz
+EHO_DB_VOLUME=eho-db-2 EHO_PORT=3001 docker compose up -d
 ```
-
-Особенность WSL: каталог репозитория находится на `/mnt/c` (drvfs). SQLite в режиме WAL там работает, но блокировки и сброс на диск менее надёжны, чем на ext4. Для постоянной работы перенесите базу в файловую систему WSL через файл `docker-compose.override.yml`:
-
-```yaml
-services:
-  eho-center:
-    volumes:
-      - /home/<пользователь>/eho-db:/app/db
-```
-
-Исходный `docker-compose.yml` при этом не меняется, а `./db` остаётся для резервного копирования через `scripts/backup.sh`.
 
 Если Docker Desktop установлен, но не нужен, отключите в нём интеграцию с WSL (Settings, раздел Resources, пункт WSL integration), иначе он будет переопределять `/usr/bin/docker` и переменные окружения.
 
@@ -342,9 +381,17 @@ go build -trimpath -o eho-center .
 
 ## Бэкапы
 
-`scripts/backup.sh` создаёт шифрованный снимок работающей базы SQLCipher. Скрипт использует `VACUUM INTO`, поэтому зафиксированные страницы WAL попадают в снимок, а сервис может продолжать работу. Затем выполняются `PRAGMA integrity_check`, проверка наличия таблиц `users`, `chats`, `broadcasts`, `schema_migrations` и сравнение количества пользователей и миграций с исходной базой. Файл бэкапа перемещается на место только после всех проверок.
+`scripts/backup.sh` создаёт шифрованный снимок базы SQLCipher. Скрипт использует `VACUUM INTO`, поэтому зафиксированные страницы WAL попадают в снимок, а сервис может продолжать работу. Затем выполняются `PRAGMA integrity_check` и проверка наличия таблиц `users`, `chats`, `broadcasts`, `schema_migrations`; в host-режиме дополнительно сравнивается количество пользователей и миграций с исходной базой. Файл бэкапа перемещается на место только после всех проверок.
 
-На машине, где выполняются бэкапы, должен быть установлен `sqlcipher` CLI:
+Режимы (`BACKUP_MODE`):
+
+- `docker` — `VACUUM INTO` и проверка выполняются внутри контейнера самим приложением (`-vacuum-into`, `-verify-backup`), `sqlcipher` на хосте не нужен. `BACKUP_DIR` — путь на хосте; compose монтирует его в `/backups` (`${BACKUP_DIR:-./backups}:/backups`). Каталог должен быть доступен на запись UID 10001: `sudo install -d -m 0700 -o 10001 -g 10001 backups`.
+- `host` — прежний путь через `sqlcipher` CLI для systemd или локального запуска; расположение базы не меняется.
+- `auto` (по умолчанию) — `docker`, если compose-сервис запущен (`docker compose ps --status running --services` содержит `eho-center`), иначе `host`. Если контейнер остановлен, укажите `BACKUP_MODE=docker` явно.
+
+Приоритет параметров: **переменные окружения перекрывают `.env`**; `.env` читается как данные и не исполняется. При запуске из cron или systemd помните, что `EnvironmentFile`/cron может задать другой `DB_PASSWORD`, `DB_PATH` или `BACKUP_DIR`, чем `.env`, — победят значения окружения. Проверить итоговые пути без обращения к базе: `scripts/backup.sh --print-config`.
+
+На хосте для `host`-режима должен быть установлен `sqlcipher` CLI:
 
 ```bash
 # Debian/Ubuntu
@@ -356,11 +403,17 @@ sudo apk add sqlcipher
 Использование:
 
 ```bash
-# Читает .env и DB_PATH, пишет в backups/.
+# auto: docker при запущенном compose, иначе host
 scripts/backup.sh
+
+# Принудительно внутри контейнера (в том числе если сервис остановлен)
+BACKUP_MODE=docker scripts/backup.sh
 
 # Проверяет существующий бэкап, не изменяя исходную базу.
 scripts/backup.sh --verify backups/eho-20260101T030405Z.db
+
+# Показывает mode, DB_PATH и BACKUP_DIR, не печатает пароль.
+scripts/backup.sh --print-config
 ```
 
 `BACKUP_DIR` меняет каталог назначения, `BACKUP_RETENTION_DAYS` по умолчанию равен 14 дням (`0` отключает очистку), `ENV_FILE` и `APP_DIR` помогают, если база лежит вне стандартного расположения. Если `.env` находится в каталоге модуля, а не в корне репозитория, укажите его явно:
@@ -371,7 +424,7 @@ ENV_FILE=eho-center/.env scripts/backup.sh
 
 Пароль `DB_PASSWORD` храните в менеджере секретов: без того же ключа бэкап не восстановить.
 
-Восстановление: остановите сервис, замените файл базы проверенным бэкапом, исправьте владельца и запустите сервис.
+Восстановление для systemd: остановите сервис, замените файл базы проверенным бэкапом, исправьте владельца и запустите сервис.
 
 ```bash
 sudo systemctl stop eho-center
@@ -381,7 +434,17 @@ sudo systemctl start eho-center
 curl -fsS http://127.0.0.1:3000/readyz
 ```
 
-Для Docker выполните `docker compose stop`, замените `./db/eho.db`, установите владельца `10001:10001` и выполните `docker compose start`. Не копируйте файл работающей базы во время записи — используйте снимок `VACUUM INTO`, который создаёт скрипт.
+Восстановление для Docker-тома:
+
+```bash
+docker compose stop
+docker run --rm -v eho-db:/target -v "$PWD/backups:/backup:ro" alpine:3.22 \
+  sh -c 'rm -f /target/eho.db /target/eho.db-wal /target/eho.db-shm && cp -a /backup/eho-20260101T030405Z.db /target/eho.db && chown 10001:10001 /target/eho.db && chmod 600 /target/eho.db'
+docker compose up -d --wait
+curl -fsS http://127.0.0.1:3000/readyz
+```
+
+Не копируйте файл работающей базы во время записи — используйте снимок `VACUUM INTO`, который создаёт скрипт.
 
 ## Роли и модель доступа
 

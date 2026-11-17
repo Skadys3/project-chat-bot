@@ -1,28 +1,38 @@
 #!/usr/bin/env bash
 # Creates and verifies an encrypted SQLCipher backup of the application database.
 #
-# The sqlcipher command-line client must be installed (for example:
-#   Debian/Ubuntu: sudo apt-get install sqlcipher
-#   Alpine:        sudo apk add sqlcipher
-#   macOS:         brew install sqlcipher
+# The sqlcipher command-line client must be installed for host backups (for
+# example: Debian/Ubuntu `sudo apt-get install sqlcipher`,
+# Alpine `sudo apk add sqlcipher`). Docker backups use the application image
+# and do not need sqlcipher on the host.
 #
 # Usage:
 #   scripts/backup.sh
 #   scripts/backup.sh --verify backups/eho-20260101T030405Z.db
+#   scripts/backup.sh --print-config
 #
 # Environment (usually read from the repository root .env without executing it):
 #   DB_PATH                 default db/eho.db
 #   DB_PASSWORD             required
-#   BACKUP_DIR              default <repo>/backups
+#   BACKUP_DIR              default <repo>/backups (host path, mounted at
+#                           /backups in Docker via docker-compose.yml)
+#   BACKUP_MODE             auto (default), host or docker
 #   BACKUP_RETENTION_DAYS   default 14 (0 disables pruning)
 #   APP_DIR                 directory used to resolve a relative DB_PATH
 #   ENV_FILE                default <repo>/.env
 #   BOOTSTRAP_PASSWORD_FILE optional override used by the application, not here
+#
+# Priority: variables already present in the environment win over values from
+# .env; .env is never executed. When run from cron or systemd, remember that
+# EnvironmentFile/cron may provide a different DB_PASSWORD or DB_PATH than
+# .env, and environment values take precedence.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 ENV_FILE="${ENV_FILE:-$ROOT_DIR/.env}"
+COMPOSE_SERVICE="eho-center"
+BACKUP_CONTAINER_DIR="/backups"
 
 # .env читается как данные, а не исполняется: значения с "$(...)",
 # обратными кавычками и кавычками не ломают скрипт. Переменные окружения
@@ -34,6 +44,8 @@ DB_PASSWORD="${DB_PASSWORD:-$(read_env_value DB_PASSWORD "$ENV_FILE")}"
 DB_PATH="${DB_PATH:-$(read_env_value DB_PATH "$ENV_FILE")}"
 BACKUP_DIR="${BACKUP_DIR:-$(read_env_value BACKUP_DIR "$ENV_FILE")}"
 BACKUP_DIR="${BACKUP_DIR:-$ROOT_DIR/backups}"
+BACKUP_MODE="${BACKUP_MODE:-$(read_env_value BACKUP_MODE "$ENV_FILE")}"
+BACKUP_MODE="${BACKUP_MODE:-auto}"
 BACKUP_RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-$(read_env_value BACKUP_RETENTION_DAYS "$ENV_FILE")}"
 BACKUP_RETENTION_DAYS="${BACKUP_RETENTION_DAYS:-14}"
 APP_DIR="${APP_DIR:-$(read_env_value APP_DIR "$ENV_FILE")}"
@@ -41,17 +53,43 @@ APP_DIR="${APP_DIR:-$ROOT_DIR}"
 
 usage() {
     cat <<'EOF'
-Usage: scripts/backup.sh [--verify FILE]
+Usage: scripts/backup.sh [--verify FILE] [--print-config]
 
 Without arguments, creates a verified encrypted backup in BACKUP_DIR.
 --verify FILE opens an existing backup, runs PRAGMA integrity_check, and
 checks that the required tables are present.
+--print-config prints the resolved mode, DB path and backup directory.
+
+BACKUP_MODE: auto (default), host or docker. In auto mode the script uses
+Docker when the compose service is running.
 EOF
 }
 
 die() {
     echo "backup: $*" >&2
     exit 1
+}
+
+# auto выбирает Docker, только если compose-сервис уже запущен: иначе это
+# обычная установка (systemd или локальный запуск) с файлом БД на хосте.
+detect_mode() {
+    local requested="${BACKUP_MODE:-auto}"
+    case "$requested" in
+        host|docker)
+            printf '%s' "$requested"
+            ;;
+        auto)
+            if command -v docker >/dev/null 2>&1 &&
+                (cd "$ROOT_DIR" && docker compose ps --status running --services 2>/dev/null | grep -qx "$COMPOSE_SERVICE"); then
+                printf 'docker'
+            else
+                printf 'host'
+            fi
+            ;;
+        *)
+            die "BACKUP_MODE must be auto, host or docker (got: $requested)"
+            ;;
+    esac
 }
 
 MODE="backup"
@@ -66,6 +104,9 @@ case "${1:-}" in
         MODE="verify"
         VERIFY_FILE="$2"
         ;;
+    --print-config)
+        MODE="config"
+        ;;
     "")
         ;;
     *)
@@ -74,15 +115,23 @@ case "${1:-}" in
         ;;
 esac
 
+BACKUP_MODE_RESOLVED="$(detect_mode)"
+
+if [[ "$MODE" == "config" ]]; then
+    echo "mode=$BACKUP_MODE_RESOLVED"
+    echo "db=$DB_PATH"
+    echo "backup_dir=$BACKUP_DIR"
+    echo "env_file=$ENV_FILE"
+    exit 0
+fi
+
 DB_PASSWORD="${DB_PASSWORD:-}"
 DB_PATH="${DB_PATH:-db/eho.db}"
 
 if [[ -z "$DB_PASSWORD" || "$DB_PASSWORD" == "CHANGE_ME" ]]; then
     die "DB_PASSWORD is required and must not be CHANGE_ME"
 fi
-if ! command -v sqlcipher >/dev/null 2>&1; then
-    die "sqlcipher CLI not found; install it before running backups"
-fi
+[[ "$BACKUP_RETENTION_DAYS" =~ ^[0-9]+$ ]] || die "BACKUP_RETENTION_DAYS must be a non-negative integer"
 
 # The application opens the database with PRAGMA key = "<passphrase>", so
 # SQLCipher derives the encryption key from the passphrase with PBKDF2.
@@ -141,14 +190,63 @@ if [[ "$MODE" == "verify" ]]; then
         VERIFY_FILE="$ROOT_DIR/$VERIFY_FILE"
     fi
     [[ -f "$VERIFY_FILE" ]] || die "backup file not found: $VERIFY_FILE"
+    if [[ "$BACKUP_MODE_RESOLVED" == "docker" ]]; then
+        command -v docker >/dev/null 2>&1 || die "docker not found"
+        container_file="$BACKUP_CONTAINER_DIR/$(basename -- "$VERIFY_FILE")"
+        (cd "$ROOT_DIR" && BACKUP_DIR="$(dirname -- "$VERIFY_FILE")" docker compose run --rm -T \
+            "$COMPOSE_SERVICE" -verify-backup "$container_file")
+        echo "verified: $VERIFY_FILE"
+        exit 0
+    fi
+    if ! command -v sqlcipher >/dev/null 2>&1; then
+        die "sqlcipher CLI not found; install it or use BACKUP_MODE=docker"
+    fi
     verify_db "$VERIFY_FILE"
     echo "verified: $VERIFY_FILE"
     exit 0
 fi
 
+if [[ "$BACKUP_MODE_RESOLVED" == "docker" ]]; then
+    command -v docker >/dev/null 2>&1 || die "docker not found"
+    [[ -d "$BACKUP_DIR" ]] || die "BACKUP_DIR does not exist: $BACKUP_DIR; create it with: sudo install -d -m 0700 -o 10001 -g 10001 '$BACKUP_DIR'"
+
+    timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    target="$BACKUP_DIR/eho-$timestamp.db"
+    tmp_host="$BACKUP_DIR/.eho-$timestamp.db.partial"
+    tmp_container="$BACKUP_CONTAINER_DIR/.eho-$timestamp.db.partial"
+    [[ ! -e "$target" ]] || die "backup already exists: $target"
+
+    compose_run() {
+        # BACKUP_DIR передаётся явно: compose подставляет его в bind-mount
+        # /backups, и путь на хосте должен совпасть с каталогом скрипта.
+        (cd "$ROOT_DIR" && BACKUP_DIR="$BACKUP_DIR" docker compose run --rm -T "$COMPOSE_SERVICE" "$@")
+    }
+
+    trap 'rm -f "$tmp_host"' EXIT INT TERM
+    # VACUUM INTO выполняется внутри контейнера приложением: sqlcipher CLI в
+    # образе нет, а снимок должен включать зафиксированные страницы WAL.
+    compose_run -vacuum-into "$tmp_container" >/dev/null
+    compose_run -verify-backup "$tmp_container"
+    mv "$tmp_host" "$target"
+    trap - EXIT INT TERM
+
+    if ((BACKUP_RETENTION_DAYS > 0)); then
+        find "$BACKUP_DIR" -maxdepth 1 -type f -name 'eho-*.db' \
+            -mtime +"$BACKUP_RETENTION_DAYS" -exec rm -f {} + 2>/dev/null ||
+            echo "backup: retention skipped, cannot delete old files in $BACKUP_DIR" >&2
+    fi
+
+    echo "created: $target"
+    echo "verified: integrity_check=ok, required tables present (in container)"
+    exit 0
+fi
+
+if ! command -v sqlcipher >/dev/null 2>&1; then
+    die "sqlcipher CLI not found; install it before running host backups"
+fi
+
 DB_PATH="$(resolve_db_path "$DB_PATH")"
 [[ -f "$DB_PATH" ]] || die "database not found: $DB_PATH"
-[[ "$BACKUP_RETENTION_DAYS" =~ ^[0-9]+$ ]] || die "BACKUP_RETENTION_DAYS must be a non-negative integer"
 
 umask 077
 mkdir -p "$BACKUP_DIR"
@@ -182,7 +280,7 @@ chmod 600 "$tmp"
 mv "$tmp" "$target"
 trap - EXIT INT TERM
 
-if (( BACKUP_RETENTION_DAYS > 0 )); then
+if ((BACKUP_RETENTION_DAYS > 0)); then
     find "$BACKUP_DIR" -maxdepth 1 -type f -name 'eho-*.db' \
         -mtime +"$BACKUP_RETENTION_DAYS" -exec rm -f {} +
 fi

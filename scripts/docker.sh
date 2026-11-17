@@ -14,7 +14,7 @@
 #   scripts/docker.sh logs [-f]     # container logs
 #   scripts/docker.sh health        # /healthz and /readyz through the host port
 #   scripts/docker.sh shell         # sh inside the container
-#   scripts/docker.sh db            # database files mounted into the container
+#   scripts/docker.sh db            # files in the eho-db volume
 #
 # Environment:
 #   EHO_PORT     host port bound on 127.0.0.1 (default 3000)
@@ -108,7 +108,8 @@ case "${1:-}" in
         compose exec eho-center sh
         ;;
     db)
-        ls -la "$ROOT_DIR/db" 2>/dev/null || die "no local db directory; run 'scripts/docker.sh up' first"
+        require_docker
+        docker run --rm -v "${EHO_DB_VOLUME:-eho-db}:/data" alpine:3.22 ls -la /data
         ;;
     ""|-h|--help|help)
         awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"

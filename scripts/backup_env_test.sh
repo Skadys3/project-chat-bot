@@ -17,8 +17,9 @@ assert_eq() {
 }
 
 marker="${TMPDIR:-/tmp}/eho-env-executed-$$"
+tmp_env=""
 rm -f "$marker"
-trap 'rm -f "$env_file" "$marker"' EXIT
+trap 'rm -f "${env_file:-}" "$tmp_env" "$marker"' EXIT
 
 env_file="$(mktemp)"
 cat >"$env_file" <<'EOF'
@@ -44,5 +45,30 @@ assert_eq '' "$(read_env_value MISSING "$env_file")" "missing key"
 assert_eq '' "$(read_env_value DB_PASSWORD "$env_file.missing")" "missing file"
 
 [[ ! -e "$marker" ]] || fail ".env был исполнен: найден $marker"
+
+# Приоритет окружения над .env и выбор режима — через --print-config,
+# который не требует sqlcipher и не трогает базу.
+tmp_env="$(mktemp)"
+cat >"$tmp_env" <<'EOF'
+BACKUP_MODE=host
+DB_PATH=db/from-file.db
+DB_PASSWORD=file-password
+BACKUP_DIR=/from/file
+EOF
+
+backup_script="$SCRIPT_DIR/backup.sh"
+out="$(ENV_FILE="$tmp_env" BACKUP_MODE=docker DB_PASSWORD=secret \
+    DB_PATH=/app/db/eho.db BACKUP_DIR=/srv/backups bash "$backup_script" --print-config)"
+[[ "$out" == *"mode=docker"* ]] || fail "env BACKUP_MODE должен перекрывать .env"
+[[ "$out" == *"db=/app/db/eho.db"* ]] || fail "env DB_PATH должен перекрывать .env"
+[[ "$out" == *"backup_dir=/srv/backups"* ]] || fail "env BACKUP_DIR должен перекрывать .env"
+[[ "$out" != *"secret"* ]] || fail "--print-config не должен печатать пароль"
+
+out="$(ENV_FILE="$tmp_env" BACKUP_MODE= bash "$backup_script" --print-config)"
+[[ "$out" == *"mode=host"* ]] || fail "пустой env BACKUP_MODE должен браться из .env"
+
+if ENV_FILE="$tmp_env" BACKUP_MODE=bogus bash "$backup_script" --print-config >/dev/null 2>&1; then
+    fail "недопустимый BACKUP_MODE должен завершаться ошибкой"
+fi
 
 echo "backup env parser: ok"

@@ -18,9 +18,13 @@ services:
     ports:
       - "127.0.0.1:${EHO_PORT:-3000}:3000"
     volumes:
-      # Bind mount keeps the encrypted database easy to back up with
-      # scripts/backup.sh. Create it first: install -d -m 0700 -o 10001 -g 10001 db
-      - ./db:/app/db
+      # Зашифрованная БД и bootstrap-пароль живут в именованном томе:
+      # SQLite WAL на bind-mount Windows (/mnt/c) ненадёжен, а том
+      # наследует владельца /app/db (app, UID 10001) из образа.
+      - eho-db:/app/db
+      # Бэкапы — одиночные готовые файлы, их удобно держать на хосте.
+      # Каталог должен быть доступен на запись UID 10001 (см. README).
+      - ${BACKUP_DIR:-./backups}:/backups
     init: true
     # Корень образа только для чтения. Все записи идут в volume ./db и tmpfs /tmp.
     read_only: true
@@ -41,3 +45,9 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+
+volumes:
+  # Имя фиксировано, чтобы команды из README работали без знания имени
+  # compose-проекта. Для второй копии задайте EHO_DB_VOLUME.
+  eho-db:
+    name: ${EHO_DB_VOLUME:-eho-db}
