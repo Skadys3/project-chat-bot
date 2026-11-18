@@ -20,7 +20,7 @@ RUN CGO_ENABLED=1 go build -buildvcs=false -trimpath -tags netgo,osusergo \
     -ldflags "-s -w -linkmode external -extldflags '-static' -X main.version=${VERSION}" \
     -o /out/eho-center .
 
-FROM alpine:3.22
+FROM alpine:3.24
 
 RUN apk add --no-cache ca-certificates tzdata \
     && addgroup -g 10001 -S app \
