@@ -166,7 +166,9 @@ func Open(cfg Config) (*DB, error) {
 	if err := sqlDB.Ping(); err != nil {
 		sqlDB.Close()
 		if isNotADatabaseError(err) {
-			return nil, fmt.Errorf("storage: ping: %w: %v", ErrNotADatabase, err)
+			// Оба %w: classifyDatabaseOpenError проверяет errors.Is по
+			// ErrNotADatabase, а исходная ошибка sqlite остаётся в цепочке.
+			return nil, fmt.Errorf("storage: ping: %w: %w", ErrNotADatabase, err)
 		}
 		return nil, fmt.Errorf("storage: ping: %w", err)
 	}

@@ -87,4 +87,9 @@ func TestOpenReportsWrongPasswordAsNotADatabase(t *testing.T) {
 	err := Init(Config{Path: path, Password: "another-password"})
 	require.Error(t, err, "чужой пароль не должен открывать существующую базу")
 	assert.ErrorIs(t, err, ErrNotADatabase)
+	// Ошибка sqlite обёрнута вторым %w, поэтому остаётся и в тексте, и в
+	// цепочке: диагностика показывает причину, classifyDatabaseOpenError
+	// продолжает распознавать ErrNotADatabase.
+	assert.ErrorContains(t, err, ErrNotADatabase.Error())
+	assert.ErrorContains(t, err, "file is not a database")
 }
