@@ -415,7 +415,9 @@ func TestMessagesPaginationAndAttachments(t *testing.T) {
 	require.Len(t, page, 1)
 	assert.Equal(t, firstID, page[0].UnicID)
 
-	today := time.Now().Format("2006-01-02")
+	// Дата сообщений хранится в UTC (см. AddNewMessagesInf): локальная дата
+	// вблизи полуночи не совпала бы с сохранённой и тест падал бы по времени суток.
+	today := time.Now().UTC().Format("2006-01-02")
 	page, total, err = GetMessagesPage(10, 0, today, today)
 	require.NoError(t, err)
 	assert.Equal(t, 3, total)

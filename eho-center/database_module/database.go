@@ -110,6 +110,16 @@ type UnicMessage struct {
 
 var defaultDB *DB
 
+// ErrNotADatabase означает, что файл существует, но SQLCipher не смог его
+// расшифровать. Почти всегда это неверный DB_PASSWORD, а не повреждение:
+// файл нельзя пересоздавать, пока не проверен прежний пароль.
+var ErrNotADatabase = errors.New("database file cannot be decrypted")
+
+// isNotADatabaseError распознаёт ответ SQLCipher на неверный ключ.
+func isNotADatabaseError(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "file is not a database")
+}
+
 func Init(cfg Config) error {
 	d, err := Open(cfg)
 	if err != nil {
@@ -154,6 +164,9 @@ func Open(cfg Config) (*DB, error) {
 
 	if err := sqlDB.Ping(); err != nil {
 		sqlDB.Close()
+		if isNotADatabaseError(err) {
+			return nil, fmt.Errorf("storage: ping: %w: %v", ErrNotADatabase, err)
+		}
 		return nil, fmt.Errorf("storage: ping: %w", err)
 	}
 

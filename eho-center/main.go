@@ -160,9 +160,18 @@ func main() {
 	}
 	http.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
 
+	dbExisted := databaseFileExists(cfg.DBPath)
 	if err := database.Init(database.Config{Path: cfg.DBPath, Password: cfg.DBPassword}); err != nil {
-		slog.Error("failed to open database", "error", err)
-		os.Exit(1)
+		message, code := classifyDatabaseOpenError(dbExisted, err)
+		if code == exitConfig {
+			slog.Error(message)
+			// Пауза перед выходом: Docker всё равно перезапустит контейнер,
+			// но без неё одинаковое сообщение писалось бы почти непрерывно.
+			sleepIfConfigError(code, time.Sleep)
+		} else {
+			slog.Error(message, "error", err)
+		}
+		os.Exit(code)
 	}
 	if _, err := database.CleanOldMessages(cfg.HistoryRetentionDays); err != nil {
 		slog.Error("failed to prune message history", "error", err)
@@ -407,6 +416,43 @@ func resetAdminPassword(cfg config.Config, username string, out io.Writer) error
 	return nil
 }
 
+const (
+	// exitConfig — EX_CONFIG из sysexits.h. Docker с restart: unless-stopped
+	// перезапускает контейнер с растущей паузой; код остаётся различимым.
+	exitConfig = 78
+	// msgWrongDBPassword намеренно без деталей драйвера: пользователю нужно
+	// вернуть прежний пароль, а не пересоздавать базу.
+	msgWrongDBPassword = "Не удалось расшифровать БД: вероятно, изменился DB_PASSWORD. Файл БД не повреждён. Верните прежнее значение. Ничего не пересоздавайте"
+)
+
+// databaseFileExists сообщает, что база уже есть. Ошибка доступа считается
+// «файл есть»: лучше остановиться, чем пересоздать базу поверх рабочей.
+func databaseFileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil || !os.IsNotExist(err)
+}
+
+// classifyDatabaseOpenError выбирает сообщение и код возврата. Неверный
+// пароль при существующем файле — EX_CONFIG (78); остальные ошибки — 1.
+func classifyDatabaseOpenError(dbExisted bool, err error) (string, int) {
+	if dbExisted && errors.Is(err, database.ErrNotADatabase) {
+		return msgWrongDBPassword, exitConfig
+	}
+	return "failed to open database", 1
+}
+
+// configExitDelay — пауза перед выходом с EX_CONFIG. Docker перезапускает
+// контейнер и без неё, но 30 секунд снижают частоту одинаковых сообщений.
+const configExitDelay = 30 * time.Second
+
+// sleepIfConfigError ждёт только при коде 78; sleep передаётся параметром,
+// чтобы тест не спал реальные 30 секунд.
+func sleepIfConfigError(code int, sleep func(time.Duration)) {
+	if code == exitConfig {
+		sleep(configExitDelay)
+	}
+}
+
 func ensureAdminUser(cfg config.Config) (bool, error) {
 	db := database.GetDB()
 	var count int
@@ -414,6 +460,11 @@ func ensureAdminUser(cfg config.Config) (bool, error) {
 		return false, fmt.Errorf("check administrator account: %w", err)
 	}
 	if count > 0 {
+		if cfg.AdminPassword != "" {
+			// Значение пароля в лог не попадает: переменная действует
+			// только при создании первого администратора в пустой БД.
+			slog.Info("ADMIN_PASSWORD игнорируется: администратор уже создан")
+		}
 		return false, nil
 	}
 

@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -224,6 +226,55 @@ func TestResetAdminPasswordWrongPassword(t *testing.T) {
 	err := resetAdminPassword(config.Config{DBPath: dbPath, DBPassword: "wrong-db-password"}, "", &out)
 	require.Error(t, err)
 	assert.Empty(t, out.String(), "пароль не печатается, если база не открылась")
+}
+
+func TestClassifyDatabaseOpenError(t *testing.T) {
+	wrongPassword := fmt.Errorf("storage: ping: %w: file is not a database", database.ErrNotADatabase)
+
+	message, code := classifyDatabaseOpenError(true, wrongPassword)
+	assert.Equal(t, 78, code, "неверный пароль при существующем файле — EX_CONFIG")
+	assert.Contains(t, message, "изменился DB_PASSWORD")
+	assert.Contains(t, message, "Ничего не пересоздавайте")
+
+	message, code = classifyDatabaseOpenError(false, wrongPassword)
+	assert.Equal(t, 1, code, "новую базу с неверным паролем не создаём, но это не EX_CONFIG")
+	assert.Equal(t, "failed to open database", message)
+
+	message, code = classifyDatabaseOpenError(true, errors.New("permission denied"))
+	assert.Equal(t, 1, code)
+	assert.Equal(t, "failed to open database", message)
+}
+
+func TestSleepIfConfigError(t *testing.T) {
+	var slept []time.Duration
+	record := func(d time.Duration) { slept = append(slept, d) }
+
+	sleepIfConfigError(exitConfig, record)
+	require.Len(t, slept, 1, "перед выходом с EX_CONFIG нужна пауза")
+	assert.Equal(t, 30*time.Second, slept[0])
+	assert.Equal(t, 30*time.Second, configExitDelay)
+
+	sleepIfConfigError(1, record)
+	assert.Len(t, slept, 1, "для обычных ошибок паузы нет")
+}
+
+func TestEnsureAdminUserIgnoresAdminPasswordWhenUsersExist(t *testing.T) {
+	initResetTestDB(t)
+	require.NoError(t, auth.CreateUserWithMustChange("admin", "existing-password", false))
+
+	var logBuf bytes.Buffer
+	previousLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+	t.Cleanup(func() { slog.SetDefault(previousLogger) })
+
+	const adminPassword = "env-admin-password-123"
+	generated, err := ensureAdminUser(config.Config{AdminUsername: "admin", AdminPassword: adminPassword})
+	require.NoError(t, err)
+	assert.False(t, generated)
+
+	logs := logBuf.String()
+	assert.Contains(t, logs, "ADMIN_PASSWORD игнорируется: администратор уже создан")
+	assert.NotContains(t, logs, adminPassword, "значение ADMIN_PASSWORD не должно попадать в лог")
 }
 
 func initResetTestDB(t *testing.T) (string, config.Config) {

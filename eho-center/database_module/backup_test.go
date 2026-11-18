@@ -43,3 +43,13 @@ func TestVerifyBackupRejectsInvalidFile(t *testing.T) {
 
 	require.Error(t, VerifyBackup(path, testDBPassword))
 }
+
+func TestOpenReportsWrongPasswordAsNotADatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wrong-password.db")
+	require.NoError(t, Init(Config{Path: path, Password: testDBPassword}))
+	require.NoError(t, GetDB().Close())
+
+	err := Init(Config{Path: path, Password: "another-password"})
+	require.Error(t, err, "чужой пароль не должен открывать существующую базу")
+	assert.ErrorIs(t, err, ErrNotADatabase)
+}
