@@ -3,9 +3,11 @@
 package database
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -26,6 +28,39 @@ func TestVacuumIntoAndVerifyBackup(t *testing.T) {
 
 	require.NoError(t, VerifyBackup(dest, testDBPassword))
 	require.Error(t, VerifyBackup(dest, "wrong-password"), "чужой пароль не должен открывать бэкап")
+}
+
+func TestVacuumIntoToleratesUnsupportedChmod(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "permission", err: os.ErrPermission},
+		{name: "not supported", err: syscall.ENOTSUP},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			initTestDB(t)
+			dest := filepath.Join(t.TempDir(), "backup.db")
+			previous := chmodFile
+			chmodFile = func(string, os.FileMode) error { return tc.err }
+			t.Cleanup(func() { chmodFile = previous })
+
+			require.NoError(t, VacuumInto(dest), "chmod на drvfs не должен ломать бэкап")
+			require.NoError(t, VerifyBackup(dest, testDBPassword))
+		})
+	}
+}
+
+func TestVacuumIntoFailsOnUnexpectedChmodError(t *testing.T) {
+	initTestDB(t)
+	dest := filepath.Join(t.TempDir(), "backup.db")
+	previous := chmodFile
+	chmodFile = func(string, os.FileMode) error { return errors.New("unexpected failure") }
+	t.Cleanup(func() { chmodFile = previous })
+
+	err := VacuumInto(dest)
+	require.ErrorContains(t, err, "chmod backup")
 }
 
 func TestVacuumIntoRequiresOpenDatabase(t *testing.T) {

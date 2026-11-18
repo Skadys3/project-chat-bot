@@ -319,8 +319,10 @@ func (c *Client) DeleteMessage(ctx context.Context, messageID string) error {
 }
 
 // uploadURLAllowed проверяет адрес загрузки из ответа MAX. Разрешён хост
-// API либо HTTPS-хост из UPLOAD_ALLOWED_HOSTS (по умолчанию max.ru /
-// *.max.ru). userinfo в URL отклоняется: https://max.ru@evil.example не
+// API при совпадении схемы с baseURL, либо HTTPS-хост из UPLOAD_ALLOWED_HOSTS
+// (по умолчанию max.ru / *.max.ru). HTTP для хоста API допустим только если
+// сам baseURL http (локальные тесты); иначе возможна утечка токена по
+// открытому HTTP. userinfo в URL отклоняется: https://max.ru@evil.example не
 // должен считаться адресом MAX.
 func (c *Client) uploadURLAllowed(rawURL string) bool {
 	base, err := url.Parse(c.baseURL)
@@ -333,7 +335,7 @@ func (c *Client) uploadURLAllowed(rawURL string) bool {
 	}
 	host := strings.ToLower(target.Hostname())
 	if strings.EqualFold(host, base.Hostname()) {
-		return target.Scheme == "http" || target.Scheme == "https"
+		return strings.EqualFold(target.Scheme, base.Scheme)
 	}
 	if !strings.EqualFold(target.Scheme, "https") {
 		return false
@@ -342,19 +344,22 @@ func (c *Client) uploadURLAllowed(rawURL string) bool {
 }
 
 // uploadAuthAllowed сообщает, можно ли отправить токен бота на адрес
-// загрузки. По умолчанию это только точный хост baseURL; дополнительные
-// хосты добавляются через WithUploadAuthHosts.
+// загрузки. По умолчанию это только точный хост baseURL с той же схемой;
+// дополнительные хосты добавляются через WithUploadAuthHosts и только по https.
 func (c *Client) uploadAuthAllowed(rawURL string) bool {
 	base, err := url.Parse(c.baseURL)
 	if err != nil {
 		return false
 	}
 	target, err := url.Parse(rawURL)
-	if err != nil || target.Host == "" || target.User != nil {
+	if err != nil || target.User != nil {
+		return false
+	}
+	if target.Host == "" {
 		return false
 	}
 	if strings.EqualFold(target.Host, base.Host) {
-		return true
+		return strings.EqualFold(target.Scheme, base.Scheme)
 	}
 	if !strings.EqualFold(target.Scheme, "https") {
 		return false

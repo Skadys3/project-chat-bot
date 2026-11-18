@@ -15,7 +15,9 @@
 #   DB_PATH                 default db/eho.db
 #   DB_PASSWORD             required
 #   BACKUP_DIR              default <repo>/backups (host path, mounted at
-#                           /backups in Docker via docker-compose.yml)
+#                           /backups in Docker via docker-compose.yml).
+#                           Avoid /mnt/<letter> (drvfs): chmod does not protect
+#                           files there; use ~/eho-backups inside WSL.
 #   BACKUP_MODE             auto (default), host or docker
 #   BACKUP_RETENTION_DAYS   default 14 (0 disables pruning)
 #   APP_DIR                 directory used to resolve a relative DB_PATH
@@ -92,6 +94,16 @@ detect_mode() {
     esac
 }
 
+# /mnt/<буква> — диск Windows (drvfs): chmod не защищает файлы, а бэкап
+# должен быть недоступен другим пользователям. Предупреждаем, но не падаем.
+warn_if_windows_backup_dir() {
+    case "$BACKUP_DIR" in
+        /mnt/[A-Za-z]|/mnt/[A-Za-z]/*)
+            echo "backup: ВНИМАНИЕ: BACKUP_DIR=$BACKUP_DIR на диске Windows (/mnt/...): права файлов бэкапа на этом диске не защищены; лучше хранить бэкапы в каталоге внутри WSL (~/eho-backups) и копировать на другой диск." >&2
+            ;;
+    esac
+}
+
 MODE="backup"
 VERIFY_FILE=""
 case "${1:-}" in
@@ -116,6 +128,7 @@ case "${1:-}" in
 esac
 
 BACKUP_MODE_RESOLVED="$(detect_mode)"
+warn_if_windows_backup_dir
 
 if [[ "$MODE" == "config" ]]; then
     echo "mode=$BACKUP_MODE_RESOLVED"

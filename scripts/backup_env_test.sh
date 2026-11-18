@@ -67,6 +67,16 @@ out="$(ENV_FILE="$tmp_env" BACKUP_MODE=docker DB_PASSWORD=secret \
 out="$(ENV_FILE="$tmp_env" BACKUP_MODE= bash "$backup_script" --print-config)"
 [[ "$out" == *"mode=host"* ]] || fail "пустой env BACKUP_MODE должен браться из .env"
 
+# drvfs (/mnt/c): chmod не защищает бэкапы, скрипт советует каталог в WSL.
+out="$(ENV_FILE="$tmp_env" BACKUP_MODE=host DB_PASSWORD=secret \
+    BACKUP_DIR=/mnt/c/backups bash "$backup_script" --print-config 2>&1)"
+[[ "$out" == *"права файлов бэкапа на этом диске не защищены"* ]] || fail "нет предупреждения для /mnt/c"
+[[ "$out" == *"~/eho-backups"* ]] || fail "нет совета хранить бэкапы в ~/eho-backups"
+
+out="$(ENV_FILE="$tmp_env" BACKUP_MODE=host DB_PASSWORD=secret \
+    BACKUP_DIR=/srv/backups bash "$backup_script" --print-config 2>&1)"
+[[ "$out" != *"не защищены"* ]] || fail "предупреждение не должно появляться вне /mnt"
+
 if ENV_FILE="$tmp_env" BACKUP_MODE=bogus bash "$backup_script" --print-config >/dev/null 2>&1; then
     fail "недопустимый BACKUP_MODE должен завершаться ошибкой"
 fi

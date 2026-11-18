@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -1854,6 +1855,10 @@ func AppendMidsToUnic(unicID int64, mids []string) error {
 	return tx.Commit()
 }
 
+// chmodFile отделён для тестов: на drvfs (/mnt/c) и некоторых ФС chmod
+// возвращает EPERM/ENOTSUP, и это не должно ломать созданный бэкап.
+var chmodFile = os.Chmod
+
 // VacuumInto записывает согласованный шифрованный снимок базы в dest.
 // Файл создаётся с правами 0600: бэкап содержит те же секреты, что и БД.
 func VacuumInto(dest string) error {
@@ -1868,8 +1873,13 @@ func VacuumInto(dest string) error {
 	if _, err := d.Exec(`VACUUM INTO '` + escaped + `'`); err != nil {
 		return fmt.Errorf("vacuum into %s: %w", dest, err)
 	}
-	if err := os.Chmod(dest, 0600); err != nil {
-		return fmt.Errorf("chmod backup: %w", err)
+	if err := chmodFile(dest, 0600); err != nil {
+		if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.ENOTSUP) {
+			slog.Warn("не удалось выставить права 0600 на файл бэкапа: ФС не поддерживает chmod",
+				"path", dest, "error", err)
+		} else {
+			return fmt.Errorf("chmod backup: %w", err)
+		}
 	}
 	return nil
 }

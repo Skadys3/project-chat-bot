@@ -247,6 +247,7 @@ func TestUploadURLAllowed(t *testing.T) {
 		want bool
 	}{
 		{name: "same host", url: "https://platform-api2.max.ru/upload", want: true},
+		{name: "same host http", url: "http://platform-api2.max.ru/upload", want: false},
 		{name: "max.ru", url: "https://max.ru/upload", want: true},
 		{name: "subdomain", url: "https://cdn.max.ru/upload", want: true},
 		{name: "http subdomain", url: "http://cdn.max.ru/upload", want: false},
@@ -300,7 +301,7 @@ func TestUploadAuthAllowed(t *testing.T) {
 		want   bool
 	}{
 		{name: "same host", target: "https://platform-api2.max.ru/upload", want: true},
-		{name: "same host http", target: "http://platform-api2.max.ru/upload", want: true},
+		{name: "same host http", target: "http://platform-api2.max.ru/upload", want: false},
 		{name: "same host different port", target: "https://platform-api2.max.ru:8443/upload", want: false},
 		{name: "max.ru host without opt-in", target: "https://cdn.max.ru/upload", want: false},
 		{name: "userinfo", target: "https://max.ru@evil.example/upload", want: false},
@@ -315,6 +316,59 @@ func TestUploadAuthAllowed(t *testing.T) {
 			assert.Equal(t, tc.want, client.uploadAuthAllowed(tc.target))
 		})
 	}
+}
+
+// TestUploadSchemesFollowBaseURL фиксирует: http допустим только при
+// http-base (httptest), иначе тот же хост по http отклоняется.
+func TestUploadSchemesFollowBaseURL(t *testing.T) {
+	httpBase := NewWithOptions("token", WithBaseURL("http://127.0.0.1:3000"))
+	httpsBase := NewWithOptions("token", WithBaseURL("https://platform-api2.max.ru"))
+	tests := []struct {
+		name        string
+		client      *Client
+		target      string
+		urlAllowed  bool
+		authAllowed bool
+	}{
+		{name: "http base and http target", client: httpBase, target: "http://127.0.0.1:3000/upload", urlAllowed: true, authAllowed: true},
+		{name: "http base and https target", client: httpBase, target: "https://127.0.0.1:3000/upload", urlAllowed: false, authAllowed: false},
+		{name: "https base and http target", client: httpsBase, target: "http://platform-api2.max.ru/upload", urlAllowed: false, authAllowed: false},
+		{name: "https base and https target", client: httpsBase, target: "https://platform-api2.max.ru/upload", urlAllowed: true, authAllowed: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.urlAllowed, tc.client.uploadURLAllowed(tc.target))
+			assert.Equal(t, tc.authAllowed, tc.client.uploadAuthAllowed(tc.target))
+		})
+	}
+}
+
+func TestUploadRejectsHTTPDowngradeOnSameHost(t *testing.T) {
+	var requests, downgraded int32
+	transport := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		atomic.AddInt32(&requests, 1)
+		if r.URL.Scheme == "http" {
+			atomic.AddInt32(&downgraded, 1)
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"url":"http://platform-api2.max.ru/upload"}`)),
+			Request:    r,
+		}, nil
+	})
+
+	client := NewWithOptions("test-token",
+		WithBaseURL("https://platform-api2.max.ru"),
+		WithRetryDelay(0),
+		WithHTTPClient(&http.Client{Transport: transport}),
+	)
+	_, err := client.Upload(context.Background(), strings.NewReader("payload"), "file.txt", "text/plain")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "untrusted host")
+	assert.Zero(t, atomic.LoadInt32(&downgraded), "токен не должен уходить по http")
+	assert.EqualValues(t, 1, atomic.LoadInt32(&requests), "запрос на http-адрес не выполняется")
 }
 
 // TestUploadOmitsTokenOnForeignPort проверяет (б): адрес загрузки может быть

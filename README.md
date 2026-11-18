@@ -433,6 +433,17 @@ go build -trimpath -o eho-center .
 - `host` — прежний путь через `sqlcipher` CLI для systemd или локального запуска; расположение базы не меняется.
 - `auto` (по умолчанию) — `docker`, если compose-сервис запущен (`docker compose ps --status running --services` содержит `eho-center`), иначе `host`. Если контейнер остановлен, укажите `BACKUP_MODE=docker` явно.
 
+**Не храните бэкапы на диске Windows в WSL (`/mnt/c` и другие `/mnt/<буква>`).** Это drvfs: `chmod 0600` там не защищает файлы, права не применяются, а `VACUUM INTO` может завершиться ошибкой прав. Скрипт выводит предупреждение, но не останавливается. Держите каталог внутри WSL и копируйте готовые файлы на другой диск:
+
+```bash
+mkdir -p ~/eho-backups
+sudo chown 10001:10001 ~/eho-backups
+sudo chmod 700 ~/eho-backups
+BACKUP_DIR=$HOME/eho-backups BACKUP_MODE=docker bash scripts/backup.sh
+```
+
+`$HOME` внутри WSL — это ext4, где `0600` действительно работает; `BACKUP_DIR` из окружения перекрывает значение из `.env`.
+
 Приоритет параметров: **переменные окружения перекрывают `.env`**; `.env` читается как данные и не исполняется. При запуске из cron или systemd помните, что `EnvironmentFile`/cron может задать другой `DB_PASSWORD`, `DB_PATH` или `BACKUP_DIR`, чем `.env`, — победят значения окружения. Проверить итоговые пути без обращения к базе: `scripts/backup.sh --print-config`.
 
 На хосте для `host`-режима должен быть установлен `sqlcipher` CLI:

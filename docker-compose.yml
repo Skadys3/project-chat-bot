@@ -26,9 +26,9 @@ services:
       # Каталог должен быть доступен на запись UID 10001 (см. README).
       - ${BACKUP_DIR:-./backups}:/backups
     init: true
-    # Корень образа только для чтения. Все записи идут в volume ./db и tmpfs /tmp.
+    # Корень образа только для чтения. Все записи идут в том eho-db и tmpfs /tmp.
     read_only: true
-    # Bootstrap-пароль лежит в томе ./db рядом с БД и переживает restart,
+    # Bootstrap-пароль лежит в томе eho-db рядом с БД и переживает restart,
     # tmpfs нужен только для временных файлов загрузок (2 × MAX_UPLOAD_MB).
     tmpfs:
       - /tmp:rw,nosuid,nodev,noexec,size=768m,mode=1777
