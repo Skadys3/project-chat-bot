@@ -186,7 +186,11 @@ func TestBroadcastCancel(t *testing.T) {
 	started := make(chan struct{}, 1)
 	manager := setupQueueTest(t, func(w http.ResponseWriter, r *http.Request) {
 		started <- struct{}{}
-		<-r.Context().Done()
+		select {
+		case <-r.Context().Done():
+		case <-time.After(time.Second):
+		}
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid-ok"}}}`))
 	})
 
 	id, err := manager.Create(
