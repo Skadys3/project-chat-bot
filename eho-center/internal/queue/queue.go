@@ -20,8 +20,7 @@ import (
 )
 
 const (
-	tempStorageTTL = 7 * 24 * time.Hour
-	cleanupPeriod  = 6 * time.Hour
+	cleanupPeriod = 6 * time.Hour
 )
 
 // Attachment — готовое к отправке вложение (токен уже получен).
@@ -107,7 +106,7 @@ func (m *Manager) Start() {
 }
 
 func (m *Manager) cleanupTempStorage() {
-	removed, err := database.CleanOldTempFiles(time.Now().UTC().Add(-tempStorageTTL))
+	removed, err := database.CleanOldTempFiles(time.Now().UTC().Add(-database.UploadCacheTTL))
 	if err != nil {
 		slog.Error("failed to clean temporary storage", "error", err)
 		return
@@ -523,8 +522,9 @@ func taskName(kind string) string {
 }
 
 func truncateError(value string) string {
-	if len(value) > 500 {
-		return value[:500]
+	runes := []rune(value)
+	if len(runes) > 500 {
+		return string(runes[:500])
 	}
 	return value
 }

@@ -17,13 +17,14 @@ import (
 const claimPerTick = 100
 
 type scheduledPayload struct {
-	Text   string   `json:"text"`
-	ChatID []string `json:"chatid"`
-	Names  []string `json:"names"`
-	Sizes  []int64  `json:"sizes"`
-	Types  []string `json:"types"`
-	Tokens []string `json:"tokens"`
-	Delay  int      `json:"delay"`
+	Text    string                   `json:"text"`
+	ChatID  []string                 `json:"chatid"`
+	Uploads []database.NewAttachment `json:"uploads"`
+	Names   []string                 `json:"names,omitempty"`
+	Sizes   []int64                  `json:"sizes,omitempty"`
+	Types   []string                 `json:"types,omitempty"`
+	Tokens  []string                 `json:"tokens,omitempty"`
+	Delay   int                      `json:"delay"`
 }
 
 // Scheduler связывает таблицу scheduled_messages с очередью рассылок.
@@ -90,23 +91,18 @@ func (s *Scheduler) processDue(ctx context.Context) {
 			continue
 		}
 
-		message := queue.Message{
-			Text:    payload.Text,
-			ChatIDs: payload.ChatID,
-			Names:   payload.Names,
-			Sizes:   payload.Sizes,
-			Types:   payload.Types,
-			Delay:   payload.Delay,
+		uploads := payload.Uploads
+		if len(uploads) == 0 {
+			uploads = legacyScheduledUploads(payload)
 		}
-		for i, token := range payload.Tokens {
-			attachmentType := "file"
-			if i < len(payload.Types) && payload.Types[i] != "" {
-				attachmentType = payload.Types[i]
-			}
-			message.Attachments = append(message.Attachments, queue.Attachment{
-				Type:  attachmentType,
-				Token: token,
-			})
+		message := queue.Message{
+			Text:        payload.Text,
+			ChatIDs:     payload.ChatID,
+			Names:       uploadNames(uploads),
+			Sizes:       uploadSizes(uploads),
+			Types:       uploadTypes(uploads),
+			Attachments: uploadsToQueueAttachments(uploads),
+			Delay:       payload.Delay,
 		}
 
 		if _, err := s.manager.Create(task.UserID, "schedule", message, task.ID); err != nil {
@@ -116,4 +112,54 @@ func (s *Scheduler) processDue(ctx context.Context) {
 		}
 		slog.Info("scheduled message enqueued", "scheduled_id", task.ID, "recipient_count", len(payload.ChatID))
 	}
+}
+
+func legacyScheduledUploads(payload scheduledPayload) []database.NewAttachment {
+	uploads := make([]database.NewAttachment, 0, len(payload.Tokens))
+	for i, token := range payload.Tokens {
+		upload := database.NewAttachment{Token: token, Type: "file"}
+		if i < len(payload.Names) {
+			upload.Name = payload.Names[i]
+		}
+		if i < len(payload.Sizes) {
+			upload.Size = payload.Sizes[i]
+		}
+		if i < len(payload.Types) && payload.Types[i] != "" {
+			upload.Type = payload.Types[i]
+		}
+		uploads = append(uploads, upload)
+	}
+	return uploads
+}
+
+func uploadNames(uploads []database.NewAttachment) []string {
+	values := make([]string, 0, len(uploads))
+	for _, upload := range uploads {
+		values = append(values, upload.Name)
+	}
+	return values
+}
+
+func uploadSizes(uploads []database.NewAttachment) []int64 {
+	values := make([]int64, 0, len(uploads))
+	for _, upload := range uploads {
+		values = append(values, upload.Size)
+	}
+	return values
+}
+
+func uploadTypes(uploads []database.NewAttachment) []string {
+	values := make([]string, 0, len(uploads))
+	for _, upload := range uploads {
+		values = append(values, upload.Type)
+	}
+	return values
+}
+
+func uploadsToQueueAttachments(uploads []database.NewAttachment) []queue.Attachment {
+	attachments := make([]queue.Attachment, 0, len(uploads))
+	for _, upload := range uploads {
+		attachments = append(attachments, queue.Attachment{Type: upload.Type, Token: upload.Token})
+	}
+	return attachments
 }

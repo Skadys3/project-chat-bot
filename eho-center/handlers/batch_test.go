@@ -109,6 +109,36 @@ func TestScheduleMessagesAcceptsRFC3339AndRejectsLocalFormat(t *testing.T) {
 	assert.Contains(t, payload["error"], "Неверный формат")
 }
 
+func TestScheduleMessagesStoresHashUploadsInOrder(t *testing.T) {
+	initHandlersDB(t)
+	require.NoError(t, database.AddChat("chat-a", "Address", "Street", "1", "UK"))
+	require.NoError(t, database.AddTempStorage("first.pdf", 11, "token-first", "file", "hash-first"))
+	require.NoError(t, database.AddTempStorage("second.png", 22, "token-second", "image", "hash-second"))
+
+	body, err := json.Marshal(map[string]any{
+		"text": "hello", "chatid": []string{"chat-a"},
+		"hashes":       []string{"hash-second", "hash-first", "hash-second"},
+		"scheduled_at": time.Now().Add(time.Hour).UTC().Format(time.RFC3339),
+		"names":        []string{"spoofed"}, "sizes": []int64{1}, "types": []string{"audio"},
+	})
+	require.NoError(t, err)
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(ScheduleMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/schedule-message", body))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var raw string
+	require.NoError(t, database.GetDB().QueryRow(`SELECT payload FROM scheduled_messages`).Scan(&raw))
+	var payload struct {
+		Uploads []database.NewAttachment `json:"uploads"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(raw), &payload))
+	require.Len(t, payload.Uploads, 2)
+	assert.Equal(t, "token-second", payload.Uploads[0].Token)
+	assert.Equal(t, "second.png", payload.Uploads[0].Name)
+	assert.Equal(t, "image", payload.Uploads[0].Type)
+	assert.Equal(t, "token-first", payload.Uploads[1].Token)
+}
+
 func TestGetSearchUsesOnlyGETAndQuery(t *testing.T) {
 	initHandlersDB(t)
 	require.NoError(t, database.AddChat("chat-1", "Address 1", "Street 1", "1", "UK-1"))
@@ -141,7 +171,7 @@ func TestScheduleMessagesRejectsInvalidTime(t *testing.T) {
 		message string
 	}{
 		{"past", time.Now().Add(-time.Hour).UTC().Format(time.RFC3339), "прошло"},
-		{"horizon", time.Now().Add(400 * 24 * time.Hour).UTC().Format(time.RFC3339), "365 дней"},
+		{"horizon", time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339), "6 дней"},
 		{"broken", "not-a-date", "Неверный формат"},
 	}
 
@@ -426,6 +456,33 @@ func TestSendMessagesSuccess(t *testing.T) {
 	assert.Equal(t, 1, broadcasts)
 }
 
+func TestSendMessagesResolvesDeduplicatedHashesInOrder(t *testing.T) {
+	initHandlersDB(t)
+	require.NoError(t, database.AddChat("chat-a", "Address", "Street", "1", "UK"))
+	require.NoError(t, database.AddTempStorage("first.pdf", 11, "token-first", "file", "hash-first"))
+	require.NoError(t, database.AddTempStorage("second.png", 22, "token-second", "image", "hash-second"))
+	configureTestQueue(t)
+
+	body, err := json.Marshal(map[string]any{
+		"text": "hello", "chatid": []string{"chat-a"},
+		"hashes": []string{"hash-second", "hash-first", "hash-second"},
+		"names":  []string{"spoofed"}, "types": []string{"audio"},
+	})
+	require.NoError(t, err)
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(SendMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/send-message", body))
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var raw string
+	require.NoError(t, database.GetDB().QueryRow(`SELECT payload FROM broadcasts`).Scan(&raw))
+	var message queue.Message
+	require.NoError(t, json.Unmarshal([]byte(raw), &message))
+	require.Len(t, message.Attachments, 2)
+	assert.Equal(t, []string{"token-second", "token-first"}, []string{message.Attachments[0].Token, message.Attachments[1].Token})
+	assert.Equal(t, []string{"image", "file"}, message.Types)
+	assert.Equal(t, []string{"second.png", "first.pdf"}, message.Names)
+}
+
 func TestSendMessagesDeduplicatesRecipients(t *testing.T) {
 	initHandlersDB(t)
 	require.NoError(t, database.AddChat("chat-a", "Address", "Street", "1", "UK"))
@@ -512,6 +569,49 @@ func TestEditMessagesResolvesNewAttachmentsByHash(t *testing.T) {
 	require.Len(t, messages[0].Attachments, 1)
 	assert.Equal(t, "new.pdf", messages[0].Attachments[0].Name)
 	assert.Equal(t, "hash-token", messages[0].Attachments[0].Token)
+}
+
+func TestEditMessagesKeepsSelectedAttachmentByRowID(t *testing.T) {
+	initHandlersDB(t)
+	var received map[string]any
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		received = map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&received)
+		w.WriteHeader(http.StatusOK)
+	})
+	require.NoError(t, database.AddTempStorage("old.pdf", 8, "old-token", "file", "old-hash"))
+	unicID, err := database.AddNewMessagesInf(
+		[]string{"mid-keep"}, "old", []string{"old.pdf"}, []int64{8}, []string{"old-token"}, []string{"file"}, 1,
+	)
+	require.NoError(t, err)
+	messages, _, err := database.GetMessagesPage(1, 0, "", "")
+	require.NoError(t, err)
+	require.Len(t, messages[0].Attachments, 1)
+	keepID := messages[0].Attachments[0].ID
+	require.NoError(t, database.AddTempStorage("new.png", 9, "new-token", "image", "new-hash"))
+
+	body, err := json.Marshal(map[string]any{
+		"text": "edited", "unic_id": unicID,
+		"keep_attachment_ids": []int64{keepID}, "hashes": []string{"new-hash"},
+		"names": []string{"spoofed"}, "sizes": []int64{1}, "types": []string{"audio"}, "file_unic_id": []int64{0},
+	})
+	require.NoError(t, err)
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-message", body))
+	require.Equal(t, http.StatusOK, rr.Code)
+	assert.True(t, decodeBody(t, rr)["success"].(bool))
+
+	rawAttachments, ok := received["attachments"].([]any)
+	require.True(t, ok)
+	require.Len(t, rawAttachments, 2)
+	assert.Equal(t, "old-token", rawAttachments[0].(map[string]any)["payload"].(map[string]any)["token"])
+	assert.Equal(t, "new-token", rawAttachments[1].(map[string]any)["payload"].(map[string]any)["token"])
+
+	messages, _, err = database.GetMessagesPage(1, 0, "", "")
+	require.NoError(t, err)
+	require.Len(t, messages[0].Attachments, 2)
+	assert.Equal(t, keepID, messages[0].Attachments[0].ID)
+	assert.Equal(t, "new-token", messages[0].Attachments[1].Token)
 }
 
 func TestEditMessagesRejectsUnknownHash(t *testing.T) {

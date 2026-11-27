@@ -56,10 +56,9 @@ func TestProcessDueEnqueuesScheduledMessage(t *testing.T) {
 	initSchedulerDB(t)
 
 	payload, err := json.Marshal(scheduledPayload{
-		Text:   "hello",
-		ChatID: []string{"chat-1"},
-		Tokens: []string{"token-1"},
-		Types:  []string{"file"},
+		Text:    "hello",
+		ChatID:  []string{"chat-1"},
+		Uploads: []database.NewAttachment{{Name: "doc.pdf", Size: 12, Token: "token-1", Type: "file"}},
 	})
 	require.NoError(t, err)
 
@@ -78,6 +77,26 @@ func TestProcessDueEnqueuesScheduledMessage(t *testing.T) {
 	require.NoError(t, database.GetDB().QueryRow(
 		`SELECT payload FROM broadcasts WHERE id = ?`, broadcastID).Scan(&storedPayload))
 	assert.Contains(t, storedPayload, "hello")
+}
+
+func TestProcessDuePreservesLegacyAttachmentPayload(t *testing.T) {
+	initSchedulerDB(t)
+	payload := `{"text":"hello","chatid":["chat-1"],"names":["doc.pdf"],"sizes":[12],"types":["file"],"tokens":["legacy-token"]}`
+	due := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
+	id, err := database.AddScheduledMessage(42, due, payload)
+	require.NoError(t, err)
+
+	s := New(newTestManager(t), time.Minute)
+	s.processDue(context.Background())
+	_, broadcastID := scheduledStatus(t, id)
+	assert.NotZero(t, broadcastID)
+	var raw string
+	require.NoError(t, database.GetDB().QueryRow(`SELECT payload FROM broadcasts WHERE id = ?`, broadcastID).Scan(&raw))
+	var message queue.Message
+	require.NoError(t, json.Unmarshal([]byte(raw), &message))
+	require.Len(t, message.Attachments, 1)
+	assert.Equal(t, "legacy-token", message.Attachments[0].Token)
+	assert.Equal(t, []string{"doc.pdf"}, message.Names)
 }
 
 func TestProcessDueMarksInvalidPayloadAsError(t *testing.T) {

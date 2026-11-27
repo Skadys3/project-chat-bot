@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -88,6 +89,7 @@ type Chat struct {
 }
 
 type Attachment struct {
+	ID    int64  `json:"id"`
 	Name  string `json:"name"`
 	Size  int64  `json:"size"`
 	Token string `json:"token"`
@@ -96,10 +98,10 @@ type Attachment struct {
 }
 
 type NewAttachment struct {
-	Name  string
-	Size  int64
-	Token string
-	Type  string
+	Name  string `json:"name"`
+	Size  int64  `json:"size"`
+	Token string `json:"token"`
+	Type  string `json:"type"`
 }
 
 type UnicMessage struct {
@@ -110,6 +112,8 @@ type UnicMessage struct {
 }
 
 var defaultDB *DB
+
+const UploadCacheTTL = 7 * 24 * time.Hour
 
 // ErrNotADatabase означает, что файл существует, но SQLCipher не смог его
 // расшифровать. Почти всегда это неверный DB_PASSWORD, а не повреждение:
@@ -145,12 +149,7 @@ func Open(cfg Config) (*DB, error) {
 	}
 
 	// _pragma_key применяется к каждому соединению из пула автоматически.
-	dsn := fmt.Sprintf(
-		"file:%s?_pragma_key=%s&_pragma_cipher_page_size=%d&_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL&_synchronous=NORMAL",
-		cfg.Path,
-		url.QueryEscape(cfg.Password),
-		cfg.CipherPageSize,
-	)
+	dsn := databaseDSN(cfg.Path, cfg.Password, cfg.CipherPageSize)
 
 	sqlDB, err := sql.Open("sqlite3", dsn)
 	if err != nil {
@@ -179,6 +178,37 @@ func Open(cfg Config) (*DB, error) {
 	}
 
 	return &DB{DB: sqlDB, path: cfg.Path}, nil
+}
+
+func databaseDSN(path, password string, cipherPageSize int) string {
+	fileURL := sqliteFileURL(path)
+	query := url.Values{}
+	query.Set("_pragma_key", password)
+	query.Set("_pragma_cipher_page_size", strconv.Itoa(cipherPageSize))
+	query.Set("_busy_timeout", "5000")
+	query.Set("_foreign_keys", "on")
+	query.Set("_journal_mode", "WAL")
+	query.Set("_synchronous", "NORMAL")
+	fileURL.RawQuery = query.Encode()
+	return fileURL.String()
+}
+
+func readOnlyDatabaseDSN(path, password string) string {
+	fileURL := sqliteFileURL(path)
+	query := url.Values{}
+	query.Set("mode", "ro")
+	query.Set("_pragma_key", password)
+	query.Set("_busy_timeout", "5000")
+	fileURL.RawQuery = query.Encode()
+	return fileURL.String()
+}
+
+func sqliteFileURL(path string) url.URL {
+	path = filepath.ToSlash(path)
+	if len(path) >= 3 && path[1] == ':' && path[2] == '/' {
+		path = "/" + path
+	}
+	return url.URL{Scheme: "file", Path: path}
 }
 
 // applyMigrations применяет встроенные SQL-миграции, каждую в своей транзакции.
@@ -493,11 +523,6 @@ func GetChatsPage(id, address, street, house, uk string, limit, offset int) ([]C
 }
 
 // GetChats оставлен для вызовов, которым нужен полный список.
-func GetChats(id, address, street, house, uk string) ([]Chat, error) {
-	chats, _, err := GetChatsPage(id, address, street, house, uk, 0, 0)
-	return chats, err
-}
-
 func AddChat(id, address, street, house, uk string) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {
@@ -766,8 +791,8 @@ func loadAttachments(d *DB, messages []UnicMessage) error {
 	}
 
 	rows, err := d.Query(
-		`SELECT unic_id, name, size, token, type, date FROM attachments WHERE unic_id IN (`+
-			strings.Join(placeholders, ",")+`) ORDER BY unic_id, name`,
+		`SELECT unic_id, id, name, size, token, type, date FROM attachments WHERE unic_id IN (`+
+			strings.Join(placeholders, ",")+`) ORDER BY unic_id, id`,
 		args...)
 	if err != nil {
 		return err
@@ -779,7 +804,7 @@ func loadAttachments(d *DB, messages []UnicMessage) error {
 			unicID int64
 			a      Attachment
 		)
-		if err := rows.Scan(&unicID, &a.Name, &a.Size, &a.Token, &a.Type, &a.Date); err != nil {
+		if err := rows.Scan(&unicID, &a.ID, &a.Name, &a.Size, &a.Token, &a.Type, &a.Date); err != nil {
 			return err
 		}
 		if i, ok := positions[unicID]; ok {
@@ -790,11 +815,6 @@ func loadAttachments(d *DB, messages []UnicMessage) error {
 }
 
 // GetMessagesDB оставлен для вызовов, которым нужна вся история.
-func GetMessagesDB() ([]UnicMessage, error) {
-	messages, _, err := GetMessagesPage(0, 0, "", "")
-	return messages, err
-}
-
 func UpdateUnicMessage(text string, attachments int, unicID int64) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {
@@ -1023,35 +1043,11 @@ func GetTokenByHash(hash string) (string, error) {
 		return "", fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
 	}
 	var token string
-	err := d.QueryRow(`SELECT token FROM temp_storage WHERE hash = ? LIMIT 1`, hash).Scan(&token)
+	err := d.QueryRow(
+		`SELECT token FROM temp_storage WHERE hash = ? AND created_at >= ? LIMIT 1`,
+		hash, time.Now().UTC().Add(-UploadCacheTTL).Format(time.RFC3339),
+	).Scan(&token)
 	return token, err
-}
-
-// GetTokensByHashes возвращает токены в порядке переданных hash-значений.
-// Запросы выполняются по одному: встроенный SQLCipher не всегда содержит
-// расширение JSON1, поэтому json_each здесь не используется.
-func GetTokensByHashes(hashes []string) ([]string, error) {
-	d := defaultDB
-	if d == nil || d.DB == nil {
-		return nil, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
-	}
-	if len(hashes) == 0 {
-		return nil, nil
-	}
-
-	tokens := make([]string, 0, len(hashes))
-	for _, hash := range hashes {
-		var token string
-		err := d.QueryRow(`SELECT token FROM temp_storage WHERE hash = ? LIMIT 1`, hash).Scan(&token)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("ошибка при получении токенов по hash: %w", err)
-		}
-		tokens = append(tokens, token)
-	}
-	return tokens, nil
 }
 
 // GetUploadsByHashes возвращает параметры ранее загруженных файлов по SHA-256
@@ -1066,11 +1062,17 @@ func GetUploadsByHashes(hashes []string) ([]NewAttachment, error) {
 		return nil, nil
 	}
 
+	cutoff := time.Now().UTC().Add(-UploadCacheTTL).Format(time.RFC3339)
 	uploads := make([]NewAttachment, 0, len(hashes))
+	seen := make(map[string]struct{}, len(hashes))
 	for _, hash := range hashes {
+		if _, ok := seen[hash]; ok {
+			continue
+		}
+		seen[hash] = struct{}{}
 		var upload NewAttachment
 		err := d.QueryRow(
-			`SELECT name, size, token, type FROM temp_storage WHERE hash = ? LIMIT 1`, hash).
+			`SELECT name, size, token, type FROM temp_storage WHERE hash = ? AND created_at >= ? LIMIT 1`, hash, cutoff).
 			Scan(&upload.Name, &upload.Size, &upload.Token, &upload.Type)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
@@ -1121,82 +1123,31 @@ func CleanOldTempFiles(cutoff time.Time) (int64, error) {
 	return res.RowsAffected()
 }
 
-func GetTokensFromTempStorage(names []string, sizes []int64, types []string) ([]string, error) {
+//================ ATTACHMENTS====================
+
+func GetAttachmentsByIDs(ids []int64, unicID int64) ([]Attachment, error) {
 	d := defaultDB
 	if d == nil || d.DB == nil {
 		return nil, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
 	}
-
-	if len(names) != len(sizes) || len(names) != len(types) {
-		return nil, errors.New("все три массива должны быть одной длины")
-	}
-
-	// SQLCipher может быть собран без JSON1, поэтому не используем json_each.
-	// Список вложений невелик, отдельные запросы предсказуемы и сохраняют порядок.
-	tokens := make([]string, 0, len(names))
-	for i := range names {
-		var token string
-		err := d.QueryRow(
-			`SELECT token FROM temp_storage
-			 WHERE name = ? AND size = ? AND type = ? LIMIT 1`,
-			names[i], sizes[i], types[i]).Scan(&token)
-		if errors.Is(err, sql.ErrNoRows) {
+	attachments := make([]Attachment, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
 			continue
 		}
+		seen[id] = struct{}{}
+		var attachment Attachment
+		err := d.QueryRow(
+			`SELECT id, name, size, token, type, date FROM attachments WHERE id = ? AND unic_id = ?`,
+			id, unicID,
+		).Scan(&attachment.ID, &attachment.Name, &attachment.Size, &attachment.Token, &attachment.Type, &attachment.Date)
 		if err != nil {
-			return nil, fmt.Errorf("ошибка при получении токена из временного хранилища: %w", err)
+			return nil, err
 		}
-		tokens = append(tokens, token)
+		attachments = append(attachments, attachment)
 	}
-	return tokens, nil
-}
-
-// CleanTempFiles удаляет из временного хранилища только те файлы,
-// которые были успешно отправлены. Остальные остаются нетронутыми.
-func CleanTempFiles(names []string, sizes []int64, types []string) error {
-	d := defaultDB
-	if d == nil || d.DB == nil {
-		return fmt.Errorf("database: соединение не инициализировано")
-	}
-
-	tx, err := d.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	for i := range names {
-		if i >= len(sizes) || i >= len(types) {
-			break
-		}
-		_, err := tx.Exec(
-			`DELETE FROM temp_storage WHERE name = ? AND size = ? AND type = ?`,
-			names[i], sizes[i], types[i],
-		)
-		if err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-//================ ATTACHMENTS====================
-
-func GetTokenFromAttachments(name string, size int64, typeStr string, unicID int64) (string, error) {
-	d := defaultDB
-	if d == nil || d.DB == nil {
-		return "", fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
-	}
-
-	var token string
-	err := d.QueryRow(
-		`SELECT token FROM attachments
-		 WHERE name = ? AND size = ? AND type = ? AND unic_id = ?`,
-		name, size, typeStr, unicID).Scan(&token)
-	if err != nil {
-		return "", err
-	}
-	return token, nil
+	return attachments, nil
 }
 
 func NotDeleteOldAttachments(oldTokens []string, unicID int64) error {
@@ -1249,6 +1200,48 @@ func AddNewAttachments(tokens []string, names []string, sizes []int64, types []s
 		if _, err := tx.Exec(
 			`INSERT INTO attachments(name, size, token, type, unic_id, date) VALUES(?, ?, ?, ?, ?, ?)`,
 			names[i], sizes[i], tokens[i], types[i], unicID, date); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func ReplaceAttachments(keepIDs []int64, uploads []NewAttachment, unicID int64) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: соединение не инициализировано")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if len(keepIDs) == 0 {
+		if _, err := tx.Exec(`DELETE FROM attachments WHERE unic_id = ?`, unicID); err != nil {
+			return err
+		}
+	} else {
+		placeholders := make([]string, len(keepIDs))
+		args := make([]any, 0, len(keepIDs)+1)
+		args = append(args, unicID)
+		for i, id := range keepIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		if _, err := tx.Exec(`DELETE FROM attachments WHERE unic_id = ? AND id NOT IN (`+strings.Join(placeholders, ",")+")", args...); err != nil {
+			return err
+		}
+	}
+	var date string
+	if err := tx.QueryRow(`SELECT date FROM unic_messages WHERE unic_id = ?`, unicID).Scan(&date); err != nil {
+		return err
+	}
+	for _, upload := range uploads {
+		if _, err := tx.Exec(
+			`INSERT INTO attachments(name, size, token, type, unic_id, date) VALUES(?, ?, ?, ?, ?, ?)`,
+			upload.Name, upload.Size, upload.Token, upload.Type, unicID, date,
+		); err != nil {
 			return err
 		}
 	}
@@ -1891,8 +1884,7 @@ func VacuumInto(dest string) error {
 // VerifyBackup открывает копию только для чтения и проверяет целостность и
 // обязательные таблицы. Миграции не применяются: бэкап не изменяется.
 func VerifyBackup(path, password string) error {
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma_key=%s&_busy_timeout=5000",
-		path, url.QueryEscape(password))
+	dsn := readOnlyDatabaseDSN(path, password)
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return err

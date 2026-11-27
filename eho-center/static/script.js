@@ -259,10 +259,8 @@ function get_selected_chatid() {
     return [...document.querySelectorAll('.chat-checkbox:checked')].map(cb => cb.value);
 }
 
-function get_array_files_name(files) { return files.map(file => file.name); }
-function get_array_files_size(files) { return files.map(file => file.size); }
+function get_array_attachment_ids(files) { return files.filter(file => file.id).map(file => Number(file.id)); }
 function get_array_files_type(files) { return files.map(file => file.type); }
-function get_array_files_unic_id(files) { return files.map(file => file.unic_id ? file.unic_id : 0); }
 function get_array_files_hashes(files) { return files.map(file => file.hash || '').filter(Boolean); }
 
 function clearEditCard() {
@@ -505,7 +503,7 @@ function renderMessagesList(messages) {
             editUploadedFiles = [];
             if (msg.attachments) {
                 msg.attachments.forEach(file => {
-                    editUploadedFiles.push({ type: file.type, name: file.name, size: file.size, unic_id: msg.unic_id });
+                    editUploadedFiles.push({ id: file.id, type: file.type, name: file.name, size: file.size, unic_id: msg.unic_id });
                 });
             }
             renderFilesList(editFilesList, editFilesInfo, editUploadedFiles, removeUploadedEditFile);
@@ -845,9 +843,9 @@ function exportExcelFile() { window.location.href = `/api/export/excel?table=cha
 /* ============================================================
    9. ОТПРАВКА / РЕДАКТИРОВАНИЕ СООБЩЕНИЙ
    ============================================================ */
-async function sendMessage(chatId, text, names, sizes, type, hashes) {
+async function sendMessage(chatId, text, hashes) {
     const delay = parseInt(localStorage.getItem('defaultDelay')) || 1000;
-    const data = { chatid: chatId, text: text, names: names, sizes: sizes, types: type, hashes: hashes || [], delay: delay };
+    const data = { chatid: chatId, text: text, hashes: hashes || [], delay: delay };
 
     sendButton.disabled = true; selectAllBtn.disabled = true;
     try {
@@ -861,8 +859,8 @@ async function sendMessage(chatId, text, names, sizes, type, hashes) {
     sendButton.disabled = false; selectAllBtn.disabled = false;
 }
 
-async function editMessage(message, names, sizes, type, unic_id, file_unic_id, hashes) {
-    const data = { unic_id, text: message, names, sizes, types: type, file_unic_id, hashes: hashes || [] };
+async function editMessage(message, unic_id, keep_attachment_ids, hashes) {
+    const data = { unic_id, text: message, keep_attachment_ids, hashes: hashes || [] };
     editSendButton.disabled = true;
     try {
         const result = await runTask('/api/edit-message', data);
@@ -1135,9 +1133,9 @@ function toScheduleUTC(value) {
     return isNaN(date.getTime()) ? value : date.toISOString();
 }
 
-async function scheduleMessage(chatId, text, names, sizes, type, hashes, scheduledAtValue) {
+async function scheduleMessage(chatId, text, hashes, scheduledAtValue) {
     const delay = parseInt(localStorage.getItem('defaultDelay')) || 1000;
-    const data = { chatid: chatId, text, names, sizes, types: type, hashes: hashes || [], scheduled_at: toScheduleUTC(scheduledAtValue), delay: delay };
+    const data = { chatid: chatId, text, hashes: hashes || [], scheduled_at: toScheduleUTC(scheduledAtValue), delay: delay };
 
     sendButton.disabled = true; selectAllBtn.disabled = true;
     try {
@@ -1456,12 +1454,10 @@ sendButton.addEventListener('click', () => {
     if (sendButton.disabled) return;
     const chatId = get_selected_chatid();
     const message = messageInput.value.trim();
-    const names = get_array_files_name(uploadedFiles);
-    const sizes = get_array_files_size(uploadedFiles);
-    const type = get_array_files_type(uploadedFiles);
+    const types = uploadedFiles.map(file => file.type);
 
     let image_video_count = 0; let file_audio_count = 0;
-    for (const t of type) { if (t === "image" || t === "video") image_video_count++; else file_audio_count++; }
+    for (const t of types) { if (t === "image" || t === "video") image_video_count++; else file_audio_count++; }
 
     if (chatId.length === 0) { showStatus('Выберите хотя бы один чат', 'error'); }
     else if ((image_video_count + file_audio_count) > 12) { showStatus('Нельзя отослать больше 12 вложений', 'error'); }
@@ -1474,9 +1470,9 @@ sendButton.addEventListener('click', () => {
         const preview = message.length > 80 ? message.slice(0, 80) + '…' : message;
         showConfirm(`${action} в ${chatId.length} чатов? «${preview}» Вложений: ${uploadedFiles.length}`, () => {
             if (scheduleToggle.checked) {
-                scheduleMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles), scheduledAt.value);
+                scheduleMessage(chatId, message, get_array_files_hashes(uploadedFiles), scheduledAt.value);
             } else {
-                sendMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles));
+                sendMessage(chatId, message, get_array_files_hashes(uploadedFiles));
             }
         });
     }
@@ -1484,14 +1480,9 @@ sendButton.addEventListener('click', () => {
 
 editSendButton.addEventListener('click', () => {
     const message = editText.value.trim();
-    // Существующие вложения отправляем совместимыми массивами, новые — по hash:
-    // сервер возьмёт их имя, размер и тип из temp_storage.
     const existingFiles = editUploadedFiles.filter(f => f.unic_id);
     const newFiles = editUploadedFiles.filter(f => !f.unic_id);
-    const names = get_array_files_name(existingFiles);
-    const sizes = get_array_files_size(existingFiles);
-    const type = get_array_files_type(existingFiles);
-    const file_unic_id = get_array_files_unic_id(existingFiles);
+    const keepAttachmentIDs = get_array_attachment_ids(existingFiles);
     const hashes = newFiles.map(f => f.hash).filter(Boolean);
     const unic_id = unicid.value;
 
@@ -1504,7 +1495,7 @@ editSendButton.addEventListener('click', () => {
     else if (file_audio_count > 1) { showStatus('Больше 1 Файла/Аудио не могут быть в одном сообщении', 'error'); }
     else if (!unic_id) { showStatus('Уникальный ID сообщения не найден', 'error'); }
     else if (newFiles.length > 0 && hashes.length !== newFiles.length) { showStatus('Не все файлы загружены, повторите загрузку', 'error'); }
-    else { editMessage(message, names, sizes, type, Number(unic_id), file_unic_id, hashes); }
+    else { editMessage(message, Number(unic_id), keepAttachmentIDs, hashes); }
 });
 
 editCancleButton.addEventListener('click', clearEditCard);

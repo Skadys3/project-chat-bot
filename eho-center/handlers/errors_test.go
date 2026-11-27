@@ -127,6 +127,25 @@ func TestAddChatHidesDatabaseErrors(t *testing.T) {
 	assert.Contains(t, rr.Body.String(), "Ошибка поиска чата")
 }
 
+func TestAddAndEditChatRejectWhitespaceRequiredFields(t *testing.T) {
+	initHandlersDB(t)
+
+	addBody := `{"chatid":"chat-empty","address":" Address ","street":"   ","house":"1","uk":"UK"}`
+	addReq := httptest.NewRequest(http.MethodPost, "/db/add_chat", strings.NewReader(addBody))
+	addRR := httptest.NewRecorder()
+	AddChatToDb(addRR, addReq)
+	require.Equal(t, http.StatusBadRequest, addRR.Code)
+	assert.False(t, decodeBody(t, addRR)["success"].(bool))
+
+	require.NoError(t, database.AddChat("chat-existing", "Address", "Street", "1", "UK"))
+	editBody := `{"chatid":"chat-existing","address":"   ","street":"Street","house":"1","uk":"UK"}`
+	editReq := httptest.NewRequest(http.MethodPost, "/db/edit_chat", strings.NewReader(editBody))
+	editRR := httptest.NewRecorder()
+	EditChatToDb(editRR, editReq)
+	require.Equal(t, http.StatusBadRequest, editRR.Code)
+	assert.False(t, decodeBody(t, editRR)["success"].(bool))
+}
+
 func TestDecodeErrorsAreGenericAndRespectBodyLimit(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/db/add_chat", strings.NewReader(`{"chatid":`))
 	rr := httptest.NewRecorder()

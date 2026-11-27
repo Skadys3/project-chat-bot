@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	database "eho-center/database_module"
 	"eho-center/internal/maxapi"
@@ -180,6 +182,14 @@ func TestBroadcastPartialFailureAndRetry(t *testing.T) {
 	for _, target := range targets {
 		assert.Equal(t, "sent", target.Status, target.ChatID)
 	}
+}
+
+func TestTruncateErrorUsesRunes(t *testing.T) {
+	value := strings.Repeat("я", 501)
+	got := truncateError(value)
+	assert.Equal(t, 500, utf8.RuneCountInString(got))
+	assert.True(t, utf8.ValidString(got))
+	assert.Equal(t, strings.Repeat("я", 500), got)
 }
 
 func TestBroadcastCancel(t *testing.T) {

@@ -103,6 +103,7 @@ func TestFreshMigrationsCreateSchema(t *testing.T) {
 		"0006_all_messages_unique_mid.sql",
 		"0007_broadcast_target_sending.sql",
 		"0008_clear_sessions.sql",
+		"0009_attachment_ids.sql",
 	}, versions)
 
 	expectedColumns := map[string][]string{
@@ -110,6 +111,7 @@ func TestFreshMigrationsCreateSchema(t *testing.T) {
 		"users":              {"id", "username", "password_hash", "must_change_password", "created_at"},
 		"sessions":           {"token", "user_id", "expires_at", "created_at"},
 		"temp_storage":       {"name", "size", "token", "type", "hash", "created_at"},
+		"attachments":        {"id", "name", "size", "token", "type", "unic_id", "date"},
 		"scheduled_messages": {"id", "scheduled_at", "payload", "status", "created_at", "sent_at", "user_id", "broadcast_id", "started_at"},
 		"broadcasts":         {"id", "user_id", "kind", "payload", "status", "total", "sent", "failed", "scheduled_id", "history_id", "created_at", "started_at", "finished_at"},
 		"broadcast_targets":  {"id", "broadcast_id", "chat_id", "status", "mid", "error", "attempts", "updated_at"},
@@ -151,7 +153,7 @@ func TestMigrationsAreIdempotent(t *testing.T) {
 	})
 	second := migrationVersions(t, GetDB().DB)
 
-	assert.Len(t, first, 8)
+	assert.Len(t, first, 9)
 	assert.Equal(t, first, second)
 }
 
@@ -225,6 +227,14 @@ func createLegacyDB(t *testing.T, path string) {
 func TestMigrationsUpgradeLegacySchema(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	createLegacyDB(t, path)
+	legacyDB, err := sql.Open("sqlite3", testDSN(path))
+	require.NoError(t, err)
+	_, err = legacyDB.Exec(
+		`INSERT INTO attachments(name, size, token, type, unic_id, date) VALUES(?, ?, ?, ?, ?, ?)`,
+		"legacy.pdf", 4, "legacy-token", "file", 1, time.Now().UTC().Format("2006-01-02"),
+	)
+	require.NoError(t, err)
+	require.NoError(t, legacyDB.Close())
 
 	require.NoError(t, Init(Config{Path: path, Password: testDBPassword}))
 	t.Cleanup(func() {
@@ -234,7 +244,13 @@ func TestMigrationsUpgradeLegacySchema(t *testing.T) {
 	})
 	db := GetDB()
 
-	assert.Len(t, migrationVersions(t, db.DB), 8)
+	assert.Len(t, migrationVersions(t, db.DB), 9)
+	var attachmentID int64
+	var attachmentName, attachmentToken string
+	require.NoError(t, db.QueryRow(`SELECT id, name, token FROM attachments`).Scan(&attachmentID, &attachmentName, &attachmentToken))
+	assert.NotZero(t, attachmentID)
+	assert.Equal(t, "legacy.pdf", attachmentName)
+	assert.Equal(t, "legacy-token", attachmentToken)
 	var oldSessions int
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = 'old-session-token'`).Scan(&oldSessions))
 	assert.Zero(t, oldSessions, "migration 0008 must invalidate old raw session tokens")
@@ -320,33 +336,85 @@ func TestMigration0006DedupesHistory(t *testing.T) {
 	assert.Equal(t, []string{"mid-x"}, mids)
 }
 
-func TestGetTokensFromTempStorage(t *testing.T) {
+func TestGetUploadsByHashesPreservesOrderDeduplicatesAndExpires(t *testing.T) {
 	initTestDB(t)
-
 	require.NoError(t, AddTempStorage("a.pdf", 10, "token-a", "file", "hash-a"))
 	require.NoError(t, AddTempStorage("b.png", 20, "token-b", "image", "hash-b"))
 
-	tokens, err := GetTokensFromTempStorage(
-		[]string{"b.png", "a.pdf"}, []int64{20, 10}, []string{"image", "file"})
+	uploads, err := GetUploadsByHashes([]string{"hash-b", "hash-a", "hash-b"})
 	require.NoError(t, err)
-	assert.ElementsMatch(t, []string{"token-a", "token-b"}, tokens)
+	require.Len(t, uploads, 2)
+	assert.Equal(t, "token-b", uploads[0].Token)
+	assert.Equal(t, "b.png", uploads[0].Name)
+	assert.Equal(t, "image", uploads[0].Type)
+	assert.Equal(t, "token-a", uploads[1].Token)
 
-	tokens, err = GetTokensFromTempStorage(
-		[]string{"b.png"}, []int64{20}, []string{"file"})
+	_, err = GetDB().Exec("UPDATE temp_storage SET created_at = ? WHERE hash = ?",
+		time.Now().UTC().Add(-UploadCacheTTL-time.Minute).Format(time.RFC3339), "hash-a")
 	require.NoError(t, err)
-	assert.Empty(t, tokens, "тип должен учитываться при поиске")
-
-	_, err = GetTokensFromTempStorage([]string{"a.pdf"}, []int64{10, 20}, []string{"file"})
-	assert.Error(t, err, "массивы разной длины должны отклоняться")
-
-	tokens, err = GetTokensByHashes([]string{"hash-b", "hash-a"})
+	missing, err := GetUploadsByHashes([]string{"missing-hash"})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"token-b", "token-a"}, tokens)
+	assert.Empty(t, missing)
+	uploads, err = GetUploadsByHashes([]string{"hash-b", "hash-a"})
+	require.NoError(t, err)
+	require.Len(t, uploads, 1)
+	assert.Equal(t, "token-b", uploads[0].Token)
+	_, err = GetTokenByHash("hash-a")
+	assert.Error(t, err)
+}
 
-	require.NoError(t, CleanTempFiles([]string{"a.pdf"}, []int64{10}, []string{"file"}))
-	var remaining int
-	require.NoError(t, GetDB().QueryRow(`SELECT COUNT(*) FROM temp_storage`).Scan(&remaining))
-	assert.Equal(t, 1, remaining)
+func TestOpenEscapesPathAndRoundTripsSpecialPassword(t *testing.T) {
+	queryDelimiterPath := filepath.Join(t.TempDir(), "db ?#% space.sqlite")
+	password := " ' % + & # space Юникод"
+	assert.Contains(t, databaseDSN(queryDelimiterPath, password, 4096), "%3F")
+	path := filepath.Join(t.TempDir(), "db #% space.sqlite")
+	first, err := Open(Config{Path: path, Password: password, CipherPageSize: 4096})
+	require.NoError(t, err)
+	_, err = first.Exec(`CREATE TABLE dsn_roundtrip(value TEXT)`)
+	require.NoError(t, err)
+	require.NoError(t, first.Close())
+
+	second, err := Open(Config{Path: path, Password: password, CipherPageSize: 4096})
+	require.NoError(t, err)
+	defer second.Close()
+	var count int
+	require.NoError(t, second.QueryRow(`SELECT COUNT(*) FROM dsn_roundtrip`).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func TestAttachmentsAreSelectedAndReplacedByRowID(t *testing.T) {
+	initTestDB(t)
+	unicID, err := AddNewMessagesInf(
+		[]string{"mid-a"}, "text", []string{"a.pdf", "b.png"}, []int64{10, 20},
+		[]string{"token-a", "token-b"}, []string{"file", "image"}, 1,
+	)
+	require.NoError(t, err)
+	messages, _, err := GetMessagesPage(1, 0, "", "")
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	require.Len(t, messages[0].Attachments, 2)
+	first, second := messages[0].Attachments[0], messages[0].Attachments[1]
+	require.NotZero(t, first.ID)
+
+	kept, err := GetAttachmentsByIDs([]int64{second.ID, first.ID, second.ID}, unicID)
+	require.NoError(t, err)
+	require.Len(t, kept, 2)
+	assert.Equal(t, second.ID, kept[0].ID)
+	assert.Equal(t, first.ID, kept[1].ID)
+	_, err = GetAttachmentsByIDs([]int64{first.ID}, unicID+1)
+	assert.Error(t, err)
+
+	require.NoError(t, ReplaceAttachments(
+		[]int64{second.ID},
+		[]NewAttachment{{Name: "c.txt", Size: 30, Token: "token-c", Type: "file"}},
+		unicID,
+	))
+	messages, _, err = GetMessagesPage(1, 0, "", "")
+	require.NoError(t, err)
+	require.Len(t, messages[0].Attachments, 2)
+	assert.Equal(t, []string{"token-b", "token-c"}, []string{
+		messages[0].Attachments[0].Token, messages[0].Attachments[1].Token,
+	})
 }
 
 func TestChatsPagination(t *testing.T) {
@@ -386,7 +454,7 @@ func TestChatsPagination(t *testing.T) {
 	assert.Equal(t, 2, total)
 	assert.Len(t, page, 2)
 
-	all, err := GetChats("", "", "", "", "")
+	all, _, err := GetChatsPage("", "", "", "", "", 0, 0)
 	require.NoError(t, err)
 	assert.Len(t, all, 5)
 }
@@ -432,7 +500,7 @@ func TestMessagesPaginationAndAttachments(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, total)
 
-	all, err := GetMessagesDB()
+	all, _, err := GetMessagesPage(0, 0, "", "")
 	require.NoError(t, err)
 	assert.Len(t, all, 3)
 }

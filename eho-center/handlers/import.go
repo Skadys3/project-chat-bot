@@ -24,6 +24,8 @@ const (
 	// maxImportXMLBytes ограничивает XML листа, удерживаемый в памяти;
 	// более крупный XML excelize выгружает во временные файлы.
 	maxImportXMLBytes = 16 << 20
+	maxImportRows     = 20_000
+	maxImportErrors   = 100
 )
 
 // openImportWorkbook открывает xlsx с ограничениями распаковки.
@@ -61,19 +63,38 @@ type importRow struct {
 	uk      string
 }
 
+func validateChatFields(id, address, street, house, uk string) error {
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(address) == "" ||
+		strings.TrimSpace(street) == "" || strings.TrimSpace(house) == "" || strings.TrimSpace(uk) == "" {
+		return errors.New("не заполнены обязательные поля чата")
+	}
+	return nil
+}
+
+func appendImportError(rowErrors []importRowError, row int, message string) []importRowError {
+	if len(rowErrors) < maxImportErrors {
+		return append(rowErrors, importRowError{Row: row, Error: message})
+	}
+	return rowErrors
+}
+
+func exceedsImportRowLimit(rowNum int) bool {
+	return rowNum > maxImportRows+1 // заголовок не входит в лимит строк данных
+}
+
 func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	// Ограничиваем размер загружаемого файла
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		slog.Warn("failed to parse import form", "error", err)
-		util.WriteJSON(w, "некорректная форма загрузки", http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "некорректная форма загрузки"}, http.StatusBadRequest)
 		return
 	}
 
 	file, header, err := r.FormFile("file")
 	if err != nil {
-		util.WriteJSON(w, "поле file обязательно", http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "поле file обязательно"}, http.StatusBadRequest)
 		return
 	}
 	defer file.Close()
@@ -81,7 +102,7 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	f, err := openImportWorkbook(file, 0)
 	if err != nil {
 		slog.Warn("failed to open excel file", "error", err)
-		util.WriteJSON(w, "не удалось прочитать Excel-файл", http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "не удалось прочитать Excel-файл"}, http.StatusBadRequest)
 		return
 	}
 	defer f.Close()
@@ -90,7 +111,7 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	rows, err := f.Rows(sheet)
 	if err != nil {
 		slog.Error("failed to read excel rows", "error", err)
-		util.WriteJSON(w, "ошибка чтения Excel-файла", http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "ошибка чтения Excel-файла"}, http.StatusInternalServerError)
 		return
 	}
 	defer rows.Close()
@@ -108,7 +129,7 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.Error("failed to parse import rows", "error", err)
-		util.WriteJSON(w, "ошибка чтения Excel-файла", http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "ошибка чтения Excel-файла"}, http.StatusInternalServerError)
 		return
 	}
 
@@ -124,7 +145,7 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 		added, updated, err := countImportRows(records)
 		if err != nil {
 			slog.Error("failed to preview imported rows", "error", err)
-			util.WriteJSON(w, "ошибка проверки данных", http.StatusInternalServerError)
+			util.WriteJSON(w, map[string]any{"success": false, "error": "ошибка проверки данных"}, http.StatusInternalServerError)
 			return
 		}
 		util.WriteJSON(w, map[string]any{
@@ -141,7 +162,7 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 	added, updated, err := saveImportRows(records)
 	if err != nil {
 		slog.Error("failed to save imported rows", "error", err)
-		util.WriteJSON(w, "ошибка сохранения данных", http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "ошибка сохранения данных"}, http.StatusInternalServerError)
 		return
 	}
 
@@ -188,9 +209,13 @@ func readImportRows(rows *excelize.Rows) ([]importRow, []importRowError, error) 
 		}
 
 		rowNum++
+		if exceedsImportRowLimit(rowNum) {
+			rowErrors = appendImportError(rowErrors, rowNum, fmt.Sprintf("превышен лимит в %d строк данных", maxImportRows))
+			return records, rowErrors, nil
+		}
 		if rowNum == 1 { // заголовок
 			if err := validateImportHeader(cols); err != nil {
-				rowErrors = append(rowErrors, importRowError{Row: 1, Error: err.Error()})
+				rowErrors = appendImportError(rowErrors, 1, err.Error())
 				return nil, rowErrors, err
 			}
 			continue
@@ -199,33 +224,33 @@ func readImportRows(rows *excelize.Rows) ([]importRow, []importRowError, error) 
 			continue
 		}
 		if len(cols) < 5 {
-			rowErrors = append(rowErrors, importRowError{
-				Row:   rowNum,
-				Error: fmt.Sprintf("нужно 5 колонок, найдено %d", len(cols)),
-			})
+			rowErrors = appendImportError(rowErrors, rowNum, fmt.Sprintf("нужно 5 колонок, найдено %d", len(cols)))
 			continue
 		}
 
 		id, err := database.NormalizeChatID(cols[0])
 		if err != nil {
-			rowErrors = append(rowErrors, importRowError{Row: rowNum, Error: err.Error()})
+			rowErrors = appendImportError(rowErrors, rowNum, err.Error())
+			continue
+		}
+		address, street := strings.TrimSpace(cols[1]), strings.TrimSpace(cols[2])
+		house, uk := strings.TrimSpace(cols[3]), strings.TrimSpace(cols[4])
+		if err := validateChatFields(id, address, street, house, uk); err != nil {
+			rowErrors = appendImportError(rowErrors, rowNum, err.Error())
 			continue
 		}
 		if first, ok := seen[id]; ok {
-			rowErrors = append(rowErrors, importRowError{
-				Row:   rowNum,
-				Error: fmt.Sprintf("дубликат ID (впервые встречается в строке %d)", first),
-			})
+			rowErrors = appendImportError(rowErrors, rowNum, fmt.Sprintf("дубликат ID (впервые встречается в строке %d)", first))
 			continue
 		}
 		seen[id] = rowNum
 
 		records = append(records, importRow{
 			id:      id,
-			address: strings.TrimSpace(cols[1]),
-			street:  strings.TrimSpace(cols[2]),
-			house:   strings.TrimSpace(cols[3]),
-			uk:      strings.TrimSpace(cols[4]),
+			address: address,
+			street:  street,
+			house:   house,
+			uk:      uk,
 		})
 	}
 	if err := rows.Error(); err != nil {

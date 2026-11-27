@@ -91,20 +91,11 @@ var (
 const (
 	// maxScheduleHorizon ограничивает горизонт планирования отложенных
 	// рассылок: дальше года ошибка в дате почти наверняка опечатка.
-	maxScheduleHorizon = 365 * 24 * time.Hour
+	maxScheduleHorizon = 6 * 24 * time.Hour
 	// batchOperationTimeout ограничивает редактирование и удаление истории.
 	// Операция не привязана к соединению клиента, но не может длиться вечно.
 	batchOperationTimeout = 30 * time.Minute
 )
-
-// Handler сохраняет зависимости для вариантов API, которым нужен объект.
-type Handler struct {
-	DB *database.DB
-}
-
-func NewHandler(db *database.DB) *Handler {
-	return &Handler{DB: db}
-}
 
 // ConfigureRuntime подключает единый клиент MAX API и общий лимит загрузки.
 func ConfigureRuntime(client *maxapi.Client, maxUploadMB int) {
@@ -351,43 +342,59 @@ func EventsStream(w http.ResponseWriter, r *http.Request) {
 
 // ============================ ОТПРАВКА СООБЩЕНИЙ ============================
 
-func resolveTokens(hashes, names []string, sizes []int64, types []string) ([]string, error) {
-	if len(hashes) > 0 {
-		tokens, err := database.GetTokensByHashes(hashes)
-		if err != nil {
-			return nil, err
+func resolveUploads(hashes []string) ([]database.NewAttachment, error) {
+	seen := make(map[string]struct{}, len(hashes))
+	unique := make([]string, 0, len(hashes))
+	for _, hash := range hashes {
+		if _, ok := seen[hash]; ok {
+			continue
 		}
-		if len(tokens) != len(hashes) {
-			return nil, errMissingTokens
-		}
-		return tokens, nil
+		seen[hash] = struct{}{}
+		unique = append(unique, hash)
 	}
-	if len(names) == 0 && len(sizes) == 0 && len(types) == 0 {
+	if len(unique) == 0 {
 		return nil, nil
 	}
-	if len(names) != len(sizes) || len(names) != len(types) {
-		return nil, errors.New("несовпадение длины массивов вложений")
-	}
-	tokens, err := database.GetTokensFromTempStorage(names, sizes, types)
+	uploads, err := database.GetUploadsByHashes(unique)
 	if err != nil {
 		return nil, err
 	}
-	if len(tokens) < len(types) {
+	if len(uploads) != len(unique) {
 		return nil, errMissingTokens
 	}
-	return tokens, nil
+	return uploads, nil
 }
 
-func buildAttachments(tokens, types []string) []queue.Attachment {
-	attachments := make([]queue.Attachment, 0, len(tokens))
-	for i, token := range tokens {
-		attachmentType := "file"
-		if i < len(types) && types[i] != "" {
-			attachmentType = types[i]
-		}
-		attachments = append(attachments, queue.Attachment{Type: attachmentType, Token: token})
+func attachmentsFromUploads(uploads []database.NewAttachment) []queue.Attachment {
+	attachments := make([]queue.Attachment, 0, len(uploads))
+	for _, upload := range uploads {
+		attachments = append(attachments, queue.Attachment{Type: upload.Type, Token: upload.Token})
 	}
 	return attachments
+}
+
+func uploadNames(uploads []database.NewAttachment) []string {
+	values := make([]string, 0, len(uploads))
+	for _, upload := range uploads {
+		values = append(values, upload.Name)
+	}
+	return values
+}
+
+func uploadSizes(uploads []database.NewAttachment) []int64 {
+	values := make([]int64, 0, len(uploads))
+	for _, upload := range uploads {
+		values = append(values, upload.Size)
+	}
+	return values
+}
+
+func uploadTypes(uploads []database.NewAttachment) []string {
+	values := make([]string, 0, len(uploads))
+	for _, upload := range uploads {
+		values = append(values, upload.Type)
+	}
+	return values
 }
 
 func sendErrorStatus(err error) int {
@@ -397,28 +404,11 @@ func sendErrorStatus(err error) int {
 	return http.StatusInternalServerError
 }
 
-func cleanUploadedFiles(hashes, names []string, sizes []int64, types []string) {
-	// Записи с hash — это кеш «SHA-256 → токен MAX». Их удаляет
-	// периодическая очистка по created_at, иначе повторная отправка
-	// того же файла из UI требовала бы загрузки заново.
-	if len(hashes) > 0 {
-		return
-	}
-	if len(names) > 0 {
-		if err := database.CleanTempFiles(names, sizes, types); err != nil {
-			slog.Warn("failed to clean temporary uploads", "error", err)
-		}
-	}
-}
-
 // SendMessages ставит рассылку в очередь и сразу возвращает её id.
 func SendMessages(w http.ResponseWriter, r *http.Request) {
 	var reqBody struct {
 		Text   string   `json:"text"`
 		ChatID []string `json:"chatid"`
-		Names  []string `json:"names"`
-		Sizes  []int64  `json:"sizes"`
-		Types  []string `json:"types"`
 		Hashes []string `json:"hashes"`
 		Delay  int      `json:"delay"`
 	}
@@ -450,7 +440,7 @@ func SendMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tokens, err := resolveTokens(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
+	uploads, err := resolveUploads(reqBody.Hashes)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токенов вложений"}, sendErrorStatus(err))
 		return
@@ -459,10 +449,10 @@ func SendMessages(w http.ResponseWriter, r *http.Request) {
 	message := queue.Message{
 		Text:        reqBody.Text,
 		ChatIDs:     recipients,
-		Names:       reqBody.Names,
-		Sizes:       reqBody.Sizes,
-		Types:       reqBody.Types,
-		Attachments: buildAttachments(tokens, reqBody.Types),
+		Names:       uploadNames(uploads),
+		Sizes:       uploadSizes(uploads),
+		Types:       uploadTypes(uploads),
+		Attachments: attachmentsFromUploads(uploads),
 		Delay:       clampDelay(reqBody.Delay),
 	}
 
@@ -472,8 +462,6 @@ func SendMessages(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка создания рассылки"}, http.StatusInternalServerError)
 		return
 	}
-	cleanUploadedFiles(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
-
 	util.WriteJSON(w, map[string]any{
 		"success": true,
 		"id":      id,
@@ -486,9 +474,6 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 	var reqBody struct {
 		Text        string   `json:"text"`
 		ChatID      []string `json:"chatid"`
-		Names       []string `json:"names"`
-		Sizes       []int64  `json:"sizes"`
-		Types       []string `json:"types"`
 		Hashes      []string `json:"hashes"`
 		ScheduledAt string   `json:"scheduled_at"`
 		Delay       int      `json:"delay"`
@@ -523,7 +508,7 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if t.After(now.Add(maxScheduleHorizon)) {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Слишком далеко: планировать можно не более чем на 365 дней вперёд"}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Слишком далеко: планировать можно не более чем на 6 дней вперёд"}, http.StatusBadRequest)
 		return
 	}
 
@@ -538,20 +523,17 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tokens, err := resolveTokens(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
+	uploads, err := resolveUploads(reqBody.Hashes)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токенов вложений"}, sendErrorStatus(err))
 		return
 	}
 
 	payload := map[string]any{
-		"text":   reqBody.Text,
-		"chatid": recipients,
-		"names":  reqBody.Names,
-		"sizes":  reqBody.Sizes,
-		"types":  reqBody.Types,
-		"tokens": tokens,
-		"delay":  clampDelay(reqBody.Delay),
+		"text":    reqBody.Text,
+		"chatid":  recipients,
+		"uploads": uploads,
+		"delay":   clampDelay(reqBody.Delay),
 	}
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
@@ -566,8 +548,6 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка БД"}, http.StatusInternalServerError)
 		return
 	}
-	cleanUploadedFiles(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
-
 	util.WriteJSON(w, map[string]any{
 		"success":      true,
 		"id":           id,
@@ -864,13 +844,10 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var reqBody struct {
-		Text       string   `json:"text"`
-		UnicID     int64    `json:"unic_id"`
-		Names      []string `json:"names"`
-		Sizes      []int64  `json:"sizes"`
-		Types      []string `json:"types"`
-		Hashes     []string `json:"hashes"`
-		FileUnicID []int64  `json:"file_unic_id"`
+		Text              string   `json:"text"`
+		UnicID            int64    `json:"unic_id"`
+		KeepAttachmentIDs []int64  `json:"keep_attachment_ids"`
+		Hashes            []string `json:"hashes"`
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
@@ -881,94 +858,42 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 	user, _ := auth.UserFromContext(r.Context())
 	text := reqBody.Text
 	unicID := reqBody.UnicID
-	names := reqBody.Names
-	sizes := reqBody.Sizes
-	types := reqBody.Types
 	hashes := reqBody.Hashes
-	fileUnicIDs := reqBody.FileUnicID
 
 	if unicID == 0 {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет unic_ID"}, http.StatusBadRequest)
 		return
 	}
 
-	var newTokens, newNames, newTypes, oldTokens []string
-	var newSizes []int64
+	keptAttachments, err := database.GetAttachmentsByIDs(reqBody.KeepAttachmentIDs, unicID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось получить выбранные вложения"}, http.StatusBadRequest)
+		return
+	}
+	uploads, err := resolveUploads(hashes)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения новых вложений"}, sendErrorStatus(err))
+		return
+	}
+	keepIDs := make([]int64, 0, len(keptAttachments))
+	attachments := make([]map[string]any, 0, len(keptAttachments)+len(uploads))
+	for _, attachment := range keptAttachments {
+		keepIDs = append(keepIDs, attachment.ID)
+		attachments = append(attachments, map[string]any{
+			"type":    attachment.Type,
+			"payload": map[string]any{"token": attachment.Token},
+		})
+	}
+	for _, upload := range uploads {
+		attachments = append(attachments, map[string]any{
+			"type":    upload.Type,
+			"payload": map[string]any{"token": upload.Token},
+		})
+	}
 	sendSuccess := false
 	sendError := false
 	sendErrorCount := 0
 
-	// Совместимые массивы описывают уже существующие вложения
-	// (file_unic_id != 0) либо только что загруженные файлы без hash.
-	// Длины проверяются, даже если новых файлов в запросе нет.
-	if len(names) != len(types) || len(sizes) != len(types) || len(fileUnicIDs) != len(types) {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Несовпадение длины массивов вложений"}, http.StatusBadRequest)
-		return
-	}
-
-	var attachments []map[string]any
-	// Новые файлы ищем по hash: имя, размер и тип берём из temp_storage,
-	// чтобы клиент не мог подменить тип вложения.
-	if len(hashes) > 0 {
-		uploads, err := database.GetUploadsByHashes(hashes)
-		if err != nil {
-			util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токенов по hash"}, http.StatusInternalServerError)
-			return
-		}
-		if len(uploads) != len(hashes) {
-			util.WriteJSON(w, map[string]any{"success": false, "error": errMissingTokens.Error()}, http.StatusBadRequest)
-			return
-		}
-		attachments = make([]map[string]any, 0, len(uploads)+len(types))
-		for _, upload := range uploads {
-			newTokens = append(newTokens, upload.Token)
-			newNames = append(newNames, upload.Name)
-			newSizes = append(newSizes, upload.Size)
-			newTypes = append(newTypes, upload.Type)
-			attachments = append(attachments, map[string]any{
-				"type":    upload.Type,
-				"payload": map[string]any{"token": upload.Token},
-			})
-		}
-	} else if len(types) > 0 {
-		attachments = make([]map[string]any, 0, len(types))
-	}
-
-	// Совместимый путь: существующие вложения берём из attachments по
-	// name+size+type, новые (без hash) — из temp_storage.
-	for i, typeOne := range types {
-		var token string
-		if fileUnicIDs[i] != 0 {
-			t, err := database.GetTokenFromAttachments(names[i], sizes[i], typeOne, fileUnicIDs[i])
-			if err != nil {
-				util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токена из attachments"}, http.StatusInternalServerError)
-				return
-			}
-			token = t
-			oldTokens = append(oldTokens, token)
-		} else {
-			// Новые файлы уже разрешены по hash — не дублируем их.
-			if len(hashes) > 0 {
-				continue
-			}
-			tokens, err := database.GetTokensFromTempStorage([]string{names[i]}, []int64{sizes[i]}, []string{typeOne})
-			if err != nil || len(tokens) == 0 {
-				util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токена из temp_storage"}, http.StatusInternalServerError)
-				return
-			}
-			token = tokens[0]
-			newTokens = append(newTokens, token)
-			newNames = append(newNames, names[i])
-			newSizes = append(newSizes, sizes[i])
-			newTypes = append(newTypes, typeOne)
-		}
-		attachments = append(attachments, map[string]any{
-			"type": typeOne,
-			"payload": map[string]any{
-				"token": token,
-			},
-		})
-	}
 	if attachments == nil {
 		attachments = []map[string]any{}
 	}
@@ -1019,7 +944,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 
 	respToClient := map[string]any{}
 	attFlag := 0
-	if len(newTokens) > 0 || len(oldTokens) > 0 {
+	if len(uploads) > 0 || len(keptAttachments) > 0 {
 		attFlag = 1
 	}
 	dbFailed := false
@@ -1030,15 +955,9 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 			dbFailed = true
 			slog.Error("failed to update message record", "error", err)
 		}
-		if err := database.NotDeleteOldAttachments(oldTokens, unicID); err != nil {
+		if err := database.ReplaceAttachments(keepIDs, uploads, unicID); err != nil {
 			dbFailed = true
-			slog.Error("failed to refresh attachments", "error", err)
-		}
-		if len(newTokens) > 0 {
-			if err := database.AddNewAttachments(newTokens, newNames, newSizes, newTypes, unicID); err != nil {
-				dbFailed = true
-				slog.Error("failed to add new attachments", "error", err)
-			}
+			slog.Error("failed to replace attachments", "error", err)
 		}
 	}
 
@@ -1357,7 +1276,7 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"error": "Некорректный JSON"}, decodeErrorStatus(err))
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
 
@@ -1368,7 +1287,11 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	}
 	reqBody.ChatID = chatID
 
-	if reqBody.ChatID == "" || reqBody.Street == "" || reqBody.Address == "" || reqBody.House == "" || reqBody.Uk == "" {
+	reqBody.Address = strings.TrimSpace(reqBody.Address)
+	reqBody.Street = strings.TrimSpace(reqBody.Street)
+	reqBody.House = strings.TrimSpace(reqBody.House)
+	reqBody.Uk = strings.TrimSpace(reqBody.Uk)
+	if err := validateChatFields(reqBody.ChatID, reqBody.Address, reqBody.Street, reqBody.House, reqBody.Uk); err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "add": false, "error": "Заполните все поля"}, http.StatusBadRequest)
 		return
 	}
@@ -1376,7 +1299,7 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	chatIDInDB, err := database.LookForChatID(reqBody.ChatID)
 	if err != nil {
 		slog.Error("failed to look up chat", "error", err)
-		util.WriteJSON(w, map[string]any{"error": "Ошибка поиска чата"}, http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка поиска чата"}, http.StatusInternalServerError)
 		return
 	}
 	if chatIDInDB {
@@ -1385,7 +1308,7 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := database.AddChat(reqBody.ChatID, reqBody.Address, reqBody.Street, reqBody.House, reqBody.Uk); err != nil {
 		slog.Error("failed to add chat", "error", err)
-		util.WriteJSON(w, map[string]any{"error": "Ошибка добавления чата"}, http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка добавления чата"}, http.StatusInternalServerError)
 		return
 	}
 	util.WriteJSON(w, map[string]any{"success": true, "add": true}, http.StatusOK)
@@ -1455,7 +1378,11 @@ func EditChatToDb(w http.ResponseWriter, r *http.Request) {
 	}
 	reqBody.ChatID = chatID
 
-	if reqBody.ChatID == "" || reqBody.Street == "" || reqBody.Address == "" || reqBody.House == "" || reqBody.Uk == "" {
+	reqBody.Address = strings.TrimSpace(reqBody.Address)
+	reqBody.Street = strings.TrimSpace(reqBody.Street)
+	reqBody.House = strings.TrimSpace(reqBody.House)
+	reqBody.Uk = strings.TrimSpace(reqBody.Uk)
+	if err := validateChatFields(reqBody.ChatID, reqBody.Address, reqBody.Street, reqBody.House, reqBody.Uk); err != nil {
 		util.WriteJSON(w, map[string]any{
 			"success": false,
 			"error":   "Заполните все поля",
