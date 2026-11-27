@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -57,6 +58,7 @@ type Config struct {
 	SessionTTL           time.Duration
 	CookieSecure         bool
 	TrustedProxies       []string
+	AllowedOrigins       []string
 	HistoryRetentionDays int
 	SchedulerInterval    time.Duration
 	SendConcurrency      int
@@ -124,6 +126,9 @@ func load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.TrustedProxies, err = proxyList("TRUSTED_PROXIES"); err != nil {
+		return Config{}, err
+	}
+	if cfg.AllowedOrigins, err = originList("ALLOWED_ORIGINS"); err != nil {
 		return Config{}, err
 	}
 	if cfg.HistoryRetentionDays, err = positiveInt("HISTORY_RETENTION_DAYS", "14"); err != nil {
@@ -219,6 +224,31 @@ func proxyList(name string) ([]string, error) {
 		proxies = append(proxies, entry)
 	}
 	return proxies, nil
+}
+
+// originList разбирает ALLOWED_ORIGINS: список источников вида
+// https://example.com[,https://example.org:8443]. Путь, query, fragment и
+// userinfo запрещены: Origin в браузере их не содержит.
+func originList(name string) ([]string, error) {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return nil, nil
+	}
+	parts := strings.Split(raw, ",")
+	origins := make([]string, 0, len(parts))
+	for _, part := range parts {
+		entry := strings.TrimSpace(part)
+		if entry == "" {
+			continue
+		}
+		u, err := url.Parse(entry)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+			(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			return nil, fmt.Errorf("%s: invalid origin %q", name, entry)
+		}
+		origins = append(origins, strings.ToLower(u.Scheme+"://"+u.Host))
+	}
+	return origins, nil
 }
 
 // hostList разбирает список допустимых хостов загрузки. Поддерживаются

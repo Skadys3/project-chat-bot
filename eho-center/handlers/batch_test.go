@@ -42,7 +42,7 @@ func newAuthorizedRequest(t *testing.T, method, target string, body []byte) *htt
 	token := fmt.Sprintf("batch-session-token-%d", suffix)
 	_, err = database.GetDB().Exec(
 		`INSERT INTO sessions(token, user_id, expires_at) VALUES(?, ?, ?)`,
-		token, user.ID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		auth.HashToken(token), user.ID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
 	require.NoError(t, err)
 
 	var reader io.Reader
@@ -50,7 +50,7 @@ func newAuthorizedRequest(t *testing.T, method, target string, body []byte) *htt
 		reader = bytes.NewReader(body)
 	}
 	req := httptest.NewRequest(method, target, reader)
-	req.AddCookie(&http.Cookie{Name: "session_token", Value: token})
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: token})
 	return req
 }
 

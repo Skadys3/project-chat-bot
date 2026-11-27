@@ -59,6 +59,9 @@ func TestCSRFReusesExistingCookie(t *testing.T) {
 }
 
 func TestCSRFProtectionForStateChangingRequests(t *testing.T) {
+	Configure(false, nil)
+	t.Cleanup(func() { Configure(false, nil) })
+
 	tests := []struct {
 		name       string
 		origin     string
@@ -142,6 +145,141 @@ func TestCSRFProtectionForStateChangingRequests(t *testing.T) {
 			assert.Equal(t, tc.wantNext, nextCalled)
 		})
 	}
+}
+
+func TestCSRFRejectionReturnsJSONCode(t *testing.T) {
+	Configure(false, nil)
+	t.Cleanup(func() { Configure(false, nil) })
+
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("next handler must not run")
+	}))
+
+	tests := []struct {
+		name   string
+		mutate func(*http.Request)
+		code   string
+	}{
+		{
+			name: "foreign origin",
+			mutate: func(r *http.Request) {
+				r.Header.Set("Origin", "https://evil.example")
+			},
+			code: "origin_invalid",
+		},
+		{
+			name: "origin with path",
+			mutate: func(r *http.Request) {
+				r.Header.Set("Origin", "http://example.com/unexpected")
+			},
+			code: "origin_invalid",
+		},
+		{
+			name: "missing csrf cookie",
+			mutate: func(r *http.Request) {
+				r.Header.Set("Origin", "http://example.com")
+				r.Header.Set("X-CSRF-Token", "token")
+			},
+			code: "csrf_invalid",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/send-message", nil)
+			req.Host = "example.com"
+			tc.mutate(req)
+			rr := httptest.NewRecorder()
+			handler.ServeHTTP(rr, req)
+
+			require.Equal(t, http.StatusForbidden, rr.Code)
+			assert.Contains(t, rr.Header().Get("Content-Type"), "application/json")
+			var body map[string]string
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body))
+			assert.Equal(t, tc.code, body["code"])
+			assert.NotEmpty(t, body["error"])
+		})
+	}
+}
+
+func TestOriginAllowsForwardedHostFromTrustedProxy(t *testing.T) {
+	Configure(false, []string{"192.0.2.10"})
+	t.Cleanup(func() { Configure(false, nil) })
+
+	nextCalled := false
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalled = true
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/send-message", nil)
+	req.RemoteAddr = "192.0.2.10:4321"
+	req.Host = "internal:3000"
+	req.Header.Set("Origin", "https://public.example")
+	req.Header.Set("X-Forwarded-Host", "public.example")
+	req.Header.Set("X-CSRF-Token", "token")
+	req.AddCookie(&http.Cookie{Name: csrfCookie, Value: "token"})
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusNoContent, rr.Code)
+	assert.True(t, nextCalled)
+}
+
+func TestOriginForwardedHostIgnoredFromUntrustedPeer(t *testing.T) {
+	Configure(false, []string{"192.0.2.10"})
+	t.Cleanup(func() { Configure(false, nil) })
+
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("next handler must not run")
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/send-message", nil)
+	req.RemoteAddr = "203.0.113.5:4321"
+	req.Host = "internal:3000"
+	req.Header.Set("Origin", "https://public.example")
+	req.Header.Set("X-Forwarded-Host", "public.example")
+	req.Header.Set("X-CSRF-Token", "token")
+	req.AddCookie(&http.Cookie{Name: csrfCookie, Value: "token"})
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusForbidden, rr.Code)
+}
+
+func TestOriginAllowsConfiguredOrigin(t *testing.T) {
+	Configure(false, nil, []string{"https://app.example"})
+	t.Cleanup(func() { Configure(false, nil) })
+
+	nextCalled := false
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalled = true
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/send-message", nil)
+	req.Host = "internal:3000"
+	req.Header.Set("Origin", "https://app.example")
+	req.Header.Set("X-CSRF-Token", "token")
+	req.AddCookie(&http.Cookie{Name: csrfCookie, Value: "token"})
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusNoContent, rr.Code)
+	assert.True(t, nextCalled)
+}
+
+func TestCSRFEndpointRejectsNonGET(t *testing.T) {
+	handler := Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatal("next handler must not run")
+	}))
+
+	req := httptest.NewRequest(http.MethodPost, "/api/csrf", nil)
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	assert.Equal(t, http.StatusMethodNotAllowed, rr.Code)
+	assert.Equal(t, http.MethodGet, rr.Header().Get("Allow"))
 }
 
 func TestCSRFAllowsSafeMethodsWithoutToken(t *testing.T) {

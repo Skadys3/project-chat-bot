@@ -183,9 +183,10 @@ func TestBroadcastPartialFailureAndRetry(t *testing.T) {
 }
 
 func TestBroadcastCancel(t *testing.T) {
+	started := make(chan struct{}, 1)
 	manager := setupQueueTest(t, func(w http.ResponseWriter, r *http.Request) {
-		time.Sleep(100 * time.Millisecond)
-		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid-ok"}}}`))
+		started <- struct{}{}
+		<-r.Context().Done()
 	})
 
 	id, err := manager.Create(
@@ -196,6 +197,11 @@ func TestBroadcastCancel(t *testing.T) {
 	require.NoError(t, err)
 
 	waitForBroadcast(t, id, "running")
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("MAX API request did not start")
+	}
 	cancelled, err := database.CancelBroadcast(id, 1)
 	require.NoError(t, err)
 	require.True(t, cancelled)
@@ -203,16 +209,39 @@ func TestBroadcastCancel(t *testing.T) {
 
 	broadcast := waitForBroadcast(t, id, "cancelled")
 	assert.Equal(t, "cancelled", broadcast.Status)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		manager.mu.Lock()
+		_, active := manager.active[id]
+		manager.mu.Unlock()
+		if !active || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 
 	targets, err := database.GetBroadcastTargets(id)
 	require.NoError(t, err)
 	cancelledTargets := 0
+	sendingTargets := 0
+	errorTargets := 0
 	for _, target := range targets {
-		if target.Status == "cancelled" {
+		switch target.Status {
+		case "cancelled":
 			cancelledTargets++
+		case "sending":
+			sendingTargets++
+		case "error":
+			errorTargets++
 		}
 	}
 	assert.Positive(t, cancelledTargets, "неотправленные адресаты должны быть помечены cancelled")
+	assert.Equal(t, 1, sendingTargets, "цель с неизвестным результатом должна остаться sending")
+	assert.Zero(t, errorTargets, "отмена не должна помечать цель ошибочной")
+
+	retried, err := database.RetryFailedBroadcast(id, 1)
+	require.NoError(t, err)
+	assert.Zero(t, retried, "повтор ошибок не должен затрагивать цели sending")
 }
 
 func TestManagerRecoversStuckBroadcast(t *testing.T) {

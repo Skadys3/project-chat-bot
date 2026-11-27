@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -84,7 +85,6 @@ func configureHTTPTransport() (*http.Transport, error) {
 
 func main() {
 	openBrowserOnStart := flag.Bool("open-browser", false, "open the web UI in the default browser after startup")
-	installShortcuts := flag.Bool("install-shortcuts", false, "create desktop shortcuts (Linux only)")
 	resetAdmin := flag.Bool("reset-admin-password", false, "reset an administrator password, print it to stdout, and exit")
 	resetUser := flag.String("user", "", "username for -reset-admin-password (default: first user by id)")
 	vacuumInto := flag.String("vacuum-into", "", "write an encrypted snapshot of the database to FILE and exit")
@@ -133,16 +133,13 @@ func main() {
 		}
 		return
 	}
-	if *installShortcuts {
-		EnsureShortcuts()
-	}
 	transport, err := configureHTTPTransport()
 	if err != nil {
 		slog.Error("failed to configure trusted certificates", "error", err)
 		os.Exit(1)
 	}
 	auth.ConfigureSession(cfg.SessionTTL, cfg.CookieSecure)
-	security.Configure(cfg.CookieSecure, cfg.TrustedProxies)
+	security.Configure(cfg.CookieSecure, cfg.TrustedProxies, cfg.AllowedOrigins)
 	apiClient := maxapi.NewWithOptions(cfg.MaxBotToken,
 		maxapi.WithHTTPClient(&http.Client{
 			Transport: transport,
@@ -158,7 +155,8 @@ func main() {
 		slog.Error("failed to mount embedded static files", "error", err)
 		os.Exit(1)
 	}
-	http.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
+	staticFiles := http.StripPrefix("/static/", http.FileServer(http.FS(staticFS)))
+	http.Handle("/static/", methods(http.MethodGet, staticFiles.ServeHTTP))
 
 	dbExisted := databaseFileExists(cfg.DBPath)
 	if err := database.Init(database.Config{Path: cfg.DBPath, Password: cfg.DBPassword}); err != nil {
@@ -199,63 +197,52 @@ func main() {
 	handlers.ConfigureQueue(broadcastQueue)
 	broadcastQueue.Start()
 	go scheduler.New(broadcastQueue, cfg.SchedulerInterval).Start(ctx)
-	auth.StartSessionCleanup()
+	auth.StartSessionCleanup(ctx)
 	ready.Store(true)
 
-	http.HandleFunc("/healthz", healthHandler.Healthz)
-	http.HandleFunc("/readyz", healthHandler.Readyz)
-	http.HandleFunc("/", auth.RequireAuth(servePage(staticFS, "index.html")))
-	http.HandleFunc("/login", servePage(staticFS, "index1.html"))
-	http.HandleFunc("/api/login", handlers.LoginAPI)
-	http.HandleFunc("/api/logout", auth.RequireAuth(handlers.LogoutAPI))
-	http.HandleFunc("/api/schedule-message", auth.RequireAuth(handlers.ScheduleMessages))
-	http.HandleFunc("/db/get_scheduled", auth.RequireAuth(handlers.GetScheduledList))
-	http.HandleFunc("/db/delete_scheduled", auth.RequireAuth(handlers.DeleteScheduled))
-	http.HandleFunc("/api/upload_file", auth.RequireAuth(handlers.UploadFile))
-	http.HandleFunc("/api/send-message", auth.RequireAuth(handlers.SendMessages))
-	http.HandleFunc("/api/edit-message", auth.RequireAuth(handlers.EditMessages))
-	http.HandleFunc("/api/delete-message", auth.RequireAuth(handlers.DeleteMessages))
-	http.HandleFunc("/api/events", auth.RequireAuth(handlers.EventsStream))
-	http.HandleFunc("/db/add_chat", auth.RequireAuth(handlers.AddChatToDb))
-	http.HandleFunc("/db/get_search", auth.RequireAuth(handlers.GetSearch))
-	http.HandleFunc("/db/get_messages", auth.RequireAuth(handlers.GetMessages))
-	http.HandleFunc("/db/delete_chat", auth.RequireAuth(handlers.DeleteChatToDb))
-	http.HandleFunc("/db/edit_chat", auth.RequireAuth(handlers.EditChatToDb))
-	http.HandleFunc("/api/export/excel", auth.RequireAuth(handlers.ExportExcel))
-	http.HandleFunc("/api/import/excel", auth.RequireAuth(handlers.ImportExcel))
-	http.HandleFunc("/api/change-password", auth.RequireAuth(handlers.ChangePassword))
-	http.HandleFunc("/api/broadcast/cancel", auth.RequireAuth(handlers.CancelBroadcast))
-	http.HandleFunc("/api/broadcast/retry", auth.RequireAuth(handlers.RetryBroadcast))
-	http.HandleFunc("/api/broadcast/status", auth.RequireAuth(handlers.GetBroadcastStatus))
+	http.HandleFunc("/healthz", methods(http.MethodGet, healthHandler.Healthz))
+	http.HandleFunc("/readyz", methods(http.MethodGet, healthHandler.Readyz))
+	http.HandleFunc("/", methods(http.MethodGet, exactPath("/", auth.RequireAuth(servePage(staticFS, "index.html")))))
+	http.HandleFunc("/login", methods(http.MethodGet, servePage(staticFS, "index1.html")))
+	http.HandleFunc("/api/login", methods(http.MethodPost, handlers.LoginAPI))
+	http.HandleFunc("/api/logout", methods(http.MethodPost, auth.RequireAuth(handlers.LogoutAPI)))
+	http.HandleFunc("/api/schedule-message", methods(http.MethodPost, auth.RequireAuth(handlers.ScheduleMessages)))
+	http.HandleFunc("/db/get_scheduled", methods(http.MethodGet, auth.RequireAuth(handlers.GetScheduledList)))
+	http.HandleFunc("/db/delete_scheduled", methods(http.MethodPost, auth.RequireAuth(handlers.DeleteScheduled)))
+	http.HandleFunc("/api/upload_file", methods(http.MethodPost, auth.RequireAuth(handlers.UploadFile)))
+	http.HandleFunc("/api/send-message", methods(http.MethodPost, auth.RequireAuth(handlers.SendMessages)))
+	http.HandleFunc("/api/edit-message", methods(http.MethodPost, auth.RequireAuth(handlers.EditMessages)))
+	http.HandleFunc("/api/delete-message", methods(http.MethodPost, auth.RequireAuth(handlers.DeleteMessages)))
+	http.HandleFunc("/api/events", methods(http.MethodGet, auth.RequireAuth(handlers.EventsStream)))
+	http.HandleFunc("/db/add_chat", methods(http.MethodPost, auth.RequireAuth(handlers.AddChatToDb)))
+	http.HandleFunc("/db/get_search", methods(http.MethodGet, auth.RequireAuth(handlers.GetSearch)))
+	http.HandleFunc("/db/get_messages", methods(http.MethodGet, auth.RequireAuth(handlers.GetMessages)))
+	http.HandleFunc("/db/delete_chat", methods(http.MethodPost, auth.RequireAuth(handlers.DeleteChatToDb)))
+	http.HandleFunc("/db/edit_chat", methods(http.MethodPost, auth.RequireAuth(handlers.EditChatToDb)))
+	http.HandleFunc("/api/export/excel", methods(http.MethodGet, auth.RequireAuth(handlers.ExportExcel)))
+	http.HandleFunc("/api/import/excel", methods(http.MethodPost, auth.RequireAuth(handlers.ImportExcel)))
+	http.HandleFunc("/api/change-password", methods(http.MethodPost, auth.RequireAuth(handlers.ChangePassword)))
+	http.HandleFunc("/api/broadcast/cancel", methods(http.MethodPost, auth.RequireAuth(handlers.CancelBroadcast)))
+	http.HandleFunc("/api/broadcast/retry", methods(http.MethodPost, auth.RequireAuth(handlers.RetryBroadcast)))
+	http.HandleFunc("/api/broadcast/status", methods(http.MethodGet, auth.RequireAuth(handlers.GetBroadcastStatus)))
 
-	server := &http.Server{
-		Addr:              cfg.ListenAddr,
-		Handler:           security.Middleware(http.DefaultServeMux),
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Minute,
-		// SSE-поток живёт долго; EventSource переподключается после таймаута.
-		WriteTimeout: 30 * time.Minute,
-		IdleTimeout:  120 * time.Second,
-	}
+	server := newHTTPServer(ctx, cfg.ListenAddr, security.Middleware(http.DefaultServeMux))
 
-	serverErr := make(chan error, 1)
 	go func() {
 		slog.Info("HTTP server started", "listen_addr", cfg.ListenAddr)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serverErr <- err
+			slog.Error("HTTP server failed", "error", err)
+			os.Exit(1)
 		}
 	}()
 	if *openBrowserOnStart {
-		openBrowser("http://" + cfg.ListenAddr)
+		if url := browserURL(cfg.ListenAddr); url != "" {
+			openBrowser(url)
+		}
 	}
 
-	select {
-	case err := <-serverErr:
-		slog.Error("HTTP server failed", "error", err)
-		stop()
-	case <-ctx.Done():
-		slog.Info("shutdown signal received")
-	}
+	<-ctx.Done()
+	slog.Info("shutdown signal received")
 
 	ready.Store(false)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -283,6 +270,46 @@ func servePage(fsys fs.FS, name string) http.HandlerFunc {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write(data)
+	}
+}
+
+// methods разрешает только указанный HTTP-метод и отдаёт 405 с заголовком
+// Allow для остальных. Так GET не может случайно вызвать изменяющий API.
+func methods(method string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != method {
+			w.Header().Set("Allow", method)
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
+		next(w, r)
+	}
+}
+
+func newHTTPServer(ctx context.Context, addr string, handler http.Handler) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Minute,
+		// SSE-поток живёт долго; EventSource переподключается после таймаута.
+		WriteTimeout: 30 * time.Minute,
+		IdleTimeout:  120 * time.Second,
+		// Отмена ctx (SIGTERM) закрывает контексты всех запросов, поэтому
+		// открытые SSE-потоки завершаются, а не ждут WriteTimeout.
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+}
+
+// exactPath отдаёт 404 для любого пути, кроме указанного: маршрут "/"
+// иначе перехватывает все несуществующие адреса и отдаёт index.html.
+func exactPath(path string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != path {
+			http.NotFound(w, r)
+			return
+		}
+		next(w, r)
 	}
 }
 
@@ -468,6 +495,19 @@ func ensureAdminUser(cfg config.Config) (bool, error) {
 		return false, nil
 	}
 
+	// В пустой БД старый bootstrap-файл относится к удалённому
+	// пользователю. Удаляем его, иначе saveBootstrapPassword с O_EXCL
+	// упадёт, а при ADMIN_PASSWORD файл вводил бы в заблуждение.
+	if err := os.Remove(config.BootstrapPasswordPath()); err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("remove stale bootstrap password file: %w", err)
+	}
+
+	if cfg.AdminPassword != "" {
+		if err := auth.ValidatePassword(cfg.AdminPassword); err != nil {
+			return false, fmt.Errorf("ADMIN_PASSWORD: %w", err)
+		}
+	}
+
 	password := cfg.AdminPassword
 	generated := password == ""
 	if generated {
@@ -506,6 +546,25 @@ func saveBootstrapPassword(password string) error {
 	}
 	return nil
 }
+
+// browserURL подменяет wildcard-адрес на loopback, чтобы браузер не пытался
+// открыть 0.0.0.0 или [::].
+func browserURL(listenAddr string) string {
+	host, port, err := net.SplitHostPort(listenAddr)
+	if err == nil {
+		host = strings.Trim(host, "[]")
+		if host == "" || host == "0.0.0.0" || host == "::" {
+			host = "127.0.0.1"
+		}
+		return "http://" + net.JoinHostPort(host, port)
+	}
+	host = strings.Trim(listenAddr, "[]")
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		return "http://127.0.0.1"
+	}
+	return "http://" + listenAddr
+}
+
 func openBrowser(url string) {
 	var err error
 	switch runtime.GOOS {
@@ -521,80 +580,4 @@ func openBrowser(url string) {
 	if err != nil {
 		slog.Warn("application operation failed", "error", err)
 	}
-}
-
-// Хелпер
-func EnsureShortcuts() {
-	if runtime.GOOS != "linux" {
-		return
-	}
-
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return
-	}
-
-	// Ищем папку рабочего стола (русскую или английскую)
-	desktopDir := filepath.Join(homeDir, "Desktop")
-	if _, err := os.Stat(filepath.Join(homeDir, "Рабочий стол")); err == nil {
-		desktopDir = filepath.Join(homeDir, "Рабочий стол")
-	}
-
-	startShortcut := filepath.Join(desktopDir, "Запуск ЭХО.desktop")
-
-	// Если ярлык уже есть, ничего не делаем
-	if _, err := os.Stat(startShortcut); err == nil {
-		return
-	}
-
-	slog.Info("desktop shortcut operation")
-
-	exePath, err := os.Executable()
-	if err != nil {
-		slog.Warn("application operation failed", "error", err)
-		return
-	}
-	exeDir := filepath.Dir(exePath)
-
-	// Создаем ярлык ЗАПУСКА
-	startContent := fmt.Sprintf(`[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Запуск ЭХО
-Comment=Запустить сервер рассылки
-Exec=bash -c "cd '%s' && ./eho-center-linux"
-Icon=utilities-terminal
-Terminal=true
-Categories=Development;
-`, exeDir)
-
-	if err := os.WriteFile(startShortcut, []byte(startContent), 0755); err != nil {
-		slog.Warn("application operation failed", "error", err)
-	}
-
-	// Создаем ярлык ОСТАНОВКИ
-	stopShortcut := filepath.Join(desktopDir, "Стоп ЭХО.desktop")
-	stopContent := fmt.Sprintf(`[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Стоп ЭХО
-Comment=Остановить сервер рассылки
-Exec=pkill -f %s
-Icon=process-stop
-Terminal=false
-Categories=Development;
-`, filepath.Base(exePath))
-
-	if err := os.WriteFile(stopShortcut, []byte(stopContent), 0755); err != nil {
-		slog.Warn("application operation failed", "error", err)
-	}
-
-	if err := exec.Command("chmod", "+x", startShortcut).Run(); err != nil {
-		slog.Warn("failed to mark start shortcut executable", "error", err)
-	}
-	if err := exec.Command("chmod", "+x", stopShortcut).Run(); err != nil {
-		slog.Warn("failed to mark stop shortcut executable", "error", err)
-	}
-
-	slog.Info("desktop shortcut operation")
 }

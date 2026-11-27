@@ -102,6 +102,7 @@ func TestFreshMigrationsCreateSchema(t *testing.T) {
 		"0005_chats_relax_check.sql",
 		"0006_all_messages_unique_mid.sql",
 		"0007_broadcast_target_sending.sql",
+		"0008_clear_sessions.sql",
 	}, versions)
 
 	expectedColumns := map[string][]string{
@@ -150,7 +151,7 @@ func TestMigrationsAreIdempotent(t *testing.T) {
 	})
 	second := migrationVersions(t, GetDB().DB)
 
-	assert.Len(t, first, 7)
+	assert.Len(t, first, 8)
 	assert.Equal(t, first, second)
 }
 
@@ -213,6 +214,7 @@ func createLegacyDB(t *testing.T, path string) {
 		`INSERT INTO scheduled_messages(scheduled_at, payload, status, created_at)
 			VALUES('2026-01-02 03:04:05', '{}', 'pending', '2026-01-01T00:00:00Z')`,
 		`INSERT INTO users(username, password_hash) VALUES('legacy', 'hash')`,
+		`INSERT INTO sessions(token, user_id, expires_at) VALUES('old-session-token', 1, '2026-01-01T00:00:00Z')`,
 	}
 	for _, statement := range statements {
 		_, err := raw.Exec(statement)
@@ -232,7 +234,10 @@ func TestMigrationsUpgradeLegacySchema(t *testing.T) {
 	})
 	db := GetDB()
 
-	assert.Len(t, migrationVersions(t, db.DB), 7)
+	assert.Len(t, migrationVersions(t, db.DB), 8)
+	var oldSessions int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = 'old-session-token'`).Scan(&oldSessions))
+	assert.Zero(t, oldSessions, "migration 0008 must invalidate old raw session tokens")
 
 	addedColumns := map[string][]string{
 		"users":              {"must_change_password"},

@@ -29,6 +29,7 @@ func bodyLimitExempt(path string) bool {
 var (
 	cookieSecure   bool
 	trustedProxies proxySet
+	allowedOrigins []string
 )
 
 // proxySet — разобранный список доверенных reverse proxy: отдельные IP и
@@ -38,12 +39,29 @@ type proxySet struct {
 	nets []*net.IPNet
 }
 
-// Configure задаёт режим cookie и адреса reverse proxy, которым доверяем
-// заголовок X-Forwarded-Proto. Пустой список означает, что заголовку не
-// верим ни от кого.
-func Configure(secure bool, proxies []string) {
+// Configure задаёт режим cookie, адреса reverse proxy, которым доверяем
+// заголовки X-Forwarded-*, и необязательный список разрешённых Origin.
+// Пустой список прокси означает, что заголовкам не верим ни от кого.
+func Configure(secure bool, proxies []string, origins ...[]string) {
 	cookieSecure = secure
 	trustedProxies = parseProxies(proxies)
+	allowedOrigins = nil
+	if len(origins) > 0 {
+		allowedOrigins = normalizeOrigins(origins[0])
+	}
+}
+
+// normalizeOrigins приводит настроенные источники к виду scheme://host.
+func normalizeOrigins(values []string) []string {
+	normalized := make([]string, 0, len(values))
+	for _, raw := range values {
+		u, err := url.Parse(strings.TrimSpace(raw))
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			continue
+		}
+		normalized = append(normalized, strings.ToLower(u.Scheme+"://"+u.Host))
+	}
+	return normalized
 }
 
 func parseProxies(values []string) proxySet {
@@ -154,6 +172,40 @@ func IsHTTPS(r *http.Request) bool {
 	return trustedProxies.contains(remoteIP(r))
 }
 
+// originAllowed проверяет Origin запроса. Кроме прямого совпадения с Host
+// допускаются X-Forwarded-Host от доверенного proxy и явный список
+// ALLOWED_ORIGINS.
+func originAllowed(origin *url.URL, r *http.Request) bool {
+	if origin == nil || origin.Host == "" || (origin.Scheme != "http" && origin.Scheme != "https") ||
+		(origin.Path != "" && origin.Path != "/") || origin.RawQuery != "" || origin.Fragment != "" || origin.User != nil {
+		return false
+	}
+	if strings.EqualFold(origin.Host, r.Host) {
+		return true
+	}
+	if trustedProxies.contains(remoteIP(r)) {
+		forwarded := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-Host"), ",")[0])
+		if forwarded != "" && strings.EqualFold(origin.Host, forwarded) {
+			return true
+		}
+	}
+	normalized := strings.ToLower(origin.Scheme + "://" + origin.Host)
+	for _, allowed := range allowedOrigins {
+		if normalized == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+// writeForbidden отдаёт JSON с машинным кодом, чтобы фронтенд мог
+// отличить истёкший CSRF-токен от чужого Origin.
+func writeForbidden(w http.ResponseWriter, message, code string) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusForbidden)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": message, "code": code})
+}
+
 func Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'")
@@ -177,6 +229,11 @@ func Middleware(next http.Handler) http.Handler {
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
 		}
+		if r.URL.Path == "/api/csrf" && r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
+			return
+		}
 		if r.Method == http.MethodGet && r.URL.Path == "/api/csrf" {
 			cookie, err := r.Cookie(csrfCookie)
 			if err != nil || cookie.Value == "" {
@@ -195,14 +252,14 @@ func Middleware(next http.Handler) http.Handler {
 		}
 		if r.Method == http.MethodPost || r.Method == http.MethodPut || r.Method == http.MethodDelete {
 			origin, err := url.Parse(r.Header.Get("Origin"))
-			if err != nil || origin.Host == "" || !strings.EqualFold(origin.Host, r.Host) || (origin.Scheme != "http" && origin.Scheme != "https") {
-				http.Error(w, "invalid origin", http.StatusForbidden)
+			if err != nil || !originAllowed(origin, r) {
+				writeForbidden(w, "Недопустимый источник запроса", "origin_invalid")
 				return
 			}
 			cookie, err := r.Cookie(csrfCookie)
 			headerToken := r.Header.Get("X-CSRF-Token")
 			if err != nil || cookie.Value == "" || headerToken == "" || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(headerToken)) != 1 {
-				http.Error(w, "invalid CSRF token", http.StatusForbidden)
+				writeForbidden(w, "Недействительный CSRF-токен", "csrf_invalid")
 				return
 			}
 		}

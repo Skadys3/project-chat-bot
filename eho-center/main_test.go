@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -277,6 +280,123 @@ func TestEnsureAdminUserIgnoresAdminPasswordWhenUsersExist(t *testing.T) {
 	assert.NotContains(t, logs, adminPassword, "значение ADMIN_PASSWORD не должно попадать в лог")
 }
 
+func TestEnsureAdminUserReplacesStaleBootstrapPassword(t *testing.T) {
+	dbPath, cfg := initResetTestDB(t)
+	cfg.AdminUsername = "admin"
+	t.Setenv("DB_PATH", dbPath)
+	t.Setenv("BOOTSTRAP_PASSWORD_FILE", "")
+	path := config.BootstrapPasswordPath()
+	require.NoError(t, os.WriteFile(path, []byte("stale-password\n"), 0600))
+
+	generated, err := ensureAdminUser(cfg)
+	require.NoError(t, err)
+	assert.True(t, generated)
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.NotEqual(t, "stale-password\n", string(data))
+	assert.NoError(t, auth.ValidatePassword(strings.TrimSpace(string(data))))
+}
+
+func TestEnsureAdminUserRejectsInvalidConfiguredPassword(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		password string
+	}{
+		{name: "too short", password: "short"},
+		{name: "too long", password: strings.Repeat("я", 37)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dbPath, _ := initResetTestDB(t)
+			t.Setenv("DB_PATH", dbPath)
+			t.Setenv("BOOTSTRAP_PASSWORD_FILE", "")
+			_, err := ensureAdminUser(config.Config{AdminUsername: "admin", AdminPassword: tc.password})
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "ADMIN_PASSWORD")
+		})
+	}
+}
+
+func TestValidatePasswordUsesRuneAndByteLimits(t *testing.T) {
+	assert.ErrorContains(t, auth.ValidatePassword("яБвгдеж"), "8 символов")
+	assert.ErrorContains(t, auth.ValidatePassword(strings.Repeat("я", 37)), "72 байт")
+	assert.NoError(t, auth.ValidatePassword(strings.Repeat("я", 36)))
+	assert.NoError(t, auth.ValidatePassword("12345678"))
+}
+
+func TestMethodsRejectsWrongMethodAndSetsAllow(t *testing.T) {
+	called := false
+	handler := methods(http.MethodPost, func(http.ResponseWriter, *http.Request) { called = true })
+	wrong := httptest.NewRecorder()
+	handler.ServeHTTP(wrong, httptest.NewRequest(http.MethodGet, "/api/action", nil))
+	assert.Equal(t, http.StatusMethodNotAllowed, wrong.Code)
+	assert.Equal(t, http.MethodPost, wrong.Header().Get("Allow"))
+	assert.False(t, called)
+
+	ok := httptest.NewRecorder()
+	handler.ServeHTTP(ok, httptest.NewRequest(http.MethodPost, "/api/action", nil))
+	assert.Equal(t, http.StatusOK, ok.Code)
+	assert.True(t, called)
+}
+
+func TestExactPathOnlyServesRoot(t *testing.T) {
+	called := false
+	handler := exactPath("/", func(http.ResponseWriter, *http.Request) { called = true })
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/not-found", nil))
+	assert.Equal(t, http.StatusNotFound, rr.Code)
+	assert.False(t, called)
+
+	rr = httptest.NewRecorder()
+	handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/", nil))
+	assert.True(t, called)
+}
+
+func TestBrowserURLUsesLoopbackForWildcardListenAddress(t *testing.T) {
+	for addr, want := range map[string]string{
+		"0.0.0.0:3000":   "http://127.0.0.1:3000",
+		":3000":          "http://127.0.0.1:3000",
+		"[::]:3000":      "http://127.0.0.1:3000",
+		"0.0.0.0":        "http://127.0.0.1",
+		"127.0.0.1:3000": "http://127.0.0.1:3000",
+	} {
+		assert.Equal(t, want, browserURL(addr), addr)
+	}
+}
+
+func TestShutdownCancelsOpenSSE(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	requestDone := make(chan struct{})
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(requestDone)
+	})
+	server := newHTTPServer(ctx, "127.0.0.1:0", handler)
+	listener, err := net.Listen("tcp", server.Addr)
+	require.NoError(t, err)
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- server.Serve(listener) }()
+
+	response, err := http.Get("http://" + listener.Addr().String() + "/events")
+	require.NoError(t, err)
+	defer response.Body.Close()
+
+	cancel()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)
+	defer shutdownCancel()
+	require.NoError(t, server.Shutdown(shutdownCtx))
+	select {
+	case <-requestDone:
+	case <-time.After(time.Second):
+		t.Fatal("открытый SSE-запрос не завершился при остановке сервера")
+	}
+	assert.ErrorIs(t, <-serveDone, http.ErrServerClosed)
+}
+
 func initResetTestDB(t *testing.T) (string, config.Config) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "reset-test.db")
@@ -304,6 +424,6 @@ func insertResetSession(t *testing.T, token string, userID int64) {
 	t.Helper()
 	_, err := database.GetDB().Exec(
 		`INSERT INTO sessions(token, user_id, expires_at) VALUES(?, ?, ?)`,
-		token, userID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		auth.HashToken(token), userID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
 	require.NoError(t, err)
 }

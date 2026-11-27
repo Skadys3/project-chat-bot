@@ -1615,6 +1615,8 @@ func MarkBroadcastRunning(id int64) (bool, error) {
 }
 
 // UpdateBroadcastTarget сохраняет результат отправки в конкретный чат.
+// Обновляются только цели в статусе sending: отменённые пользователем или
+// уже завершённые цели не должны менять статус задним числом.
 func UpdateBroadcastTarget(targetID int64, status, mid, errMessage string, attempts int) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {
@@ -1622,7 +1624,7 @@ func UpdateBroadcastTarget(targetID int64, status, mid, errMessage string, attem
 	}
 	_, err := d.Exec(
 		`UPDATE broadcast_targets SET status = ?, mid = ?, error = ?, attempts = ?, updated_at = ?
-		 WHERE id = ?`,
+		 WHERE id = ? AND status = 'sending'`,
 		status, mid, errMessage, attempts, time.Now().UTC().Format(time.RFC3339), targetID)
 	return err
 }
@@ -1942,7 +1944,9 @@ func ResetUserPassword(userID int64, newHash string) error {
 }
 
 // UpdateUserPassword обновляет хеш пароля пользователя по его ID.
-func UpdateUserPassword(userID int64, newHash, currentToken string) error {
+// currentTokenHash — SHA-256 hex текущего cookie-токена: все остальные
+// сессии пользователя завершаются.
+func UpdateUserPassword(userID int64, newHash, currentTokenHash string) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {
 		return fmt.Errorf("database: соединение не инициализировано")
@@ -1955,7 +1959,7 @@ func UpdateUserPassword(userID int64, newHash, currentToken string) error {
 	if _, err := tx.Exec(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`, newHash, userID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND token != ?`, userID, currentToken); err != nil {
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND token != ?`, userID, currentTokenHash); err != nil {
 		return err
 	}
 	return tx.Commit()

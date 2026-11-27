@@ -65,7 +65,7 @@ func TestLoginAPISuccessAndFailure(t *testing.T) {
 
 	var sessionCookie *http.Cookie
 	for _, cookie := range success.Result().Cookies() {
-		if cookie.Name == "session_token" {
+		if cookie.Name == auth.SessionCookieName {
 			sessionCookie = cookie
 		}
 	}
@@ -248,7 +248,7 @@ func TestChangePasswordRateLimited(t *testing.T) {
 	token := "change-password-session"
 	_, err = database.GetDB().Exec(
 		`INSERT INTO sessions(token, user_id, expires_at) VALUES(?, ?, ?)`,
-		token, user.ID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		auth.HashToken(token), user.ID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
 	require.NoError(t, err)
 
 	request := func() *httptest.ResponseRecorder {
@@ -257,7 +257,7 @@ func TestChangePasswordRateLimited(t *testing.T) {
 			"new_password": "brand-new-password",
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/change_password", bytes.NewReader(body))
-		req.AddCookie(&http.Cookie{Name: "session_token", Value: token})
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: token})
 		rr := httptest.NewRecorder()
 		auth.RequireAuth(ChangePassword)(rr, req)
 		return rr
@@ -268,4 +268,19 @@ func TestChangePasswordRateLimited(t *testing.T) {
 	}
 	assert.Equal(t, http.StatusTooManyRequests, request().Code)
 	assert.Equal(t, "900", request().Header().Get("Retry-After"))
+}
+
+func TestChangePasswordRejectsPasswordOverBcryptLimit(t *testing.T) {
+	initHandlersDB(t)
+	body, err := json.Marshal(map[string]string{
+		"old_password": "batch-password",
+		"new_password": strings.Repeat("я", 37),
+	})
+	require.NoError(t, err)
+	req := newAuthorizedRequest(t, http.MethodPost, "/api/change-password", body)
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(ChangePassword)(rr, req)
+
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Contains(t, rr.Body.String(), "72 байт")
 }
