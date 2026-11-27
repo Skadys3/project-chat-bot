@@ -213,6 +213,7 @@ func main() {
 	http.HandleFunc("/db/get_scheduled", methods(http.MethodGet, auth.RequireAuth(handlers.GetScheduledList)))
 	http.HandleFunc("/db/delete_scheduled", methods(http.MethodPost, auth.RequireAuth(handlers.DeleteScheduled)))
 	http.HandleFunc("/api/upload_file", methods(http.MethodPost, auth.RequireAuth(handlers.UploadFile)))
+	http.HandleFunc("/api/uploads/check", methods(http.MethodPost, auth.RequireAuth(handlers.CheckUploads)))
 	http.HandleFunc("/api/send-message", methods(http.MethodPost, auth.RequireAuth(handlers.SendMessages)))
 	http.HandleFunc("/api/edit-message", methods(http.MethodPost, auth.RequireAuth(handlers.EditMessages)))
 	http.HandleFunc("/api/delete-message", methods(http.MethodPost, auth.RequireAuth(handlers.DeleteMessages)))

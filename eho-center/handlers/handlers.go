@@ -288,6 +288,40 @@ func UploadFile(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSON(w, map[string]any{"success": true, "file": "Отправлено", "hash": hash}, http.StatusOK)
 }
 
+func CheckUploads(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Hashes []string `json:"hashes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
+		return
+	}
+	if len(body.Hashes) > 100 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Слишком много файлов для проверки"}, http.StatusBadRequest)
+		return
+	}
+	valid := make([]string, 0, len(body.Hashes))
+	missing := make([]string, 0)
+	seen := make(map[string]struct{}, len(body.Hashes))
+	for _, hash := range body.Hashes {
+		if _, ok := seen[hash]; ok {
+			continue
+		}
+		seen[hash] = struct{}{}
+		uploads, err := database.GetUploadsByHashes([]string{hash})
+		if err != nil {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка проверки загрузок"}, http.StatusInternalServerError)
+			return
+		}
+		if len(uploads) == 1 {
+			valid = append(valid, hash)
+		} else {
+			missing = append(missing, hash)
+		}
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "valid_hashes": valid, "missing_hashes": missing}, http.StatusOK)
+}
+
 // ============================ SSE-СОБЫТИЯ ============================
 
 // EventsStream — единый SSE-поток для всех событий пользователя.
@@ -1358,10 +1392,11 @@ func GetSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	util.WriteJSON(w, map[string]any{
-		"chats":  chats,
-		"total":  total,
-		"limit":  limit,
-		"offset": offset,
+		"chats":          chats,
+		"total":          total,
+		"limit":          limit,
+		"offset":         offset,
+		"max_recipients": maxRecipients,
 	}, http.StatusOK)
 }
 

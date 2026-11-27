@@ -154,12 +154,30 @@ func TestGetSearchUsesOnlyGETAndQuery(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, chats, 1)
 	assert.Equal(t, "chat-1", chats[0].(map[string]any)["id"])
+	assert.EqualValues(t, maxRecipients, payload["max_recipients"])
 
 	rr = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/db/get_search", strings.NewReader(`{"chatid":"chat-2"}`))
 	GetSearch(rr, req)
 	assert.Equal(t, http.StatusMethodNotAllowed, rr.Code, "POST-фильтры больше не поддерживаются")
 	assert.Equal(t, http.MethodGet, rr.Header().Get("Allow"))
+}
+
+func TestCheckUploadsSeparatesExpiredOrMissingHashes(t *testing.T) {
+	initHandlersDB(t)
+	require.NoError(t, database.AddTempStorage("valid.pdf", 4, "token", "file", "valid-hash"))
+	rr := httptest.NewRecorder()
+	CheckUploads(rr, httptest.NewRequest(http.MethodPost, "/api/uploads/check", strings.NewReader(`{"hashes":["valid-hash","missing-hash"]}`)))
+	require.Equal(t, http.StatusOK, rr.Code)
+	var body struct {
+		Success bool     `json:"success"`
+		Valid   []string `json:"valid_hashes"`
+		Missing []string `json:"missing_hashes"`
+	}
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body))
+	assert.True(t, body.Success)
+	assert.Equal(t, []string{"valid-hash"}, body.Valid)
+	assert.Equal(t, []string{"missing-hash"}, body.Missing)
 }
 
 func TestScheduleMessagesRejectsInvalidTime(t *testing.T) {
