@@ -112,31 +112,30 @@ func ImportExcel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// confirm отсутствует — старое поведение с немедленной записью.
-	// confirm=false (или иное значение, кроме true) — только предпросмотр:
-	// считаем added/updated, но не пишем. confirm=true — запись.
-	if rawConfirm, present := r.Form["confirm"]; present {
-		confirmed := false
-		if parsed, parseErr := strconv.ParseBool(strings.TrimSpace(firstValue(rawConfirm))); parseErr == nil {
+	// Запись выполняется только при явном confirm=true. Любое другое
+	// значение, включая отсутствие параметра, — предпросмотр без записи.
+	confirmed := false
+	if raw := strings.TrimSpace(firstValue(r.Form["confirm"])); raw != "" {
+		if parsed, parseErr := strconv.ParseBool(raw); parseErr == nil {
 			confirmed = parsed
 		}
-		if !confirmed {
-			added, updated, err := countImportRows(records)
-			if err != nil {
-				slog.Error("failed to preview imported rows", "error", err)
-				util.WriteJSON(w, "ошибка проверки данных", http.StatusInternalServerError)
-				return
-			}
-			util.WriteJSON(w, map[string]any{
-				"success": true,
-				"preview": true,
-				"rows":    len(records),
-				"added":   added,
-				"updated": updated,
-				"file":    header.Filename,
-			}, http.StatusOK)
+	}
+	if !confirmed {
+		added, updated, err := countImportRows(records)
+		if err != nil {
+			slog.Error("failed to preview imported rows", "error", err)
+			util.WriteJSON(w, "ошибка проверки данных", http.StatusInternalServerError)
 			return
 		}
+		util.WriteJSON(w, map[string]any{
+			"success": true,
+			"preview": true,
+			"rows":    len(records),
+			"added":   added,
+			"updated": updated,
+			"file":    header.Filename,
+		}, http.StatusOK)
+		return
 	}
 
 	added, updated, err := saveImportRows(records)

@@ -511,8 +511,7 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Новый фронтенд присылает UTC в RFC3339, старый — локальное время
-	// без пояса. В БД в обоих случаях храним UTC.
+	// Время принимается только в RFC3339 с поясом; в БД храним UTC.
 	t, err := parseScheduledAt(reqBody.ScheduledAt)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Неверный формат даты/времени"}, http.StatusBadRequest)
@@ -660,15 +659,11 @@ func validateRecipients(w http.ResponseWriter, raw []string) ([]string, bool) {
 	return recipients, true
 }
 
-// parseScheduledAt разбирает время отложенной рассылки. Принимает RFC3339
-// (новый фронтенд отправляет toISOString, то есть UTC) и устаревший формат
-// "2006-01-02T15:04" без пояса: его по-прежнему трактуем как локальное
-// время сервера, чтобы не сломать старый интерфейс и legacy-копию.
+// parseScheduledAt разбирает время отложенной рассылки. Принимается только
+// RFC3339 с явным поясом (фронтенд отправляет toISOString, то есть UTC);
+// время без пояса отклоняется, чтобы сервер не угадывал часовой пояс.
 func parseScheduledAt(value string) (time.Time, error) {
-	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
-		return parsed, nil
-	}
-	return time.ParseInLocation("2006-01-02T15:04", value, time.Local)
+	return time.Parse(time.RFC3339, value)
 }
 
 // extractScheduledPreview оставляет для UI только безопасные поля payload.
@@ -903,8 +898,8 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 	sendError := false
 	sendErrorCount := 0
 
-	// Legacy-массивы описывают уже существующие вложения (file_unic_id != 0)
-	// либо, для старого фронтенда, только что загруженные файлы без hash.
+	// Совместимые массивы описывают уже существующие вложения
+	// (file_unic_id != 0) либо только что загруженные файлы без hash.
 	// Длины проверяются, даже если новых файлов в запросе нет.
 	if len(names) != len(types) || len(sizes) != len(types) || len(fileUnicIDs) != len(types) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Несовпадение длины массивов вложений"}, http.StatusBadRequest)
@@ -939,7 +934,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 		attachments = make([]map[string]any, 0, len(types))
 	}
 
-	// Legacy-путь: существующие вложения берём из attachments по
+	// Совместимый путь: существующие вложения берём из attachments по
 	// name+size+type, новые (без hash) — из temp_storage.
 	for i, typeOne := range types {
 		var token string
@@ -1233,14 +1228,11 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 // ============================ ЧАТЫ ============================
 
 func GetSearch(w http.ResponseWriter, r *http.Request) {
-	// POST с фильтрами остаётся для совместимости, GET с limit/offset —
-	// основной способ постраничной загрузки.
-	var body map[string]any
-	if r.Method == http.MethodPost && r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			util.WriteJSON(w, map[string]any{"error": "Некорректный JSON"}, decodeErrorStatus(err))
-			return
-		}
+	// Поиск работает только через GET и query-параметры.
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		util.WriteJSON(w, map[string]any{"error": "Метод не поддерживается"}, http.StatusMethodNotAllowed)
+		return
 	}
 
 	limit, offset, err := pageParams(r, 1000, 5000)
@@ -1249,11 +1241,15 @@ func GetSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id := stringParam(r, body, "chatid", "id")
-	address := stringParam(r, body, "address")
-	street := stringParam(r, body, "street")
-	house := stringParam(r, body, "house")
-	uk := stringParam(r, body, "uk")
+	query := r.URL.Query()
+	id := strings.TrimSpace(query.Get("chatid"))
+	if id == "" {
+		id = strings.TrimSpace(query.Get("id"))
+	}
+	address := strings.TrimSpace(query.Get("address"))
+	street := strings.TrimSpace(query.Get("street"))
+	house := strings.TrimSpace(query.Get("house"))
+	uk := strings.TrimSpace(query.Get("uk"))
 
 	chats, total, err := database.GetChatsPage(id, address, street, house, uk, limit, offset)
 	if err != nil {
@@ -1349,23 +1345,6 @@ func dateParam(r *http.Request, name string) (string, error) {
 		return "", fmt.Errorf("параметр %s должен быть в формате YYYY-MM-DD", name)
 	}
 	return raw, nil
-}
-
-// stringParam берёт значение сначала из query, затем из JSON-тела.
-// Нестроковые значения (например, false от старого фронтенда) игнорируются.
-func stringParam(r *http.Request, body map[string]any, names ...string) string {
-	for _, name := range names {
-		if value := strings.TrimSpace(r.URL.Query().Get(name)); value != "" {
-			return value
-		}
-		if body == nil {
-			continue
-		}
-		if value, ok := body[name].(string); ok && strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
 }
 
 func AddChatToDb(w http.ResponseWriter, r *http.Request) {

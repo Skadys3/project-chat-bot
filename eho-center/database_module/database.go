@@ -343,13 +343,13 @@ func migrateScheduledToUTC(db *sql.DB) error {
 	}
 	defer rows.Close()
 
-	type legacy struct {
+	type scheduledTimestamp struct {
 		id    int64
 		value string
 	}
-	var pending []legacy
+	var pending []scheduledTimestamp
 	for rows.Next() {
-		var item legacy
+		var item scheduledTimestamp
 		if err := rows.Scan(&item.id, &item.value); err != nil {
 			return fmt.Errorf("storage: inspect scheduled timestamps: %w", err)
 		}

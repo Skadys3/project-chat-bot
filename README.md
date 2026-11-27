@@ -1,11 +1,6 @@
 # EHO Center
 
-Локальное приложение для массовых рассылок в MAX. В репозитории две копии:
-
-- `eho-center/` — основная версия с актуальным фронтендом и серверным кодом;
-- `eho-center-legacy/` — вторая копия с более старым фронтендом, оставлена для совместимости.
-
-Это отдельные Go-модули, поэтому команды сборки и запуска выполняются из каталога нужной копии.
+Локальное приложение для массовых рассылок в MAX. Код и Go-модуль находятся в каталоге `eho-center/`; команды сборки и запуска выполняются из него.
 
 ## Требования
 
@@ -17,15 +12,13 @@
 
 ## Сборка и запуск
 
-Из корня репозитория перейдите в каталог копии и соберите бинарник:
+Из корня репозитория перейдите в каталог `eho-center` и соберите бинарник:
 
 ```powershell
 Set-Location '.\eho-center'
 go build -trimpath -o eho-center.exe .
 .\eho-center.exe
 ```
-
-Для второй копии выполните то же самое в каталоге `eho-center-legacy`: имя бинарника остаётся тем же.
 
 Перед запуском скопируйте `.env.example` в `.env` рядом с бинарником или в корень репозитория и заполните значения:
 
@@ -117,7 +110,7 @@ HTTP-сервер использует таймауты чтения загол�
 ### Пагинация, импорт и экспорт
 
 - `GET /db/get_messages?limit=&offset=&date_from=&date_to=` возвращает `{ messages, total, limit, offset }`; даты в формате `YYYY-MM-DD`. `limit` по умолчанию 50, максимум 500. Интерфейс загружает по 50 записей и добавляет страницы кнопкой «Показать ещё».
-- `GET /db/get_search?limit=&offset=` (также принимает устаревшие `POST`-фильтры) возвращает `{ chats, total, limit, offset }`. По умолчанию 1000 строк, максимум 5000, чтобы работал выбор всех чатов.
+- `GET /db/get_search?limit=&offset=&chatid=&address=&street=&house=&uk=` возвращает `{ chats, total, limit, offset }`. По умолчанию 1000 строк, максимум 5000, чтобы работал выбор всех чатов.
 - Импорт Excel сначала проверяет весь лист: номера строк и сообщения об ошибках возвращаются в `errors`, дубликаты ID внутри файла обнаруживаются, содержимое строк не логируется. Запись выполняется upsert-ом в одной транзакции и возвращает количества `added` и `updated`.
 - Экспорт Excel требует `table=chats` или `table=messages`; другое значение возвращает HTTP 400. Лист сообщений содержит `unic_id`, текст, дату и компактный список вложений.
 
@@ -125,7 +118,7 @@ HTTP-сервер использует таймауты чтения загол�
 
 - Модульные и интеграционные тесты используют `testify`. Тесты с БД (`auth`, `database_module`, `handlers`, `internal/queue`) создают шифрованную базу SQLCipher в `t.TempDir()` и требуют `CGO_ENABLED=1` и C-компилятор; они не трогают `DB_PATH` и существующие `.db`-файлы. Остальные наборы и тесты клиента MAX работают и при `CGO_ENABLED=0`.
 - Тесты `internal/maxapi` и `internal/queue` работают через `httptest.Server` и покрывают успех, повтор при `429`, ошибку `500`, таймаут, частичный сбой, повтор, отмену и восстановление зависших заданий.
-- `golangci-lint` использует `.golangci.yml` в корне: кроме `go vet` включены `staticcheck`, `errcheck`, `bodyclose`, `rowserrcheck`, `sqlclosecheck`, `nilerr`, `errorlint`, `misspell` и `unused`. Модуль `eho-center-legacy` заморожен, поэтому `errcheck`, `rowserrcheck` и `sqlclosecheck` к нему не применяются — иначе CI требовал бы правок в legacy. В `eho-center` эти проверки обязательны.
+- `golangci-lint` использует `.golangci.yml` в корне: кроме `go vet` включены `staticcheck`, `errcheck`, `bodyclose`, `rowserrcheck`, `sqlclosecheck`, `nilerr`, `errorlint`, `misspell` и `unused`; все они обязательны для `eho-center`.
 - Локально проверки запускаются так же, как в CI. Команды выполняются из каталога модуля:
 
   ```powershell
@@ -140,10 +133,10 @@ HTTP-сервер использует таймауты чтения загол�
 - Проверка фронтенда выполняется из корня репозитория:
 
   ```powershell
-  node scripts/check-static.mjs eho-center/static/script.js eho-center-legacy/static/script.js
+  node scripts/check-static.mjs eho-center/static/script.js
   ```
 
-- GitHub Actions (`.github/workflows/ci.yml`) запускает `gofmt`, `go vet`, `go build`, `go test -race` с профилем покрытия и `golangci-lint` для обеих копий, собирает оба Docker-образа, стартует контейнер и опрашивает `/healthz`, проверяет CLI-сброс пароля через `ENTRYPOINT` и отсутствие базы, а также проверяет фронтенд через `node --check` и `scripts/check-static.mjs`. Отдельный job `govulncheck` блокирует CI для `eho-center` и только предупреждает для замороженного `eho-center-legacy`. Дополнительно CI падает, если `go mod tidy` меняет `go.mod`/`go.sum`, если тесты без CGO перестали проходить, или если покрытие пакетов `handlers`, `scheduler`, `internal/maxapi`, `database_module` опускается ниже порогов-«трещоток» (47%, 44%, 76%, 45%); профиль покрытия сохраняется артефактом `coverage-eho-center` и `coverage-eho-center-legacy`. Dependabot (`.github/dependabot.yml`) обновляет `gomod` обоих модулей, GitHub Actions и Docker-образы. Проверка фронтенда подтверждает, что `escapeHtml` нейтрализует `<img src=x onerror=alert(1)>`, а шаблоны `innerHTML` экранируют подставляемые данные.
+- GitHub Actions (`.github/workflows/ci.yml`) запускает `gofmt`, `go vet`, `go build`, `go test -race` с профилем покрытия и `golangci-lint`, собирает Docker-образ, стартует контейнер и опрашивает `/healthz`, проверяет CLI-сброс пароля через `ENTRYPOINT` и отсутствие базы, а также проверяет фронтенд через `node --check` и `scripts/check-static.mjs`. Job `govulncheck` блокирует CI при найденных уязвимостях. Дополнительно CI падает, если `go mod tidy` меняет `go.mod`/`go.sum`, если тесты без CGO перестали проходить, или если покрытие пакетов `handlers`, `scheduler`, `internal/maxapi`, `database_module` опускается ниже порогов-«трещоток» (47%, 44%, 76%, 45%); профиль покрытия сохраняется артефактом `coverage-eho-center`. Dependabot (`.github/dependabot.yml`) обновляет `gomod`, GitHub Actions и Docker-образ. Проверка фронтенда подтверждает, что `escapeHtml` нейтрализует `<img src=x onerror=alert(1)>`, а шаблоны `innerHTML` экранируют подставляемые данные.
 
 - Действия закреплены полными SHA, рядом указан точный тег (например, `# v4.4.0`). Проверить соответствие SHA тегу можно через GitHub API:
 
@@ -214,7 +207,7 @@ docker compose up -d --build
 
 Образ работает от непривилегированного пользователя `app` (UID/GID 10001), содержит только статически слинкованный бинарник и встроенные фронтенд и сертификаты. `.env`, базы, загрузки и локальные бинарники исключены через `.dockerignore`; секреты передаются во время выполнения через `env_file`, секреты оркестратора или переменные окружения.
 
-Порт на хосте намеренно привязан к `127.0.0.1`. Для доступа по сети поставьте сервис за TLS reverse proxy и включите `COOKIE_SECURE=true`; не публикуйте открытый HTTP-порт на внешний интерфейс. Чтобы использовать вторую копию, измените build context в Compose на `./eho-center-legacy`.
+Порт на хосте намеренно привязан к `127.0.0.1`. Для доступа по сети поставьте сервис за TLS reverse proxy и включите `COOKIE_SECURE=true`; не публикуйте открытый HTTP-порт на внешний интерфейс.
 
 #### Изоляция файловой системы
 

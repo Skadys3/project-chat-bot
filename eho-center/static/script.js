@@ -599,15 +599,24 @@ async function loadMessages(reset = true) {
     }
 }
 
-async function loadSearchChats() {
-    const body = {
-        chatid: document.getElementById('searchChatId').value.trim(),
-        street: document.getElementById('searchChatAddress').value.trim(),
-        house: document.getElementById('searchChatHouse').value.trim(),
-        uk: document.getElementById('searchChatUk').value.trim()
+function chatSearchParams(ids) {
+    const params = new URLSearchParams();
+    const filters = {
+        chatid: document.getElementById(ids.chatid).value.trim(),
+        street: document.getElementById(ids.street).value.trim(),
+        house: document.getElementById(ids.house).value.trim(),
+        uk: document.getElementById(ids.uk).value.trim()
     };
+    Object.entries(filters).forEach(([key, value]) => { if (value) params.set(key, value); });
+    return params;
+}
+
+async function loadSearchChats() {
+    const params = chatSearchParams({
+        chatid: 'searchChatId', street: 'searchChatAddress', house: 'searchChatHouse', uk: 'searchChatUk'
+    });
     try {
-        const response = await fetch('/db/get_search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const response = await fetch(`/db/get_search?${params.toString()}`);
         const data = await response.json();
         chats = data.chats || [];
         renderChatsList(chats);
@@ -615,23 +624,19 @@ async function loadSearchChats() {
 }
 
 async function loadEditSearchChats(error = []) {
-    const body = {
-        chatid: document.getElementById('editSearchChatId').value.trim(),
-        street: document.getElementById('editSearchChatAddress').value.trim(),
-        house: document.getElementById('editSearchChatHouse').value.trim(),
-        uk: document.getElementById('editSearchChatUk').value.trim()
-    };
     if (!Array.isArray(error)) error = [];
-
+    let params = new URLSearchParams();
     if (error.length > 0) {
-        body.chatid = false; body.street = false; body.house = false; body.uk = false;
         selectErrorBtn.style.display = 'block';
     } else {
         selectErrorBtn.style.display = 'none';
+        params = chatSearchParams({
+            chatid: 'editSearchChatId', street: 'editSearchChatAddress', house: 'editSearchChatHouse', uk: 'editSearchChatUk'
+        });
     }
 
     try {
-        const response = await fetch('/db/get_search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const response = await fetch(`/db/get_search?${params.toString()}`);
         const data = await response.json();
         chats = data.chats || [];
         renderEditChatsList(chats, error);
@@ -1479,7 +1484,7 @@ sendButton.addEventListener('click', () => {
 
 editSendButton.addEventListener('click', () => {
     const message = editText.value.trim();
-    // Существующие вложения отправляем legacy-массивами, новые — по hash:
+    // Существующие вложения отправляем совместимыми массивами, новые — по hash:
     // сервер возьмёт их имя, размер и тип из temp_storage.
     const existingFiles = editUploadedFiles.filter(f => f.unic_id);
     const newFiles = editUploadedFiles.filter(f => !f.unic_id);

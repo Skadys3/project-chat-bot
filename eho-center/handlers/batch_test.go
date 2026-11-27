@@ -73,7 +73,7 @@ func decodeBody(t *testing.T, rr *httptest.ResponseRecorder) map[string]any {
 	return payload
 }
 
-func TestScheduleMessagesAcceptsRFC3339AndLegacyFormat(t *testing.T) {
+func TestScheduleMessagesAcceptsRFC3339AndRejectsLocalFormat(t *testing.T) {
 	initHandlersDB(t)
 	require.NoError(t, database.AddChat("chat-a", "Address", "Street", "1", "UK"))
 
@@ -93,22 +93,43 @@ func TestScheduleMessagesAcceptsRFC3339AndLegacyFormat(t *testing.T) {
 	assert.Equal(t, true, payload["success"])
 	assert.Equal(t, utc.Format(time.RFC3339), payload["scheduled_at"], "RFC3339 должен сохраняться как есть в UTC")
 
-	legacyLocal := time.Now().Add(3 * time.Hour).Truncate(time.Minute)
-	legacyBody, err := json.Marshal(map[string]any{
+	localBody, err := json.Marshal(map[string]any{
 		"text":         "hello",
 		"chatid":       []string{"chat-a"},
-		"scheduled_at": legacyLocal.Format("2006-01-02T15:04"),
+		"scheduled_at": time.Now().Add(3 * time.Hour).Truncate(time.Minute).Format("2006-01-02T15:04"),
 	})
 	require.NoError(t, err)
 
 	rr = httptest.NewRecorder()
-	auth.RequireAuth(ScheduleMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/schedule-message", legacyBody))
-	require.Equal(t, http.StatusOK, rr.Code, "старый фронтенд шлёт время без пояса")
+	auth.RequireAuth(ScheduleMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/schedule-message", localBody))
+	require.Equal(t, http.StatusBadRequest, rr.Code, "время без пояса должно отклоняться")
 
 	payload = decodeBody(t, rr)
-	assert.Equal(t, true, payload["success"])
-	assert.Equal(t, legacyLocal.UTC().Format(time.RFC3339), payload["scheduled_at"],
-		"локальное время без пояса трактуется как time.Local")
+	assert.Equal(t, false, payload["success"])
+	assert.Contains(t, payload["error"], "Неверный формат")
+}
+
+func TestGetSearchUsesOnlyGETAndQuery(t *testing.T) {
+	initHandlersDB(t)
+	require.NoError(t, database.AddChat("chat-1", "Address 1", "Street 1", "1", "UK-1"))
+	require.NoError(t, database.AddChat("chat-2", "Address 2", "Street 2", "2", "UK-2"))
+
+	rr := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/db/get_search?chatid=chat-1", nil)
+	GetSearch(rr, req)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	payload := decodeBody(t, rr)
+	chats, ok := payload["chats"].([]any)
+	require.True(t, ok)
+	require.Len(t, chats, 1)
+	assert.Equal(t, "chat-1", chats[0].(map[string]any)["id"])
+
+	rr = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/db/get_search", strings.NewReader(`{"chatid":"chat-2"}`))
+	GetSearch(rr, req)
+	assert.Equal(t, http.StatusMethodNotAllowed, rr.Code, "POST-фильтры больше не поддерживаются")
+	assert.Equal(t, http.MethodGet, rr.Header().Get("Allow"))
 }
 
 func TestScheduleMessagesRejectsInvalidTime(t *testing.T) {

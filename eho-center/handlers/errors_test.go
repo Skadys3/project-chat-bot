@@ -57,6 +57,7 @@ func TestImportExcelHidesInternalErrors(t *testing.T) {
 		{"-12345678901234", "Address", "Street", "1", "UK"},
 	})
 	req := multipartRequest(t, "file", "chats.xlsx", workbook)
+	req.URL.RawQuery = "confirm=true"
 	require.NoError(t, database.GetDB().Close())
 
 	rr := httptest.NewRecorder()

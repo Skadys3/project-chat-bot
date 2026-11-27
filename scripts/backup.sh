@@ -189,7 +189,7 @@ resolve_db_path() {
         return
     fi
     local candidate
-    for candidate in "$ROOT_DIR/$path" "$ROOT_DIR/eho-center/$path" "$ROOT_DIR/eho-center-legacy/$path" "$APP_DIR/$path"; do
+    for candidate in "$ROOT_DIR/$path" "$ROOT_DIR/eho-center/$path" "$APP_DIR/$path"; do
         if [[ -f "$candidate" ]]; then
             printf '%s' "$candidate"
             return

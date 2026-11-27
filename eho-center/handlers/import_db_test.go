@@ -94,8 +94,10 @@ func TestImportExcelWritesAndUpdatesRows(t *testing.T) {
 		{"chat-1", "Address 1", "Street 1", "1", "UK-1"},
 		{"chat-2", "Address 2", "Street 2", "2", "UK-2"},
 	})
+	initialReq := multipartRequest(t, "file", "initial.xlsx", initial)
+	initialReq.URL.RawQuery = "confirm=true"
 	rr := httptest.NewRecorder()
-	ImportExcel(rr, multipartRequest(t, "file", "initial.xlsx", initial))
+	ImportExcel(rr, initialReq)
 	require.Equal(t, http.StatusOK, rr.Code)
 
 	var firstResult map[string]any
@@ -109,8 +111,10 @@ func TestImportExcelWritesAndUpdatesRows(t *testing.T) {
 		{"chat-1", "New address", "Street 1", "1", "UK-1"},
 		{"chat-2", "Address 2", "Street 2", "2", "UK-2"},
 	})
+	updatedReq := multipartRequest(t, "file", "updated.xlsx", updatedContent)
+	updatedReq.URL.RawQuery = "confirm=true"
 	rr = httptest.NewRecorder()
-	ImportExcel(rr, multipartRequest(t, "file", "updated.xlsx", updatedContent))
+	ImportExcel(rr, updatedReq)
 	require.Equal(t, http.StatusOK, rr.Code)
 
 	var secondResult map[string]any
@@ -173,38 +177,41 @@ func TestImportExcelPreviewDoesNotWrite(t *testing.T) {
 		{"chat-preview", "Address", "Street", "1", "UK"},
 	})
 
-	preview := multipartRequest(t, "file", "preview.xlsx", content)
-	preview.URL.RawQuery = "confirm=false"
-	rr := httptest.NewRecorder()
-	ImportExcel(rr, preview)
-	require.Equal(t, http.StatusOK, rr.Code)
+	// Без confirm импорт обязан остаться предпросмотром и ничего не писать.
+	for _, query := range []string{"", "confirm=false", "confirm=1x"} {
+		preview := multipartRequest(t, "file", "preview.xlsx", content)
+		preview.URL.RawQuery = query
+		rr := httptest.NewRecorder()
+		ImportExcel(rr, preview)
+		require.Equal(t, http.StatusOK, rr.Code)
 
-	var previewPayload struct {
-		Success bool `json:"success"`
-		Preview bool `json:"preview"`
-		Rows    int  `json:"rows"`
-		Added   int  `json:"added"`
-		Updated int  `json:"updated"`
+		var previewPayload struct {
+			Success bool `json:"success"`
+			Preview bool `json:"preview"`
+			Rows    int  `json:"rows"`
+			Added   int  `json:"added"`
+			Updated int  `json:"updated"`
+		}
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &previewPayload))
+		assert.True(t, previewPayload.Success)
+		assert.True(t, previewPayload.Preview, "query=%q", query)
+		assert.Equal(t, 1, previewPayload.Rows)
+		assert.Equal(t, 1, previewPayload.Added)
+		assert.Equal(t, 0, previewPayload.Updated)
+
+		_, total, err := database.GetChatsPage("", "", "", "", "", 10, 0)
+		require.NoError(t, err)
+		assert.Zero(t, total, "предпросмотр не должен писать в БД (query=%q)", query)
 	}
-	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &previewPayload))
-	assert.True(t, previewPayload.Success)
-	assert.True(t, previewPayload.Preview)
-	assert.Equal(t, 1, previewPayload.Rows)
-	assert.Equal(t, 1, previewPayload.Added)
-	assert.Equal(t, 0, previewPayload.Updated)
-
-	_, total, err := database.GetChatsPage("", "", "", "", "", 10, 0)
-	require.NoError(t, err)
-	assert.Zero(t, total, "предпросмотр не должен писать в БД")
 
 	apply := multipartRequest(t, "file", "preview.xlsx", content)
 	apply.URL.RawQuery = "confirm=true"
-	rr = httptest.NewRecorder()
+	rr := httptest.NewRecorder()
 	ImportExcel(rr, apply)
 	require.Equal(t, http.StatusOK, rr.Code)
 	assert.EqualValues(t, 1, decodeBody(t, rr)["added"])
 
-	_, total, err = database.GetChatsPage("", "", "", "", "", 10, 0)
+	_, total, err := database.GetChatsPage("", "", "", "", "", 10, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 1, total)
 }
