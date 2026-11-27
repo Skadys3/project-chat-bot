@@ -104,6 +104,7 @@ func TestFreshMigrationsCreateSchema(t *testing.T) {
 		"0007_broadcast_target_sending.sql",
 		"0008_clear_sessions.sql",
 		"0009_attachment_ids.sql",
+		"0010_message_operations.sql",
 	}, versions)
 
 	expectedColumns := map[string][]string{
@@ -115,6 +116,8 @@ func TestFreshMigrationsCreateSchema(t *testing.T) {
 		"scheduled_messages": {"id", "scheduled_at", "payload", "status", "created_at", "sent_at", "user_id", "broadcast_id", "started_at"},
 		"broadcasts":         {"id", "user_id", "kind", "payload", "status", "total", "sent", "failed", "scheduled_id", "history_id", "created_at", "started_at", "finished_at"},
 		"broadcast_targets":  {"id", "broadcast_id", "chat_id", "status", "mid", "error", "attempts", "updated_at"},
+		"message_ops":        {"id", "user_id", "kind", "unic_id", "payload", "status", "created_at", "started_at", "finished_at"},
+		"message_op_targets": {"id", "op_id", "mid", "status", "error", "attempts", "updated_at"},
 	}
 	for table, columns := range expectedColumns {
 		for _, column := range columns {
@@ -130,6 +133,8 @@ func TestFreshMigrationsCreateSchema(t *testing.T) {
 		"temp_storage":       {"idx_temp_storage_hash"},
 		"broadcasts":         {"idx_broadcasts_status"},
 		"broadcast_targets":  {"idx_broadcast_targets_broadcast"},
+		"message_ops":        {"idx_message_ops_user_created", "idx_message_ops_status", "idx_message_ops_active_history"},
+		"message_op_targets": {"idx_message_op_targets_op_status"},
 	}
 	for table, expected := range expectedIndexes {
 		actual := indexNames(t, db.DB, table)
@@ -153,7 +158,7 @@ func TestMigrationsAreIdempotent(t *testing.T) {
 	})
 	second := migrationVersions(t, GetDB().DB)
 
-	assert.Len(t, first, 9)
+	assert.Len(t, first, 10)
 	assert.Equal(t, first, second)
 }
 
@@ -244,7 +249,7 @@ func TestMigrationsUpgradeLegacySchema(t *testing.T) {
 	})
 	db := GetDB()
 
-	assert.Len(t, migrationVersions(t, db.DB), 9)
+	assert.Len(t, migrationVersions(t, db.DB), 10)
 	var attachmentID int64
 	var attachmentName, attachmentToken string
 	require.NoError(t, db.QueryRow(`SELECT id, name, token FROM attachments`).Scan(&attachmentID, &attachmentName, &attachmentToken))

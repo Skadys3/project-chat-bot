@@ -104,6 +104,30 @@ type NewAttachment struct {
 	Type  string `json:"type"`
 }
 
+// MessageOperation is a durable edit or delete request.
+type MessageOperation struct {
+	ID         int64  `json:"id"`
+	UserID     int64  `json:"user_id"`
+	Kind       string `json:"kind"`
+	UnicID     int64  `json:"unic_id"`
+	Payload    string `json:"-"`
+	Status     string `json:"status"`
+	CreatedAt  string `json:"created_at"`
+	StartedAt  string `json:"started_at,omitempty"`
+	FinishedAt string `json:"finished_at,omitempty"`
+	Total      int    `json:"total"`
+	Current    int    `json:"current"`
+	Failed     int    `json:"failed"`
+}
+
+type MessageOperationTarget struct {
+	ID       int64  `json:"id"`
+	Mid      string `json:"mid"`
+	Status   string `json:"status"`
+	Error    string `json:"error,omitempty"`
+	Attempts int    `json:"attempts"`
+}
+
 type UnicMessage struct {
 	UnicID      int64        `json:"unic_id"`
 	Text        string       `json:"text"`
@@ -904,6 +928,16 @@ func GetMidFromAllMessages(unicID int64) ([]string, error) {
 	return result, rows.Err()
 }
 
+func HistoryExists(unicID int64) (bool, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return false, fmt.Errorf("database: not initialized")
+	}
+	var exists int
+	err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM unic_messages WHERE unic_id=?)`, unicID).Scan(&exists)
+	return exists == 1, err
+}
+
 // CleanOldMessages удаляет сообщения старше указанного числа дней.
 func CleanOldMessages(days int) (map[string]int64, error) {
 	d := defaultDB
@@ -1244,6 +1278,377 @@ func ReplaceAttachments(keepIDs []int64, uploads []NewAttachment, unicID int64) 
 		); err != nil {
 			return err
 		}
+	}
+	return tx.Commit()
+}
+
+// CreateMessageOperation persists the request and its targets before returning.
+func CreateMessageOperation(userID int64, kind string, unicID int64, payload string, mids []string) (int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database: not initialized")
+	}
+	if kind != "edit" && kind != "delete" {
+		return 0, fmt.Errorf("invalid operation kind")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists int
+	if err := tx.QueryRow(`SELECT 1 FROM unic_messages WHERE unic_id = ?`, unicID).Scan(&exists); err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.Exec(`INSERT INTO message_ops(user_id, kind, unic_id, payload, status, created_at) VALUES(?, ?, ?, ?, 'pending', ?)`, userID, kind, unicID, payload, now)
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	for _, mid := range mids {
+		if _, err := tx.Exec(`INSERT INTO message_op_targets(op_id, mid, status, updated_at) VALUES(?, ?, 'pending', ?)`, id, mid, now); err != nil {
+			return 0, err
+		}
+	}
+	return id, tx.Commit()
+}
+
+func GetMessageOperation(id, userID int64) (*MessageOperation, []MessageOperationTarget, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, nil, fmt.Errorf("database: not initialized")
+	}
+	var op MessageOperation
+	err := d.QueryRow(`SELECT id,user_id,kind,unic_id,payload,status,created_at,COALESCE(started_at,''),COALESCE(finished_at,'') FROM message_ops WHERE id=? AND (?=0 OR user_id=?)`, id, userID, userID).
+		Scan(&op.ID, &op.UserID, &op.Kind, &op.UnicID, &op.Payload, &op.Status, &op.CreatedAt, &op.StartedAt, &op.FinishedAt)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := d.Query(`SELECT id,mid,status,error,attempts FROM message_op_targets WHERE op_id=? ORDER BY id`, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var targets []MessageOperationTarget
+	for rows.Next() {
+		var t MessageOperationTarget
+		if err := rows.Scan(&t.ID, &t.Mid, &t.Status, &t.Error, &t.Attempts); err != nil {
+			return nil, nil, err
+		}
+		targets = append(targets, t)
+		op.Total++
+		if t.Status == "sent" {
+			op.Current++
+		}
+		if t.Status == "error" {
+			op.Failed++
+		}
+	}
+	return &op, targets, rows.Err()
+}
+
+func GetMessageOperationInternal(id int64) (*MessageOperation, []MessageOperationTarget, error) {
+	return GetMessageOperation(id, 0)
+}
+
+func GetPendingMessageOperations() ([]int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: not initialized")
+	}
+	rows, err := d.Query(`SELECT id FROM message_ops WHERE status='pending' ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func RecoverMessageOperations() ([]int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: not initialized")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.Exec(`UPDATE message_op_targets SET status='pending',error='',updated_at=? WHERE status='sending' AND op_id IN (SELECT id FROM message_ops WHERE status='running')`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(`UPDATE message_ops SET status='pending' WHERE status='running'`); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return GetPendingMessageOperations()
+}
+
+func MarkMessageOperationRunning(id int64) (bool, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return false, fmt.Errorf("database: not initialized")
+	}
+	res, err := d.Exec(`UPDATE message_ops SET status='running',started_at=COALESCE(started_at,?) WHERE id=? AND status='pending'`, time.Now().UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+func GetPendingMessageOperationTargets(id int64) ([]MessageOperationTarget, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: not initialized")
+	}
+	rows, err := d.Query(`SELECT id,mid,status,error,attempts FROM message_op_targets WHERE op_id=? AND status='pending' ORDER BY id`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MessageOperationTarget
+	for rows.Next() {
+		var t MessageOperationTarget
+		if err := rows.Scan(&t.ID, &t.Mid, &t.Status, &t.Error, &t.Attempts); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func UpdateMessageOperationTarget(id int64, status, errText string, attempts int) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: not initialized")
+	}
+	_, err := d.Exec(`UPDATE message_op_targets SET status=?,error=?,attempts=?,updated_at=? WHERE id=?`, status, errText, attempts, time.Now().UTC().Format(time.RFC3339Nano), id)
+	return err
+}
+
+func CancelMessageOperation(id, userID int64) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: not initialized")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.Exec(`UPDATE message_ops SET status='cancelled',finished_at=? WHERE id=? AND user_id=? AND status IN ('pending','running')`, now, id, userID)
+	if err != nil {
+		return err
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed == 0 {
+		return fmt.Errorf("operation is not active")
+	}
+	if _, err = tx.Exec(`UPDATE message_op_targets SET status='cancelled',updated_at=? WHERE op_id=? AND status IN ('pending','sending')`, now, id); err != nil {
+		return err
+	}
+	var kind string
+	var unicID int64
+	if err = tx.QueryRow(`SELECT kind,unic_id FROM message_ops WHERE id=? AND user_id=?`, id, userID).Scan(&kind, &unicID); err != nil {
+		return err
+	}
+	if kind == "delete" {
+		var sent, total int
+		if err = tx.QueryRow(`SELECT SUM(status='sent'),COUNT(*) FROM message_op_targets WHERE op_id=?`, id).Scan(&sent, &total); err != nil {
+			return err
+		}
+		if sent == total && total > 0 {
+			if _, err = tx.Exec(`DELETE FROM all_messages WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(`DELETE FROM attachments WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(`DELETE FROM unic_messages WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		rows, e := tx.Query(`SELECT mid FROM message_op_targets WHERE op_id=? AND status='sent'`, id)
+		if e != nil {
+			return e
+		}
+		var mids []string
+		for rows.Next() {
+			var mid string
+			if e = rows.Scan(&mid); e != nil {
+				rows.Close()
+				return e
+			}
+			mids = append(mids, mid)
+		}
+		if e = rows.Err(); e != nil {
+			rows.Close()
+			return e
+		}
+		rows.Close()
+		for _, mid := range mids {
+			if _, err = tx.Exec(`DELETE FROM all_messages WHERE unic_id=? AND self_id=?`, unicID, mid); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func RetryMessageOperation(id, userID int64) (int, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database: not initialized")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var status string
+	if err = tx.QueryRow(`SELECT status FROM message_ops WHERE id=? AND user_id=?`, id, userID).Scan(&status); err != nil {
+		return 0, err
+	}
+	if status != "partial" && status != "failed" {
+		return 0, fmt.Errorf("operation cannot be retried")
+	}
+	res, err := tx.Exec(`UPDATE message_op_targets SET status='pending',error='',updated_at=? WHERE op_id=? AND status='error'`, time.Now().UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return int(n), err
+	}
+	_, err = tx.Exec(`UPDATE message_ops SET status='pending',finished_at=NULL WHERE id=?`, id)
+	if err != nil {
+		return 0, err
+	}
+	return int(n), tx.Commit()
+}
+
+// FinalizeMessageOperation applies history changes and closes the operation atomically.
+func FinalizeMessageOperation(id int64, status string, text string, keepIDs []int64, uploads []NewAttachment) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: not initialized")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var kind string
+	var unicID int64
+	var userID int64
+	if err = tx.QueryRow(`SELECT kind,unic_id,user_id FROM message_ops WHERE id=?`, id).Scan(&kind, &unicID, &userID); err != nil {
+		return err
+	}
+	var sent, total int
+	if err = tx.QueryRow(`SELECT SUM(status='sent'),COUNT(*) FROM message_op_targets WHERE op_id=?`, id).Scan(&sent, &total); err != nil {
+		return err
+	}
+	if kind == "edit" && status == "completed" {
+		flag := 0
+		if len(keepIDs)+len(uploads) > 0 {
+			flag = 1
+		}
+		res, e := tx.Exec(`UPDATE unic_messages SET text=?,attachments=? WHERE unic_id=?`, text, flag, unicID)
+		if e != nil {
+			return e
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return fmt.Errorf("history record not found")
+		}
+		if len(keepIDs) == 0 {
+			if _, e = tx.Exec(`DELETE FROM attachments WHERE unic_id=?`, unicID); e != nil {
+				return e
+			}
+		} else {
+			marks := make([]string, len(keepIDs))
+			args := []any{unicID}
+			for i, v := range keepIDs {
+				marks[i] = "?"
+				args = append(args, v)
+			}
+			if _, e = tx.Exec(`DELETE FROM attachments WHERE unic_id=? AND id NOT IN (`+strings.Join(marks, ",")+`)`, args...); e != nil {
+				return e
+			}
+			var count int
+			if e = tx.QueryRow(`SELECT COUNT(*) FROM attachments WHERE unic_id=? AND id IN (`+strings.Join(marks, ",")+`)`, args...).Scan(&count); e != nil {
+				return e
+			}
+			if count != len(keepIDs) {
+				return fmt.Errorf("selected attachment no longer belongs to history")
+			}
+		}
+		var date string
+		if e = tx.QueryRow(`SELECT date FROM unic_messages WHERE unic_id=?`, unicID).Scan(&date); e != nil {
+			return e
+		}
+		for _, a := range uploads {
+			if _, e = tx.Exec(`INSERT INTO attachments(name,size,token,type,unic_id,date) VALUES(?,?,?,?,?,?)`, a.Name, a.Size, a.Token, a.Type, unicID, date); e != nil {
+				return e
+			}
+		}
+	}
+	if kind == "delete" && sent > 0 {
+		if sent == total {
+			if _, err = tx.Exec(`DELETE FROM all_messages WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(`DELETE FROM attachments WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(`DELETE FROM unic_messages WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+		} else {
+			rows, e := tx.Query(`SELECT mid FROM message_op_targets WHERE op_id=? AND status='sent'`, id)
+			if e != nil {
+				return e
+			}
+			var mids []string
+			for rows.Next() {
+				var mid string
+				if e = rows.Scan(&mid); e != nil {
+					rows.Close()
+					return e
+				}
+				mids = append(mids, mid)
+			}
+			rows.Close()
+			for _, mid := range mids {
+				if _, err = tx.Exec(`DELETE FROM all_messages WHERE unic_id=? AND self_id=?`, unicID, mid); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	_, err = tx.Exec(`UPDATE message_ops SET status=?,finished_at=? WHERE id=?`, status, time.Now().UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return err
 	}
 	return tx.Commit()
 }

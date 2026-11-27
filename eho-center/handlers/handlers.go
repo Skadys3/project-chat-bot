@@ -30,9 +30,10 @@ import (
 )
 
 var (
-	maxAPI         *maxapi.Client
-	broadcastQueue *queue.Manager
-	maxUploadBytes int64 = 250 << 20
+	maxAPI            *maxapi.Client
+	broadcastQueue    *queue.Manager
+	messageOperations *queue.OperationManager
+	maxUploadBytes    int64 = 250 << 20
 
 	// maxRecipients — верхняя граница числа уникальных получателей рассылки.
 	// Значение задаётся через MAX_RECIPIENTS.
@@ -120,6 +121,8 @@ func ConfigureLimits(recipients, textRunes int) {
 func ConfigureQueue(manager *queue.Manager) {
 	broadcastQueue = manager
 }
+
+func ConfigureMessageOperations(manager *queue.OperationManager) { messageOperations = manager }
 
 func uploadLimitFor(mimeType string) int64 {
 	limit := maxUploadBytes
@@ -816,6 +819,64 @@ func GetBroadcastStatus(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSON(w, map[string]any{"success": true, "broadcast": broadcast, "targets": targets}, http.StatusOK)
 }
 
+func GetMessageOperationStatus(w http.ResponseWriter, r *http.Request) {
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+	id, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+	if err != nil || id <= 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный id"}, http.StatusBadRequest)
+		return
+	}
+	op, targets, err := database.GetMessageOperation(id, user.ID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Операция не найдена"}, http.StatusNotFound)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "operation": op, "targets": targets, "can_retry": op.Status == "partial" || op.Status == "failed"}, http.StatusOK)
+}
+
+func RetryMessageOperation(w http.ResponseWriter, r *http.Request) {
+	messageOperationAction(w, r, true)
+}
+func CancelMessageOperation(w http.ResponseWriter, r *http.Request) {
+	messageOperationAction(w, r, false)
+}
+func messageOperationAction(w http.ResponseWriter, r *http.Request, retry bool) {
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+	var body struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID <= 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный id"}, http.StatusBadRequest)
+		return
+	}
+	if messageOperations == nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Очередь операций не настроена"}, http.StatusServiceUnavailable)
+		return
+	}
+	if retry {
+		n, err := messageOperations.Retry(body.ID, user.ID)
+		if err != nil {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "Операция не найдена или не готова к повтору"}, http.StatusConflict)
+			return
+		}
+		util.WriteJSON(w, map[string]any{"success": true, "retried": n, "id": body.ID}, http.StatusOK)
+		return
+	}
+	if err := messageOperations.Cancel(body.ID, user.ID); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось отменить операцию"}, http.StatusConflict)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "id": body.ID}, http.StatusOK)
+}
+
 // ============================ РЕДАКТИРОВАНИЕ И УДАЛЕНИЕ ============================
 
 // sleepContext ждёт delay или завершения ctx.
@@ -839,6 +900,74 @@ func operationContext(r *http.Request) (context.Context, context.CancelFunc) {
 }
 
 func EditMessages(w http.ResponseWriter, r *http.Request) {
+	if messageOperations == nil {
+		editMessagesLegacy(w, r)
+		return
+	}
+	var body struct {
+		Text    string   `json:"text"`
+		UnicID  int64    `json:"unic_id"`
+		KeepIDs []int64  `json:"keep_attachment_ids"`
+		Hashes  []string `json:"hashes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
+		return
+	}
+	if body.UnicID <= 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не указан unic_id"}, http.StatusBadRequest)
+		return
+	}
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+	exists, err := database.HistoryExists(body.UnicID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка базы данных"}, http.StatusInternalServerError)
+		return
+	}
+	if !exists {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Сообщение не найдено"}, http.StatusNotFound)
+		return
+	}
+	kept, err := database.GetAttachmentsByIDs(body.KeepIDs, body.UnicID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось получить выбранные вложения"}, http.StatusBadRequest)
+		return
+	}
+	uploads, err := resolveUploads(body.Hashes)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения новых вложений"}, sendErrorStatus(err))
+		return
+	}
+	keepIDs := make([]int64, 0, len(kept))
+	for _, a := range kept {
+		keepIDs = append(keepIDs, a.ID)
+	}
+	mids, err := database.GetMidFromAllMessages(body.UnicID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка базы данных"}, http.StatusInternalServerError)
+		return
+	}
+	if len(mids) == 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "У истории нет сообщений для обработки"}, http.StatusConflict)
+		return
+	}
+	id, err := messageOperations.Create(user.ID, "edit", body.UnicID, queue.EditPayload{Text: body.Text, KeepIDs: keepIDs, Uploads: uploads}, mids)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "Сообщение не найдено"}, http.StatusNotFound)
+			return
+		}
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось поставить операцию в очередь"}, http.StatusConflict)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "id": id}, http.StatusAccepted)
+}
+
+func editMessagesLegacy(w http.ResponseWriter, r *http.Request) {
 	if maxAPI == nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Клиент MAX не настроен"}, http.StatusInternalServerError)
 		return
@@ -1017,6 +1146,57 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 }
 
 func DeleteMessages(w http.ResponseWriter, r *http.Request) {
+	if messageOperations == nil {
+		deleteMessagesLegacy(w, r)
+		return
+	}
+	var body struct {
+		UnicID int64 `json:"unic_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
+		return
+	}
+	if body.UnicID <= 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не указан unic_id"}, http.StatusBadRequest)
+		return
+	}
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+	exists, err := database.HistoryExists(body.UnicID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка базы данных"}, http.StatusInternalServerError)
+		return
+	}
+	if !exists {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Сообщение не найдено"}, http.StatusNotFound)
+		return
+	}
+	mids, err := database.GetMidFromAllMessages(body.UnicID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка базы данных"}, http.StatusInternalServerError)
+		return
+	}
+	if len(mids) == 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "У истории нет сообщений для обработки"}, http.StatusConflict)
+		return
+	}
+	id, err := messageOperations.Create(user.ID, "delete", body.UnicID, map[string]any{}, mids)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "Сообщение не найдено"}, http.StatusNotFound)
+			return
+		}
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось поставить операцию в очередь"}, http.StatusConflict)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "id": id}, http.StatusAccepted)
+}
+
+func deleteMessagesLegacy(w http.ResponseWriter, r *http.Request) {
 	if maxAPI == nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Клиент MAX не настроен"}, http.StatusInternalServerError)
 		return

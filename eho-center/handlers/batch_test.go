@@ -614,6 +614,156 @@ func TestEditMessagesKeepsSelectedAttachmentByRowID(t *testing.T) {
 	assert.Equal(t, "new-token", messages[0].Attachments[1].Token)
 }
 
+func configureTestMessageOperations(t *testing.T) *queue.OperationManager {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	manager := queue.NewOperationManager(ctx, maxAPI, 2)
+	ConfigureMessageOperations(manager)
+	manager.Start()
+	t.Cleanup(func() {
+		shutdownCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = manager.Shutdown(shutdownCtx)
+		cancel()
+		ConfigureMessageOperations(nil)
+	})
+	return manager
+}
+
+func TestQueuedEditUpdatesHistoryAfterAllMAXMessages(t *testing.T) {
+	initHandlersDB(t)
+	received := make(chan map[string]any, 1)
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		body := map[string]any{}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		received <- body
+		w.WriteHeader(http.StatusOK)
+	})
+	unicID, err := database.AddNewMessagesInf([]string{"queued-edit-mid"}, "before", []string{"kept.pdf"}, []int64{4}, []string{"kept-token"}, []string{"file"}, 1)
+	require.NoError(t, err)
+	messages, _, err := database.GetMessagesPage(1, 0, "", "")
+	require.NoError(t, err)
+	require.Len(t, messages, 1)
+	require.NoError(t, database.AddTempStorage("new.png", 7, "new-token", "image", "queued-edit-hash"))
+	configureTestMessageOperations(t)
+	body := mustJSON(t, map[string]any{"unic_id": unicID, "text": "after", "keep_attachment_ids": []int64{messages[0].Attachments[0].ID}, "hashes": []string{"queued-edit-hash"}})
+	rr := httptest.NewRecorder()
+	req := newAuthorizedRequest(t, http.MethodPost, "/api/edit-message", body)
+	auth.RequireAuth(EditMessages)(rr, req)
+	require.Equal(t, http.StatusAccepted, rr.Code)
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	var userID int64
+	require.NoError(t, database.GetDB().QueryRow(`SELECT user_id FROM message_ops WHERE id=?`, id).Scan(&userID))
+	require.Eventually(t, func() bool {
+		op, _, e := database.GetMessageOperation(id, userID)
+		return e == nil && op.Status == "completed"
+	}, 5*time.Second, 20*time.Millisecond)
+	updated, _, err := database.GetMessagesPage(1, 0, "", "")
+	require.NoError(t, err)
+	require.Len(t, updated, 1)
+	assert.Equal(t, "after", updated[0].Text)
+	require.Len(t, updated[0].Attachments, 2)
+	assert.Equal(t, "kept-token", updated[0].Attachments[0].Token)
+	assert.Equal(t, "new-token", updated[0].Attachments[1].Token)
+	remoteBody := <-received
+	remoteAttachments, ok := remoteBody["attachments"].([]any)
+	require.True(t, ok)
+	require.Len(t, remoteAttachments, 2)
+}
+
+func TestMessageOperationAPI404AndAsyncDelete(t *testing.T) {
+	initHandlersDB(t)
+	var requests int32
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		w.WriteHeader(http.StatusOK)
+	})
+	configureTestMessageOperations(t)
+	missing := httptest.NewRecorder()
+	auth.RequireAuth(DeleteMessages)(missing, newAuthorizedRequest(t, http.MethodPost, "/api/delete-message", []byte(`{"unic_id":99999}`)))
+	require.Equal(t, http.StatusNotFound, missing.Code)
+	missingEdit := httptest.NewRecorder()
+	auth.RequireAuth(EditMessages)(missingEdit, newAuthorizedRequest(t, http.MethodPost, "/api/edit-message", []byte(`{"unic_id":99999,"text":"missing"}`)))
+	require.Equal(t, http.StatusNotFound, missingEdit.Code)
+	unicID, err := database.AddNewMessagesInf([]string{"op-mid"}, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+	req := newAuthorizedRequest(t, http.MethodPost, "/api/delete-message", mustJSON(t, map[string]any{"unic_id": unicID}))
+	ctx, cancel := context.WithCancel(req.Context())
+	cancel()
+	req = req.WithContext(ctx)
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(DeleteMessages)(rr, req)
+	require.Equal(t, http.StatusAccepted, rr.Code, "disconnecting request must not cancel the persisted operation")
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	var operationID int64
+	require.NoError(t, database.GetDB().QueryRow(`SELECT id FROM message_ops WHERE unic_id=?`, unicID).Scan(&operationID))
+	require.Equal(t, id, operationID)
+	var userID int64
+	require.NoError(t, database.GetDB().QueryRow(`SELECT user_id FROM message_ops WHERE id=?`, id).Scan(&userID))
+	require.Eventually(t, func() bool {
+		op, _, e := database.GetMessageOperation(id, userID)
+		return e == nil && op.Status == "completed"
+	}, 5*time.Second, 20*time.Millisecond)
+	status := httptest.NewRecorder()
+	statusReq := httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/message-operation?id=%d", id), nil)
+	statusReq.AddCookie(req.Cookies()[0])
+	auth.RequireAuth(GetMessageOperationStatus)(status, statusReq)
+	require.Equal(t, http.StatusOK, status.Code)
+	assert.Equal(t, "completed", decodeBody(t, status)["operation"].(map[string]any)["status"])
+	assert.EqualValues(t, 1, atomic.LoadInt32(&requests))
+	_, targets, err := database.GetMessageOperation(id, userID)
+	require.NoError(t, err)
+	assert.Equal(t, "sent", targets[0].Status)
+}
+
+func TestMessageOperationPartialDeleteCanRetry(t *testing.T) {
+	initHandlersDB(t)
+	var fail atomic.Bool
+	fail.Store(true)
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("message_id") == "mid-fail" && fail.Load() {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	manager := configureTestMessageOperations(t)
+	unicID, err := database.AddNewMessagesInf([]string{"mid-ok", "mid-fail"}, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+	userReq := newAuthorizedRequest(t, http.MethodPost, "/api/delete-message", mustJSON(t, map[string]any{"unic_id": unicID}))
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(DeleteMessages)(rr, userReq)
+	require.Equal(t, http.StatusAccepted, rr.Code)
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	var userID int64
+	require.NoError(t, database.GetDB().QueryRow(`SELECT user_id FROM message_ops WHERE id=?`, id).Scan(&userID))
+	require.Eventually(t, func() bool {
+		op, _, e := database.GetMessageOperation(id, userID)
+		return e == nil && op.Status == "partial"
+	}, 5*time.Second, 20*time.Millisecond)
+	mids, err := database.GetMidFromAllMessages(unicID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"mid-fail"}, mids)
+	fail.Store(false)
+	retried, err := manager.Retry(id, userID)
+	require.NoError(t, err)
+	assert.Equal(t, 1, retried)
+	require.Eventually(t, func() bool {
+		op, _, e := database.GetMessageOperation(id, userID)
+		return e == nil && op.Status == "completed"
+	}, 5*time.Second, 20*time.Millisecond)
+	mids, err = database.GetMidFromAllMessages(unicID)
+	require.NoError(t, err)
+	assert.Empty(t, mids)
+}
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	data, err := json.Marshal(value)
+	require.NoError(t, err)
+	return data
+}
+
 func TestEditMessagesRejectsUnknownHash(t *testing.T) {
 	initHandlersDB(t)
 	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {

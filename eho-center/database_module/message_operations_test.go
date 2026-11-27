@@ -1,0 +1,52 @@
+//go:build cgo
+
+package database
+
+import (
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestMessageOperationRestartRecoveryResetsSendingTargets(t *testing.T) {
+	initTestDB(t)
+	unicID, err := AddNewMessagesInf([]string{"restart-mid"}, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+	id, err := CreateMessageOperation(7, "delete", unicID, "{}", []string{"restart-mid"})
+	require.NoError(t, err)
+	started, err := MarkMessageOperationRunning(id)
+	require.NoError(t, err)
+	require.True(t, started)
+	targets, err := GetPendingMessageOperationTargets(id)
+	require.NoError(t, err)
+	require.Len(t, targets, 1)
+	require.NoError(t, UpdateMessageOperationTarget(targets[0].ID, "sending", "", 1))
+	ids, err := RecoverMessageOperations()
+	require.NoError(t, err)
+	require.Equal(t, []int64{id}, ids)
+	op, targets, err := GetMessageOperationInternal(id)
+	require.NoError(t, err)
+	assert.Equal(t, "pending", op.Status)
+	require.Len(t, targets, 1)
+	assert.Equal(t, "pending", targets[0].Status)
+}
+
+func TestPartialDeleteFinalizationKeepsFailedMids(t *testing.T) {
+	initTestDB(t)
+	unicID, err := AddNewMessagesInf([]string{"delete-ok", "delete-failed"}, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+	id, err := CreateMessageOperation(8, "delete", unicID, "{}", []string{"delete-ok", "delete-failed"})
+	require.NoError(t, err)
+	targets, err := GetPendingMessageOperationTargets(id)
+	require.NoError(t, err)
+	require.NoError(t, UpdateMessageOperationTarget(targets[0].ID, "sent", "", 1))
+	require.NoError(t, UpdateMessageOperationTarget(targets[1].ID, "error", "temporary", 1))
+	require.NoError(t, FinalizeMessageOperation(id, "partial", "", nil, nil))
+	mids, err := GetMidFromAllMessages(unicID)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"delete-failed"}, mids)
+	op, _, err := GetMessageOperationInternal(id)
+	require.NoError(t, err)
+	assert.Equal(t, "partial", op.Status)
+}

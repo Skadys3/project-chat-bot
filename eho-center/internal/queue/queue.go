@@ -44,6 +44,7 @@ type Message struct {
 type Manager struct {
 	client      *maxapi.Client
 	concurrency int
+	workerSlots chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -62,6 +63,7 @@ func New(ctx context.Context, client *maxapi.Client, concurrency int) *Manager {
 	return &Manager{
 		client:      client,
 		concurrency: concurrency,
+		workerSlots: make(chan struct{}, concurrency),
 		ctx:         managerCtx,
 		cancel:      cancel,
 		active:      make(map[int64]context.CancelFunc),
@@ -277,12 +279,18 @@ func (m *Manager) run(ctx context.Context, id int64) {
 				if ctx.Err() != nil {
 					return
 				}
+				select {
+				case m.workerSlots <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
 				// Фиксируем начало отправки до запроса: если процесс
 				// упадёт, при старте цель не будет отправлена повторно.
 				if err := database.MarkBroadcastTargetSending(target.ID); err != nil {
 					slog.Error("failed to mark target sending", "target_id", target.ID, "error", err)
 				}
 				mid, sendErr := m.send(ctx, message, target.ChatID)
+				<-m.workerSlots
 				results <- jobResult{target: target, mid: mid, err: sendErr}
 				if message.Delay > 0 {
 					timer := time.NewTimer(time.Duration(message.Delay) * time.Millisecond)

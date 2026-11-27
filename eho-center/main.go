@@ -196,6 +196,9 @@ func main() {
 	broadcastQueue := queue.New(ctx, apiClient, cfg.SendConcurrency)
 	handlers.ConfigureQueue(broadcastQueue)
 	broadcastQueue.Start()
+	messageOperations := queue.NewOperationManagerWithPool(ctx, apiClient, broadcastQueue)
+	handlers.ConfigureMessageOperations(messageOperations)
+	messageOperations.Start()
 	go scheduler.New(broadcastQueue, cfg.SchedulerInterval).Start(ctx)
 	auth.StartSessionCleanup(ctx)
 	ready.Store(true)
@@ -225,6 +228,9 @@ func main() {
 	http.HandleFunc("/api/broadcast/cancel", methods(http.MethodPost, auth.RequireAuth(handlers.CancelBroadcast)))
 	http.HandleFunc("/api/broadcast/retry", methods(http.MethodPost, auth.RequireAuth(handlers.RetryBroadcast)))
 	http.HandleFunc("/api/broadcast/status", methods(http.MethodGet, auth.RequireAuth(handlers.GetBroadcastStatus)))
+	http.HandleFunc("/api/message-operation", methods(http.MethodGet, auth.RequireAuth(handlers.GetMessageOperationStatus)))
+	http.HandleFunc("/api/message-operation/retry", methods(http.MethodPost, auth.RequireAuth(handlers.RetryMessageOperation)))
+	http.HandleFunc("/api/message-operation/cancel", methods(http.MethodPost, auth.RequireAuth(handlers.CancelMessageOperation)))
 
 	server := newHTTPServer(ctx, cfg.ListenAddr, security.Middleware(http.DefaultServeMux))
 
@@ -253,6 +259,9 @@ func main() {
 	}
 	if err := broadcastQueue.Shutdown(shutdownCtx); err != nil {
 		slog.Warn("broadcast queue shutdown incomplete", "error", err)
+	}
+	if err := messageOperations.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("message operations shutdown incomplete", "error", err)
 	}
 	if db := database.GetDB(); db != nil {
 		if err := db.Close(); err != nil {

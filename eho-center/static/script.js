@@ -532,13 +532,14 @@ function renderMessagesList(messages) {
         btn.addEventListener('click', async (e) => {
             e.stopPropagation();
             const id = Number(btn.dataset.id);
+            if (hasPendingMessageOperation(id)) { showStatus('Для этой записи уже выполняется операция', 'error', 6000); return; }
             showConfirm('Удалить это сообщение из всех чатов?', async () => {
                 try {
                     const response = await fetch('/api/delete-message', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ unic_id: id }) });
                     const data = await response.json();
                     if (data.success) {
-                        showStatus('Сообщения удалены успешно', 'success');
-                        loadMessages(); clearEditCard();
+                        saveMessageOperation(data.id, id, 'delete');
+                        showStatus('Операция удаления поставлена в очередь', 'success');
                     } else { showStatus('' + data.error, 'error'); }
                 } catch (err) { showStatus('Ошибка сети', 'error'); }
             });
@@ -860,11 +861,12 @@ async function sendMessage(chatId, text, hashes) {
 }
 
 async function editMessage(message, unic_id, keep_attachment_ids, hashes) {
+    if (hasPendingMessageOperation(unic_id)) { showStatus('Для этой записи уже выполняется операция', 'error', 6000); return; }
     const data = { unic_id, text: message, keep_attachment_ids, hashes: hashes || [] };
     editSendButton.disabled = true;
     try {
         const result = await runTask('/api/edit-message', data);
-        if (result.success) showStatus('✅ Сообщения отредактированы', 'success');
+        if (result.success) { saveMessageOperation(result.id, unic_id, 'edit'); showStatus('Операция редактирования поставлена в очередь', 'success'); }
         else showStatus('❌ ' + result.error, 'error');
     } catch (error) { showStatus('❌ Нет соединения с сервером', 'error'); }
     editSendButton.disabled = false;
@@ -991,6 +993,45 @@ function hideProgress(delay = 2000) {
 }
 
 let currentBroadcastId = 0;
+let currentMessageOperationId = 0;
+
+function savedMessageOperations() {
+    try { const value = JSON.parse(localStorage.getItem('messageOperations') || '{}'); return value && typeof value === 'object' ? value : {}; }
+    catch (_) { localStorage.removeItem('messageOperations'); return {}; }
+}
+function saveMessageOperation(id, unicId, task) {
+    const items = savedMessageOperations(); items[String(id)] = { id: Number(id), unic_id: Number(unicId), task };
+    localStorage.setItem('messageOperations', JSON.stringify(items));
+}
+function forgetMessageOperation(id) {
+    const items = savedMessageOperations(); delete items[String(id)]; localStorage.setItem('messageOperations', JSON.stringify(items));
+}
+function hasPendingMessageOperation(unicId) {
+    return Object.values(savedMessageOperations()).some(item => Number(item.unic_id) === Number(unicId));
+}
+async function restoreMessageOperations() {
+    for (const item of Object.values(savedMessageOperations())) {
+        try {
+            const resp = await fetch(`/api/message-operation?id=${encodeURIComponent(item.id)}`);
+            if (!resp.ok) { forgetMessageOperation(item.id); continue; }
+            const data = await resp.json();
+            if (!data.success) { forgetMessageOperation(item.id); continue; }
+            const op = data.operation;
+            if (['pending', 'running'].includes(op.status) || op.status === 'partial' || op.status === 'failed') {
+                currentMessageOperationId = Number(op.id); showProgress();
+                updateProgress({ type: ['partial', 'failed'].includes(op.status) ? 'error' : 'progress', task: op.kind, id: op.id, current: op.current, total: op.total, failed: op.failed, status: op.status, message: ['partial', 'failed'].includes(op.status) ? 'Операция завершилась с ошибками' : `Выполняется: ${op.current} из ${op.total}` });
+                renderMessageOperationErrors(data.targets || []);
+            } else { forgetMessageOperation(item.id); }
+        } catch (_) { /* Keep the id for the next page load. */ }
+    }
+}
+function renderMessageOperationErrors(targets) {
+    const list = document.getElementById('progress-errors');
+    if (!list) return;
+    const failed = targets.filter(target => target.status === 'error');
+    list.replaceChildren(); list.style.display = failed.length ? 'block' : 'none';
+    failed.forEach(target => { const li = document.createElement('li'); li.textContent = `${target.mid}: ${target.error || 'ошибка обработки'}`; list.appendChild(li); });
+}
 
 function renderProgressActions(ev) {
     const cancelBtn = document.getElementById('progress-cancel-btn');
@@ -1001,15 +1042,17 @@ function renderProgressActions(ev) {
     const finished = ev.type === 'done' || ev.type === 'error';
     const failed = Number(ev.failed) || 0;
 
-    const showCancel = isBroadcast && !finished && currentBroadcastId > 0;
-    const showRetry = isBroadcast && finished && currentBroadcastId > 0 && failed > 0;
+    const isMessageOperation = ev.task === 'edit' || ev.task === 'delete';
+    const showCancel = (isBroadcast && !finished && currentBroadcastId > 0) || (isMessageOperation && !finished && currentMessageOperationId > 0);
+    const showRetry = (isBroadcast && finished && currentBroadcastId > 0 && failed > 0) || (isMessageOperation && finished && currentMessageOperationId > 0 && failed > 0);
 
     cancelBtn.style.display = showCancel ? 'inline-flex' : 'none';
     retryBtn.style.display = showRetry ? 'inline-flex' : 'none';
 }
 
 function updateProgress(ev) {
-    if (ev.id) currentBroadcastId = Number(ev.id);
+    if (ev.id && (ev.task === 'edit' || ev.task === 'delete')) currentMessageOperationId = Number(ev.id);
+    else if (ev.id) currentBroadcastId = Number(ev.id);
 
     const msg = document.getElementById('progress-message');
     const bar = document.getElementById('progress-bar');
@@ -1022,10 +1065,18 @@ function updateProgress(ev) {
     bar.setAttribute('aria-valuenow', String(Math.round(percent)));
     bar.style.background = ev.type === 'error' ? '#e53935' : '#4CAF50';
     renderProgressActions(ev);
+    const retryBtn = document.getElementById('progress-retry-btn');
+    if (retryBtn) retryBtn.dataset.task = ev.task || '';
+    if ((ev.task === 'edit' || ev.task === 'delete') && ev.type !== 'progress') {
+        fetch(`/api/message-operation?id=${encodeURIComponent(ev.id)}`).then(resp => resp.ok ? resp.json() : null)
+            .then(data => { if (data && data.success) renderMessageOperationErrors(data.targets || []); }).catch(() => {});
+        if (ev.status === 'completed' || ev.status === 'cancelled') forgetMessageOperation(ev.id);
+    }
 }
 
 if (!mustChangePassword) {
 const globalEvents = new EventSource('/api/events');
+restoreMessageOperations();
 
 globalEvents.onmessage = (e) => {
     const ev = JSON.parse(e.data);
@@ -1037,11 +1088,13 @@ globalEvents.onmessage = (e) => {
         updateProgress(ev);
         hideProgress();
         if (ev.task === 'send' || ev.task === 'schedule') loadMessages();
+        if (ev.task === 'edit' || ev.task === 'delete') loadMessages();
         if (ev.task === 'schedule') loadScheduledList();
     } else if (ev.type === 'error') {
         updateProgress(ev);
         hideProgress(Number(ev.failed) > 0 ? 30000 : 2000);
         if (ev.task === 'schedule') loadScheduledList();
+        if (ev.task === 'edit' || ev.task === 'delete') loadMessages();
     }
 };
 
@@ -1056,16 +1109,18 @@ const progressRetryBtn = document.getElementById('progress-retry-btn');
 
 if (progressCancelBtn) {
     progressCancelBtn.addEventListener('click', async () => {
-        if (!currentBroadcastId) return;
+        const task = document.getElementById('progress-retry-btn').dataset.task;
+        const isMessageOperation = task === 'edit' || task === 'delete';
+        if (isMessageOperation ? !currentMessageOperationId : !currentBroadcastId) return;
         progressCancelBtn.disabled = true;
         try {
-            const resp = await fetch('/api/broadcast/cancel', {
+            const resp = await fetch(isMessageOperation ? '/api/message-operation/cancel' : '/api/broadcast/cancel', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: currentBroadcastId }),
+                body: JSON.stringify({ id: isMessageOperation ? currentMessageOperationId : currentBroadcastId }),
             });
             const data = await resp.json();
-            if (data.success) showStatus('✅ Рассылка отменяется', 'success', 6000);
+            if (data.success) showStatus(isMessageOperation ? 'Операция отменяется' : 'Рассылка отменяется', 'success', 6000);
             else showStatus('❌ ' + data.error, 'error', 8000);
         } catch (err) { showStatus('❌ Нет соединения с сервером', 'error'); }
         progressCancelBtn.disabled = false;
@@ -1074,17 +1129,19 @@ if (progressCancelBtn) {
 
 if (progressRetryBtn) {
     progressRetryBtn.addEventListener('click', async () => {
-        if (!currentBroadcastId) return;
+        const task = progressRetryBtn.dataset.task;
+        const isMessageOperation = task === 'edit' || task === 'delete';
+        if (isMessageOperation ? !currentMessageOperationId : !currentBroadcastId) return;
         progressRetryBtn.disabled = true;
         try {
-            const resp = await fetch('/api/broadcast/retry', {
+            const resp = await fetch(isMessageOperation ? '/api/message-operation/retry' : '/api/broadcast/retry', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: currentBroadcastId }),
+                body: JSON.stringify({ id: isMessageOperation ? currentMessageOperationId : currentBroadcastId }),
             });
             const data = await resp.json();
             if (data.success) {
-                showStatus(`✅ Повтор запущен (${data.retried} чатов)`, 'success', 6000);
+                showStatus(isMessageOperation ? 'Повтор ошибок запущен' : `✅ Повтор запущен (${data.retried} чатов)`, 'success', 6000);
                 progressRetryBtn.style.display = 'none';
             } else {
                 showStatus('❌ ' + data.error, 'error', 8000);
