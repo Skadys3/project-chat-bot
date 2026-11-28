@@ -1441,6 +1441,28 @@ func UpdateMessageOperationTarget(id int64, status, errText string, attempts int
 	return err
 }
 
+// sentMessageIDs возвращает mid целей операции, которые уже отправлены.
+// Используется при частичном удалении: неудавшиеся mid остаются в истории.
+func sentMessageIDs(tx *sql.Tx, id int64) ([]string, error) {
+	rows, err := tx.Query(`SELECT mid FROM message_op_targets WHERE op_id=? AND status='sent'`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var mids []string
+	for rows.Next() {
+		var mid string
+		if err := rows.Scan(&mid); err != nil {
+			return nil, err
+		}
+		mids = append(mids, mid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return mids, nil
+}
+
 func CancelMessageOperation(id, userID int64) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {
@@ -1488,24 +1510,10 @@ func CancelMessageOperation(id, userID int64) error {
 			}
 			return tx.Commit()
 		}
-		rows, e := tx.Query(`SELECT mid FROM message_op_targets WHERE op_id=? AND status='sent'`, id)
+		mids, e := sentMessageIDs(tx, id)
 		if e != nil {
 			return e
 		}
-		var mids []string
-		for rows.Next() {
-			var mid string
-			if e = rows.Scan(&mid); e != nil {
-				rows.Close()
-				return e
-			}
-			mids = append(mids, mid)
-		}
-		if e = rows.Err(); e != nil {
-			rows.Close()
-			return e
-		}
-		rows.Close()
 		for _, mid := range mids {
 			if _, err = tx.Exec(`DELETE FROM all_messages WHERE unic_id=? AND self_id=?`, unicID, mid); err != nil {
 				return err
@@ -1625,20 +1633,10 @@ func FinalizeMessageOperation(id int64, status string, text string, keepIDs []in
 				return err
 			}
 		} else {
-			rows, e := tx.Query(`SELECT mid FROM message_op_targets WHERE op_id=? AND status='sent'`, id)
+			mids, e := sentMessageIDs(tx, id)
 			if e != nil {
 				return e
 			}
-			var mids []string
-			for rows.Next() {
-				var mid string
-				if e = rows.Scan(&mid); e != nil {
-					rows.Close()
-					return e
-				}
-				mids = append(mids, mid)
-			}
-			rows.Close()
 			for _, mid := range mids {
 				if _, err = tx.Exec(`DELETE FROM all_messages WHERE unic_id=? AND self_id=?`, unicID, mid); err != nil {
 					return err
