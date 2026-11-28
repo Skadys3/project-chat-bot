@@ -93,15 +93,17 @@ jobs:
               exit 1
             fi
           }
-          check handlers 47
-          check scheduler 44
-          check internal/maxapi 76
-          check database_module 45
+          # Порог = фактическое покрытие минус 2 пункта. При росте покрытия
+          # поднимайте порог тем же коммитом.
+          check handlers 51
+          check scheduler 63
+          check internal/maxapi 75
+          check database_module 47
 
           total="$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/,"",$3); print $3}')"
-          echo "Итог по модулю: **${total}%** (минимум 35%)" >> "$GITHUB_STEP_SUMMARY"
-          if awk "BEGIN { exit !(${total} < 35) }"; then
-            echo "::error::Покрытие ${total}% ниже порога 35%"
+          echo "Итог по модулю: **${total}%** (минимум 52%)" >> "$GITHUB_STEP_SUMMARY"
+          if awk "BEGIN { exit !(${total} < 52) }"; then
+            echo "::error::Покрытие ${total}% ниже порога 52%"
             exit 1
           fi
 
