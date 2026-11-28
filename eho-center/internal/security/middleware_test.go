@@ -30,7 +30,10 @@ func TestCSRFEndpointIssuesTokenAndCookie(t *testing.T) {
 	assert.Equal(t, "nosniff", rr.Header().Get("X-Content-Type-Options"))
 	assert.Equal(t, "DENY", rr.Header().Get("X-Frame-Options"))
 	assert.Equal(t, "same-origin", rr.Header().Get("Cross-Origin-Opener-Policy"))
-	assert.NotEmpty(t, rr.Header().Get("Content-Security-Policy"))
+	csp := rr.Header().Get("Content-Security-Policy")
+	assert.NotEmpty(t, csp)
+	assert.NotContains(t, csp, "unsafe-inline", "стили должны подключаться только из файлов")
+	assert.Contains(t, csp, "style-src 'self'")
 
 	var body map[string]string
 	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &body))
