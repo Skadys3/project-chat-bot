@@ -7,7 +7,7 @@ CREATE INDEX IF NOT EXISTS idx_scheduled_status_time ON scheduled_messages(statu
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
 
--- Пустые hash остаются у legacy-записей: для новых загрузок hash всегда
+-- Пустые hash остаются у старых записей: для новых загрузок hash всегда
 -- непустой SHA-256, поэтому частичный UNIQUE полностью покрывает дедупликацию.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_temp_storage_hash ON temp_storage(hash) WHERE hash <> '';
 

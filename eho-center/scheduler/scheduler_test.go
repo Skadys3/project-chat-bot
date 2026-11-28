@@ -79,7 +79,7 @@ func TestProcessDueEnqueuesScheduledMessage(t *testing.T) {
 	assert.Contains(t, storedPayload, "hello")
 }
 
-func TestProcessDuePreservesLegacyAttachmentPayload(t *testing.T) {
+func TestProcessDuePreservesFieldBasedAttachmentPayload(t *testing.T) {
 	initSchedulerDB(t)
 	payload := `{"text":"hello","chatid":["chat-1"],"names":["doc.pdf"],"sizes":[12],"types":["file"],"tokens":["legacy-token"]}`
 	due := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)

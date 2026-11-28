@@ -690,6 +690,9 @@ func extractScheduledPreview(payload string) string {
 		return payload
 	}
 	delete(data, "tokens")
+	// Вложения в payload содержат token MAX; UI показывает только текст и
+	// число чатов, поэтому токены не должны покидать сервер.
+	delete(data, "uploads")
 	cleaned, err := json.Marshal(data)
 	if err != nil {
 		return payload
@@ -935,7 +938,7 @@ func operationContext(r *http.Request) (context.Context, context.CancelFunc) {
 
 func EditMessages(w http.ResponseWriter, r *http.Request) {
 	if messageOperations == nil {
-		editMessagesLegacy(w, r)
+		editMessagesDirect(w, r)
 		return
 	}
 	var body struct {
@@ -1001,7 +1004,7 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSON(w, map[string]any{"success": true, "id": id}, http.StatusAccepted)
 }
 
-func editMessagesLegacy(w http.ResponseWriter, r *http.Request) {
+func editMessagesDirect(w http.ResponseWriter, r *http.Request) {
 	if maxAPI == nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Клиент MAX не настроен"}, http.StatusInternalServerError)
 		return
@@ -1181,7 +1184,7 @@ func editMessagesLegacy(w http.ResponseWriter, r *http.Request) {
 
 func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 	if messageOperations == nil {
-		deleteMessagesLegacy(w, r)
+		deleteMessagesDirect(w, r)
 		return
 	}
 	var body struct {
@@ -1230,7 +1233,7 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSON(w, map[string]any{"success": true, "id": id}, http.StatusAccepted)
 }
 
-func deleteMessagesLegacy(w http.ResponseWriter, r *http.Request) {
+func deleteMessagesDirect(w http.ResponseWriter, r *http.Request) {
 	if maxAPI == nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Клиент MAX не настроен"}, http.StatusInternalServerError)
 		return

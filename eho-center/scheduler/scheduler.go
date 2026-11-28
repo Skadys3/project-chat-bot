@@ -93,7 +93,7 @@ func (s *Scheduler) processDue(ctx context.Context) {
 
 		uploads := payload.Uploads
 		if len(uploads) == 0 {
-			uploads = legacyScheduledUploads(payload)
+			uploads = scheduledUploadsFromFields(payload)
 		}
 		message := queue.Message{
 			Text:        payload.Text,
@@ -114,7 +114,7 @@ func (s *Scheduler) processDue(ctx context.Context) {
 	}
 }
 
-func legacyScheduledUploads(payload scheduledPayload) []database.NewAttachment {
+func scheduledUploadsFromFields(payload scheduledPayload) []database.NewAttachment {
 	uploads := make([]database.NewAttachment, 0, len(payload.Tokens))
 	for i, token := range payload.Tokens {
 		upload := database.NewAttachment{Token: token, Type: "file"}
