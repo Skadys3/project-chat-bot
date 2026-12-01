@@ -30,32 +30,32 @@
 
         <!-- Навигация -->
         <nav class="tabs" id="tabNav" role="tablist" aria-label="Разделы">
-            <button class="tab-btn active" id="tabBtn-send" data-tab="send" role="tab"
-                aria-selected="true" aria-controls="tab-send" title="Перейти к созданию нового сообщения">
+            <button class="tab-btn active" id="tabBtn-send" data-tab="send" role="tab" aria-selected="true"
+                aria-controls="tab-send" title="Перейти к созданию нового сообщения">
                 <svg class="icon" aria-hidden="true">
                     <use href="/static/sprite.svg#icon-send"></use>
                 </svg> Отправка
             </button>
-            <button class="tab-btn" id="tabBtn-messages" data-tab="messages" role="tab"
-                aria-selected="false" aria-controls="tab-messages" title="Посмотреть историю отправленных сообщений">
+            <button class="tab-btn" id="tabBtn-messages" data-tab="messages" role="tab" aria-selected="false"
+                aria-controls="tab-messages" title="Посмотреть историю отправленных сообщений">
                 <svg class="icon" aria-hidden="true">
                     <use href="/static/sprite.svg#icon-history"></use>
                 </svg> История
             </button>
-            <button class="tab-btn" id="tabBtn-editor" data-tab="editor" role="tab"
-                aria-selected="false" aria-controls="tab-editor" title="Добавить новые чаты или изменить данные">
+            <button class="tab-btn" id="tabBtn-editor" data-tab="editor" role="tab" aria-selected="false"
+                aria-controls="tab-editor" title="Добавить новые чаты или изменить данные">
                 <svg class="icon" aria-hidden="true">
                     <use href="/static/sprite.svg#icon-edit"></use>
                 </svg> Редактор
             </button>
-            <button class="tab-btn" id="tabBtn-scheduled" data-tab="scheduled" role="tab"
-                aria-selected="false" aria-controls="tab-scheduled" title="Посмотреть статус отложенных сообщений">
+            <button class="tab-btn" id="tabBtn-scheduled" data-tab="scheduled" role="tab" aria-selected="false"
+                aria-controls="tab-scheduled" title="Посмотреть статус отложенных сообщений">
                 <svg class="icon" aria-hidden="true">
                     <use href="/static/sprite.svg#icon-clock"></use>
                 </svg> Запланированные
             </button>
-            <button class="tab-btn" id="tabBtn-instruction" data-tab="instruction" role="tab"
-                aria-selected="false" aria-controls="tab-instruction" title="Открыть подробную инструкцию">
+            <button class="tab-btn" id="tabBtn-instruction" data-tab="instruction" role="tab" aria-selected="false"
+                aria-controls="tab-instruction" title="Открыть подробную инструкцию">
                 <svg class="icon" aria-hidden="true">
                     <use href="/static/sprite.svg#icon-book"></use>
                 </svg> Инструкция
@@ -93,7 +93,8 @@
 
                 <div class="progress" id="uploadProgress" role="status" aria-live="polite">
                     <span>⏳ Загружено <span id="uploadedCount">0</span> из <span id="totalCount">0</span></span>
-                    <div class="bar" id="uploadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="width:0%"></div>
+                    <div class="bar" id="uploadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+                        aria-valuenow="0" style="width:0%"></div>
                 </div>
 
                 <div class="files-info" id="filesInfo">
@@ -281,7 +282,8 @@
                 <div class="add-chat-form">
                     <input type="text" id="editSearchChatAddress" style="flex:5;" placeholder="Адрес">
                     <input type="text" id="editSearchChatUk" style="flex:5;" placeholder="УК">
-                    <button class="btn btn-icon" id="editSearchChatBtn" title="Поиск" aria-label="Поиск чатов для редактирования">
+                    <button class="btn btn-icon" id="editSearchChatBtn" title="Поиск"
+                        aria-label="Поиск чатов для редактирования">
                         <svg class="icon">
                             <use href="/static/sprite.svg#icon-search"></use>
                         </svg>
@@ -334,7 +336,8 @@
             <section class="card" title="Список отложенных сообщений.">
                 <div class="card-title">
                     Запланированные задачи
-                    <button class="btn btn-icon" id="refreshScheduledBtn" title="Обновить" aria-label="Обновить список" style="margin-left:auto;">
+                    <button class="btn btn-icon" id="refreshScheduledBtn" title="Обновить" aria-label="Обновить список"
+                        style="margin-left:auto;">
                         <svg class="icon">
                             <use href="/static/sprite.svg#icon-refresh"></use>
                         </svg>
@@ -448,8 +451,10 @@
                 </div>
 
                 <div class="settings-tabs" role="tablist" aria-label="Настройки">
-                    <button class="settings-tab active" data-stab="general" role="tab" aria-selected="true">Основные</button>
-                    <button class="settings-tab" data-stab="security" role="tab" aria-selected="false">Безопасность</button>
+                    <button class="settings-tab active" data-stab="general" role="tab"
+                        aria-selected="true">Основные</button>
+                    <button class="settings-tab" data-stab="security" role="tab"
+                        aria-selected="false">Безопасность</button>
                 </div>
 
                 <!-- Вкладка: Основные -->
@@ -548,15 +553,16 @@
         <div class="modal-overlay" id="confirmModal" role="dialog" aria-modal="true"
             aria-labelledby="confirmModalTitle">
             <div class="modal-box" style="max-width: 400px; text-align: center; padding: 30px 24px;">
-                <div class="modal-title" id="confirmModalTitle" style="margin-bottom: 12px; font-size: 20px;">Подтверждение</div>
+                <div class="modal-title" id="confirmModalTitle" style="margin-bottom: 12px; font-size: 20px;">
+                    Подтверждение</div>
                 <div id="confirmMessage"
                     style="color: var(--text-secondary); margin-bottom: 24px; line-height: 1.5; font-size: 15px;">
                     Вы уверены, что хотите это сделать?
                 </div>
                 <div class="flex-row" style="justify-content: center; gap: 12px;">
-                    <button class="btn btn-danger" id="confirmYesBtn" style="flex: 1; justify-content: center;">Да,
-                        удалить</button>
-                    <button class="btn btn-outline" id="confirmNoBtn"
+                    <button class="btn btn-outline" id="confirmYesBtn"
+                        style="flex: 1; justify-content: center;">Да</button>
+                    <button class="btn btn-danger" id="confirmNoBtn"
                         style="flex: 1; justify-content: center;">Отмена</button>
                 </div>
             </div>
@@ -572,8 +578,10 @@
             <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:8px;">
                 <div id="progress-counter" class="progress-counter">0 / 0</div>
                 <div id="progress-actions" style="display:flex; gap:8px;">
-                    <button class="btn btn-outline" id="progress-retry-btn" type="button" style="display:none; padding:4px 10px; font-size:12px;">Повторить ошибки</button>
-                    <button class="btn btn-danger" id="progress-cancel-btn" type="button" style="display:none; padding:4px 10px; font-size:12px;">Отменить</button>
+                    <button class="btn btn-outline" id="progress-retry-btn" type="button"
+                        style="display:none; padding:4px 10px; font-size:12px;">Повторить ошибки</button>
+                    <button class="btn btn-danger" id="progress-cancel-btn" type="button"
+                        style="display:none; padding:4px 10px; font-size:12px;">Отменить</button>
                 </div>
             </div>
         </div>

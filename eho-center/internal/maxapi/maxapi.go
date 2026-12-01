@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -43,7 +44,7 @@ const (
 
 // defaultUploadAllowedHosts — зона MAX, куда разрешено отправлять токен бота
 // при загрузке вложений. Переопределяется через UPLOAD_ALLOWED_HOSTS.
-var defaultUploadAllowedHosts = []string{"max.ru", "*.max.ru"}
+var defaultUploadAllowedHosts = []string{"max.ru", "*.max.ru", "fu.oneme.ru", "iu.oneme.ru", "omub.okcdn.ru"}
 
 // imageTokenPattern находит токен изображения в ответе /uploads.
 var imageTokenPattern = regexp.MustCompile(`\{"token":\s*"([^"]+)"\}`)
@@ -144,12 +145,43 @@ func WithUploadAllowedHosts(hosts ...string) Option {
 	}
 }
 
+// extractHost возвращает host:port из того, что могло быть передано:
+//   - полный URL:   "https://fu.oneme.ru/api/upload.do?sig=..." → "fu.oneme.ru"
+//   - host:port:    "iu.oneme.ru:443"                           → "iu.oneme.ru"
+//   - голый host:   "max.ru"                                    → "max.ru"
+func extractHost(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+
+	// Схема → парсим как URL целиком.
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil {
+			return u.Hostname() // без порта
+		}
+	}
+
+	// Схемы нет, но может быть "host:port".
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		return strings.Trim(h, "[]")
+	}
+
+	// На случай "host/path" без схемы — отрежем всё после первого '/'.
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		s = s[:i]
+	}
+	return strings.Trim(s, "[]")
+}
+
 // uploadHostAllowed проверяет хост по списку точных имён и масок "*.domain".
 // Маска *.max.ru покрывает только поддомены и не совпадает с самим max.ru.
 func uploadHostAllowed(host string, patterns []string) bool {
-	host = strings.ToLower(host)
+	host = strings.ToLower(extractHost(host))
+	slog.Info("Extract host: ", host, "Paterns: ", patterns)
 	for _, pattern := range patterns {
 		pattern = strings.ToLower(strings.TrimSpace(pattern))
+		slog.Info("Patern host: ", pattern)
 		switch {
 		case pattern == "":
 			continue
@@ -380,6 +412,7 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 	fileType := FileTypeFromMime(mimeType)
 	urlEndpoint := fmt.Sprintf("%s/uploads?type=%s", c.baseURL, url.QueryEscape(fileType))
 
+	// ===== Шаг 1: получаем upload URL =====
 	resp, err := c.do(ctx, func() (*http.Request, error) {
 		req, err := http.NewRequest(http.MethodPost, urlEndpoint, nil)
 		if err != nil {
@@ -411,19 +444,71 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 	if target.URL == "" {
 		return "", errors.New("max api: upload url is empty")
 	}
+	slog.Info("URL upload: ", target.URL)
 	if !c.uploadURLAllowed(target.URL) {
 		return "", errors.New("max api: refusing to upload to untrusted host")
 	}
 
+	// ===== Шаг 2: считаем длину multipart-тела =====
+
+	size, err := src.Seek(0, io.SeekEnd)
+	if err != nil {
+		return "", fmt.Errorf("get file size: %w", err)
+	}
+	if _, err := src.Seek(0, io.SeekStart); err != nil {
+		return "", fmt.Errorf("rewind file: %w", err)
+	}
+	// Пишем multipart с ПУСТОЙ частью — получаем «обвязку».
+	// Boundary у multipart.Writer имеет фиксированную длину (60 символов),
+	// поэтому overhead не зависит от содержимого файла и совпадает
+	// с реальным запросом.
+
+	var calcBuf bytes.Buffer
+	mwCalc := multipart.NewWriter(&calcBuf)
+
+	calcHeader := make(textproto.MIMEHeader)
+	calcHeader.Set("Content-Disposition",
+		fmt.Sprintf(`form-data; name="data"; filename="%s"`, escapeQuotes(fileName)))
+	calcHeader.Set("Content-Type", mimeType)
+
+	if _, err := mwCalc.CreatePart(calcHeader); err != nil {
+		return "", fmt.Errorf("calc multipart: %w", err)
+	}
+	if err := mwCalc.Close(); err != nil {
+		return "", fmt.Errorf("calc multipart close: %w", err)
+	}
+
+	overhead := int64(calcBuf.Len())
+	totalLen := overhead + size
+
+	slog.Info("max: upload prepared",
+		"url", target.URL,
+		"file_size", size,
+		"multipart_overhead", overhead,
+		"content_length", totalLen,
+		"file_name", fileName,
+		"mime_type", mimeType,
+		"file_type", fileType)
+
+	// ===== Шаг 3: отправляем файл стримингом с Content-Length =====
 	uploadResp, err := c.do(ctx, func() (*http.Request, error) {
+		// Rewind перед каждой попыткой (на случай retry в c.do).
 		if _, err := src.Seek(0, io.SeekStart); err != nil {
 			return nil, fmt.Errorf("rewind upload source: %w", err)
 		}
+
 		pr, pw := io.Pipe()
 		mw := multipart.NewWriter(pw)
 		contentType := mw.FormDataContentType()
 
 		go func() {
+			// Гарантируем закрытие pipe даже при панике.
+			defer func() {
+				if r := recover(); r != nil {
+					_ = pw.CloseWithError(fmt.Errorf("multipart writer panic: %v", r))
+				}
+			}()
+
 			header := make(textproto.MIMEHeader)
 			header.Set("Content-Disposition",
 				fmt.Sprintf(`form-data; name="data"; filename="%s"`, escapeQuotes(fileName)))
@@ -445,15 +530,31 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 			_ = pw.Close()
 		}()
 
-		req, err := http.NewRequest(http.MethodPost, target.URL, pr)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, target.URL, pr)
 		if err != nil {
 			_ = pr.CloseWithError(err)
 			return nil, err
 		}
+
+		// КЛЮЧЕВОЕ: явный ContentLength, иначе Go уйдёт в chunked.
+		req.ContentLength = totalLen
 		req.Header.Set("Content-Type", contentType)
-		if c.uploadAuthAllowed(target.URL) {
+		req.Header.Set("Accept", "*/*")
+
+		withAuth := c.uploadAuthAllowed(target.URL)
+		if withAuth {
 			req.Header.Set("Authorization", c.token)
 		}
+
+		slog.Info("max: sending upload request",
+			"url", target.URL,
+			"content_type", contentType,
+			"content_length", req.ContentLength,
+			"transfer_encoding", req.TransferEncoding,
+			"accept", req.Header.Get("Accept"),
+			"with_auth", withAuth,
+			"expect_continue", req.Header.Get("Expect"))
+
 		return req, nil
 	})
 	if err != nil {
@@ -461,14 +562,24 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 	}
 	defer uploadResp.Body.Close()
 
+	// ===== Шаг 4: читаем ответ =====
 	uploadBody, err := io.ReadAll(io.LimitReader(uploadResp.Body, maxUploadBody))
 	if err != nil {
 		return "", fmt.Errorf("read upload response: %w", err)
 	}
+
+	slog.Info("max: upload response",
+		"status", uploadResp.StatusCode,
+		"content_type", uploadResp.Header.Get("Content-Type"),
+		"body_len", len(uploadBody),
+		"body", string(truncateBody(uploadBody)))
+
 	if uploadResp.StatusCode != http.StatusOK {
+		slog.Error("MAX upload failed", "status", uploadResp.StatusCode, "body", string(uploadBody))
 		return "", &APIError{StatusCode: uploadResp.StatusCode, Body: truncateBody(uploadBody)}
 	}
 
+	// ===== Шаг 5: извлекаем токен =====
 	if target.Token != "" {
 		return target.Token, nil
 	}

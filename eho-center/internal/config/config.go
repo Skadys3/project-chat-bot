@@ -141,7 +141,7 @@ func load() (Config, error) {
 	if cfg.MaxTextRunes, err = positiveInt("MAX_TEXT_RUNES", "4000"); err != nil {
 		return Config{}, err
 	}
-	if cfg.UploadAllowedHosts, err = hostList("UPLOAD_ALLOWED_HOSTS", "max.ru,*.max.ru"); err != nil {
+	if cfg.UploadAllowedHosts, err = hostList("UPLOAD_ALLOWED_HOSTS", "max.ru,*.max.ru,fu.oneme.ru,iu.oneme.ru,omub.okcdn.ru"); err != nil {
 		return Config{}, err
 	}
 

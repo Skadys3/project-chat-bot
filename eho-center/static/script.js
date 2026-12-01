@@ -6,7 +6,7 @@
    1. DOM-ЭЛЕМЕНТЫ
    ============================================================ */
 function escapeHtml(value) {
-    return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+    return String(value ?? '').replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
 }
 
 const nativeFetch = window.fetch.bind(window);
@@ -664,15 +664,16 @@ async function edit_chat(chatid, street, address, house, uk) {
 const MAX_FILE_SIZE = { image: 50 * 1024 * 1024, video: 250 * 1024 * 1024, file: 4 * 1024 * 1024 * 1024, audio: 256 * 1024 * 1024, xlsx: 250 * 1024 * 1024 };
 
 function uploadFileWithProgress(file, fileName, onProgress) {
-    return new Promise((resolve, reject) => {
+    return csrfTokenPromise.then((token) => new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/upload_file');
+        xhr.setRequestHeader('X-CSRF-Token', token);
         xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total); };
         xhr.upload.onload = () => onProgress && onProgress(file.size, file.size);
-        xhr.onload = () => { try { resolve(JSON.parse(xhr.responseText)); } catch (err) { reject(new Error('Некорректный JSON: ' + err.message)); } };
+        xhr.onload = () => { try { console.log(xhr.responseText); resolve(JSON.parse(xhr.responseText)); } catch (err) { reject(new Error('Некорректный JSON: ' + err.message)); } };
         xhr.onerror = () => reject(new Error('Ошибка сети'));
         const formData = new FormData(); formData.append('file', file, fileName); xhr.send(formData);
-    });
+    }));
 }
 
 async function uploadFile() {
@@ -722,7 +723,7 @@ async function uploadFile() {
                     newFiles.push({ type: get_filetype_from_mimetype(file.type), name: trans_name, size: file.size, preview: preview, file: file, hash: result.hash || '' });
                 } else { showStatus(`❌ ${result.file}`, 'error'); }
                 perFileLoaded[i] = file.size; updateBar();
-            } catch (err) { perFileLoaded[i] = file.size; updateBar(); }
+            } catch (err) { perFileLoaded[i] = file.size; updateBar(); console.log(err); }
             i++;
         }
     }
@@ -870,14 +871,16 @@ async function editMessage(message, names, sizes, type, unic_id, file_unic_id, h
 /* ============================================================
    10. ПРЕДПРОСМОТР
    ============================================================ */
-marked.use({ extensions: [{
-    name: 'underline', level: 'inline', start(src) { return src.indexOf('++'); },
-    tokenizer(src) {
-        const match = /^\+\+(.+?)\+\+/.exec(src);
-        if (match) return { type: 'underline', raw: match[0], text: match[1] };
-    },
-    renderer(token) { return `<u>${token.text}</u>`; }
-}] });
+marked.use({
+    extensions: [{
+        name: 'underline', level: 'inline', start(src) { return src.indexOf('++'); },
+        tokenizer(src) {
+            const match = /^\+\+(.+?)\+\+/.exec(src);
+            if (match) return { type: 'underline', raw: match[0], text: match[1] };
+        },
+        renderer(token) { return `<u>${token.text}</u>`; }
+    }]
+});
 
 function renderMessageText(text) {
     if (markdownToggle && markdownToggle.checked) {
@@ -1022,29 +1025,29 @@ function updateProgress(ev) {
 }
 
 if (!mustChangePassword) {
-const globalEvents = new EventSource('/api/events');
+    const globalEvents = new EventSource('/api/events');
 
-globalEvents.onmessage = (e) => {
-    const ev = JSON.parse(e.data);
+    globalEvents.onmessage = (e) => {
+        const ev = JSON.parse(e.data);
 
-    if (ev.type === 'progress') {
-        showProgress();
-        updateProgress(ev);
-    } else if (ev.type === 'done') {
-        updateProgress(ev);
-        hideProgress();
-        if (ev.task === 'send' || ev.task === 'schedule') loadMessages();
-        if (ev.task === 'schedule') loadScheduledList();
-    } else if (ev.type === 'error') {
-        updateProgress(ev);
-        hideProgress(Number(ev.failed) > 0 ? 30000 : 2000);
-        if (ev.task === 'schedule') loadScheduledList();
-    }
-};
+        if (ev.type === 'progress') {
+            showProgress();
+            updateProgress(ev);
+        } else if (ev.type === 'done') {
+            updateProgress(ev);
+            hideProgress();
+            if (ev.task === 'send' || ev.task === 'schedule') loadMessages();
+            if (ev.task === 'schedule') loadScheduledList();
+        } else if (ev.type === 'error') {
+            updateProgress(ev);
+            hideProgress(Number(ev.failed) > 0 ? 30000 : 2000);
+            if (ev.task === 'schedule') loadScheduledList();
+        }
+    };
 
-globalEvents.onerror = () => {
-    console.warn('SSE отвалился, браузер попробует переподключиться автоматически...');
-};
+    globalEvents.onerror = () => {
+        console.warn('SSE отвалился, браузер попробует переподключиться автоматически...');
+    };
 
 }
 
@@ -1197,7 +1200,7 @@ function renderScheduledList(items) {
             <div style="flex:1; cursor: default;">
                 <div style="font-weight:600; font-size:13px;">${escapeHtml(formatScheduledAt(item.scheduled_at))}</div>
                 <div style="font-size:12px; color:var(--text-secondary);">${escapeHtml(preview)}</div>
-                <div class="schedule-status ${['pending','sending','sent','error'].includes(item.status) ? item.status : 'error'}">
+                <div class="schedule-status ${['pending', 'sending', 'sent', 'error'].includes(item.status) ? item.status : 'error'}">
                     ${statusMap[item.status] || escapeHtml(item.status)} • чатов: ${count}
                 </div>
             </div>
