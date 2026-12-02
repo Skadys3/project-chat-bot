@@ -101,9 +101,9 @@ jobs:
           check database_module 47
 
           total="$(go tool cover -func=coverage.out | awk '/^total:/ {gsub(/%/,"",$3); print $3}')"
-          echo "Итог по модулю: **${total}%** (минимум 52%)" >> "$GITHUB_STEP_SUMMARY"
-          if awk "BEGIN { exit !(${total} < 52) }"; then
-            echo "::error::Покрытие ${total}% ниже порога 52%"
+          echo "Итог по модулю: **${total}%** (минимум 53%)" >> "$GITHUB_STEP_SUMMARY"
+          if awk "BEGIN { exit !(${total} < 53) }"; then
+            echo "::error::Покрытие ${total}% ниже порога 53%"
             exit 1
           fi
 
