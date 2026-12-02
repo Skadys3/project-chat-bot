@@ -81,7 +81,7 @@ func TestProcessDueEnqueuesScheduledMessage(t *testing.T) {
 
 func TestProcessDuePreservesFieldBasedAttachmentPayload(t *testing.T) {
 	initSchedulerDB(t)
-	payload := `{"text":"hello","chatid":["chat-1"],"names":["doc.pdf"],"sizes":[12],"types":["file"],"tokens":["legacy-token"]}`
+	payload := `{"text":"hello","chatid":["chat-1"],"names":["doc.pdf"],"sizes":[12],"types":["file"],"tokens":["old-token"]}`
 	due := time.Now().Add(-time.Minute).UTC().Format(time.RFC3339)
 	id, err := database.AddScheduledMessage(42, due, payload)
 	require.NoError(t, err)
@@ -95,7 +95,7 @@ func TestProcessDuePreservesFieldBasedAttachmentPayload(t *testing.T) {
 	var message queue.Message
 	require.NoError(t, json.Unmarshal([]byte(raw), &message))
 	require.Len(t, message.Attachments, 1)
-	assert.Equal(t, "legacy-token", message.Attachments[0].Token)
+	assert.Equal(t, "old-token", message.Attachments[0].Token)
 	assert.Equal(t, []string{"doc.pdf"}, message.Names)
 }
 

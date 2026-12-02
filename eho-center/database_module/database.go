@@ -546,7 +546,6 @@ func GetChatsPage(id, address, street, house, uk string, limit, offset int) ([]C
 	return chats, total, nil
 }
 
-// GetChats оставлен для вызовов, которым нужен полный список.
 func AddChat(id, address, street, house, uk string) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {
@@ -838,7 +837,6 @@ func loadAttachments(d *DB, messages []UnicMessage) error {
 	return rows.Err()
 }
 
-// GetMessagesDB оставлен для вызовов, которым нужна вся история.
 func UpdateUnicMessage(text string, attachments int, unicID int64) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {

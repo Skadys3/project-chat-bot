@@ -162,7 +162,7 @@ func TestMigrationsAreIdempotent(t *testing.T) {
 	assert.Equal(t, first, second)
 }
 
-func createLegacyDB(t *testing.T, path string) {
+func createOldSchemaDB(t *testing.T, path string) {
 	t.Helper()
 	raw, err := sql.Open("sqlite3", testDSN(path))
 	require.NoError(t, err)
@@ -217,10 +217,10 @@ func createLegacyDB(t *testing.T, path string) {
 		`INSERT INTO chats(id, address, street, house, uk)
 			VALUES('-12345678901234', 'Address', 'Street', '1', 'UK')`,
 		`INSERT INTO temp_storage(name, size, token, type)
-			VALUES('legacy.pdf', 11, 'legacy-token', 'file')`,
+			VALUES('old.pdf', 11, 'old-token', 'file')`,
 		`INSERT INTO scheduled_messages(scheduled_at, payload, status, created_at)
 			VALUES('2026-01-02 03:04:05', '{}', 'pending', '2026-01-01T00:00:00Z')`,
-		`INSERT INTO users(username, password_hash) VALUES('legacy', 'hash')`,
+		`INSERT INTO users(username, password_hash) VALUES('olduser', 'hash')`,
 		`INSERT INTO sessions(token, user_id, expires_at) VALUES('old-session-token', 1, '2026-01-01T00:00:00Z')`,
 	}
 	for _, statement := range statements {
@@ -230,16 +230,16 @@ func createLegacyDB(t *testing.T, path string) {
 }
 
 func TestMigrationsUpgradeLegacySchema(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "legacy.db")
-	createLegacyDB(t, path)
-	legacyDB, err := sql.Open("sqlite3", testDSN(path))
+	path := filepath.Join(t.TempDir(), "old.db")
+	createOldSchemaDB(t, path)
+	oldDB, err := sql.Open("sqlite3", testDSN(path))
 	require.NoError(t, err)
-	_, err = legacyDB.Exec(
+	_, err = oldDB.Exec(
 		`INSERT INTO attachments(name, size, token, type, unic_id, date) VALUES(?, ?, ?, ?, ?, ?)`,
-		"legacy.pdf", 4, "legacy-token", "file", 1, time.Now().UTC().Format("2006-01-02"),
+		"old.pdf", 4, "old-token", "file", 1, time.Now().UTC().Format("2006-01-02"),
 	)
 	require.NoError(t, err)
-	require.NoError(t, legacyDB.Close())
+	require.NoError(t, oldDB.Close())
 
 	require.NoError(t, Init(Config{Path: path, Password: testDBPassword}))
 	t.Cleanup(func() {
@@ -254,8 +254,8 @@ func TestMigrationsUpgradeLegacySchema(t *testing.T) {
 	var attachmentName, attachmentToken string
 	require.NoError(t, db.QueryRow(`SELECT id, name, token FROM attachments`).Scan(&attachmentID, &attachmentName, &attachmentToken))
 	assert.NotZero(t, attachmentID)
-	assert.Equal(t, "legacy.pdf", attachmentName)
-	assert.Equal(t, "legacy-token", attachmentToken)
+	assert.Equal(t, "old.pdf", attachmentName)
+	assert.Equal(t, "old-token", attachmentToken)
 	var oldSessions int
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = 'old-session-token'`).Scan(&oldSessions))
 	assert.Zero(t, oldSessions, "migration 0008 must invalidate old raw session tokens")
@@ -290,23 +290,23 @@ func TestMigrationsUpgradeLegacySchema(t *testing.T) {
 	assert.NotEmpty(t, createdAt, "0004 должна заполнить created_at")
 	assert.Empty(t, hash)
 
-	var legacyUsers int
-	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM users WHERE username = 'legacy'`).Scan(&legacyUsers))
-	assert.Equal(t, 1, legacyUsers)
+	var oldUsers int
+	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM users WHERE username = 'olduser'`).Scan(&oldUsers))
+	assert.Equal(t, 1, oldUsers)
 }
 
 // TestMigration0006DedupesHistory проверяет, что миграция 0006 убирает
 // существующие дубликаты mid и не даёт записать их снова, при этом
-// legacy-запросы к all_messages продолжают работать.
+// Старые запросы к all_messages продолжают работать.
 func TestMigration0006DedupesHistory(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "duplicates.db")
-	createLegacyDB(t, path)
+	createOldSchemaDB(t, path)
 
 	raw, err := sql.Open("sqlite3", testDSN(path))
 	require.NoError(t, err)
 	raw.SetMaxOpenConns(1)
 	for _, statement := range []string{
-		`INSERT INTO unic_messages(unic_id, text, attachments, date) VALUES(7, 'legacy', 0, '2026-01-01')`,
+		`INSERT INTO unic_messages(unic_id, text, attachments, date) VALUES(7, 'olduser', 0, '2026-01-01')`,
 		`INSERT INTO all_messages(unic_id, self_id) VALUES(7, 'mid-a')`,
 		`INSERT INTO all_messages(unic_id, self_id) VALUES(7, 'mid-a')`,
 		`INSERT INTO all_messages(unic_id, self_id) VALUES(7, 'mid-b')`,
@@ -333,7 +333,7 @@ func TestMigration0006DedupesHistory(t *testing.T) {
 	require.NoError(t, err)
 	assert.ElementsMatch(t, []string{"mid-a", "mid-b", "mid-c"}, mids)
 
-	// Legacy-путь AddNewMessagesInf продолжает работать и тоже идемпотентен.
+	// Старый путь AddNewMessagesInf продолжает работать и тоже идемпотентен.
 	unicID, err := AddNewMessagesInf([]string{"mid-x", "mid-x"}, "text", nil, nil, nil, nil, 0)
 	require.NoError(t, err)
 	mids, err = GetMidFromAllMessages(unicID)
