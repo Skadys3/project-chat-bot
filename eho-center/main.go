@@ -188,6 +188,11 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Отдельный контекст только для SSE: при остановке он закрывает
+	// долгоживущие потоки, не прерывая обычные запросы, которые должен
+	// дождаться server.Shutdown.
+	sseCtx, cancelSSE := context.WithCancel(context.Background())
+	defer cancelSSE()
 
 	// Историю чистим не только на старте: долгоживущий процесс иначе
 	// копил бы сообщения сверх retention до следующего перезапуска.
@@ -217,7 +222,7 @@ func main() {
 	http.HandleFunc("/api/send-message", methods(http.MethodPost, auth.RequireAuth(handlers.SendMessages)))
 	http.HandleFunc("/api/edit-message", methods(http.MethodPost, auth.RequireAuth(handlers.EditMessages)))
 	http.HandleFunc("/api/delete-message", methods(http.MethodPost, auth.RequireAuth(handlers.DeleteMessages)))
-	http.HandleFunc("/api/events", methods(http.MethodGet, auth.RequireAuth(handlers.EventsStream)))
+	http.HandleFunc("/api/events", methods(http.MethodGet, auth.RequireAuth(sseShutdownHandler(sseCtx, handlers.EventsStream))))
 	http.HandleFunc("/db/add_chat", methods(http.MethodPost, auth.RequireAuth(handlers.AddChatToDb)))
 	http.HandleFunc("/db/get_search", methods(http.MethodGet, auth.RequireAuth(handlers.GetSearch)))
 	http.HandleFunc("/db/get_messages", methods(http.MethodGet, auth.RequireAuth(handlers.GetMessages)))
@@ -233,7 +238,7 @@ func main() {
 	http.HandleFunc("/api/message-operation/retry", methods(http.MethodPost, auth.RequireAuth(handlers.RetryMessageOperation)))
 	http.HandleFunc("/api/message-operation/cancel", methods(http.MethodPost, auth.RequireAuth(handlers.CancelMessageOperation)))
 
-	server := newHTTPServer(ctx, cfg.ListenAddr, security.Middleware(http.DefaultServeMux))
+	server := newHTTPServer(cfg.ListenAddr, security.Middleware(http.DefaultServeMux))
 
 	go func() {
 		slog.Info("HTTP server started", "listen_addr", cfg.ListenAddr)
@@ -252,6 +257,7 @@ func main() {
 	slog.Info("shutdown signal received")
 
 	ready.Store(false)
+	cancelSSE()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
@@ -296,7 +302,19 @@ func methods(method string, next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-func newHTTPServer(ctx context.Context, addr string, handler http.Handler) *http.Server {
+// sseShutdownHandler завершает SSE-поток при остановке сервера, не отменяя
+// контекст обычных запросов: их должен дождаться server.Shutdown.
+func sseShutdownHandler(shutdown context.Context, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
+		stop := context.AfterFunc(shutdown, cancel)
+		defer stop()
+		next(w, r.WithContext(ctx))
+	}
+}
+
+func newHTTPServer(addr string, handler http.Handler) *http.Server {
 	return &http.Server{
 		Addr:              addr,
 		Handler:           handler,
@@ -305,9 +323,6 @@ func newHTTPServer(ctx context.Context, addr string, handler http.Handler) *http
 		// SSE-поток живёт долго; EventSource переподключается после таймаута.
 		WriteTimeout: 30 * time.Minute,
 		IdleTimeout:  120 * time.Second,
-		// Отмена ctx (SIGTERM) закрывает контексты всех запросов, поэтому
-		// открытые SSE-потоки завершаются, а не ждут WriteTimeout.
-		BaseContext: func(net.Listener) context.Context { return ctx },
 	}
 }
 

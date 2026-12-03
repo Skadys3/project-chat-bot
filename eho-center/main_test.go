@@ -364,36 +364,93 @@ func TestBrowserURLUsesLoopbackForWildcardListenAddress(t *testing.T) {
 	}
 }
 
-func TestShutdownCancelsOpenSSE(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	requestDone := make(chan struct{})
-	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+func TestShutdownCancelsSSEAndWaitsForRegularRequest(t *testing.T) {
+	sseCtx, cancelSSE := context.WithCancel(context.Background())
+	defer cancelSSE()
+
+	sseDone := make(chan struct{})
+	regularStarted := make(chan struct{})
+	regularRelease := make(chan struct{})
+	released := false
+	defer func() {
+		if !released {
+			close(regularRelease)
+		}
+	}()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/events", sseShutdownHandler(sseCtx, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
 		<-r.Context().Done()
-		close(requestDone)
+		close(sseDone)
+	}))
+	mux.HandleFunc("/slow", func(w http.ResponseWriter, r *http.Request) {
+		close(regularStarted)
+		<-regularRelease
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
 	})
-	server := newHTTPServer(ctx, "127.0.0.1:0", handler)
+
+	server := newHTTPServer("127.0.0.1:0", mux)
 	listener, err := net.Listen("tcp", server.Addr)
 	require.NoError(t, err)
 	serveDone := make(chan error, 1)
 	go func() { serveDone <- server.Serve(listener) }()
 
-	response, err := http.Get("http://" + listener.Addr().String() + "/events")
+	sseResponse, err := http.Get("http://" + listener.Addr().String() + "/events")
 	require.NoError(t, err)
-	defer response.Body.Close()
+	defer sseResponse.Body.Close()
 
-	cancel()
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), time.Second)
-	defer shutdownCancel()
-	require.NoError(t, server.Shutdown(shutdownCtx))
+	type regularResult struct {
+		status int
+		err    error
+	}
+	regularResultCh := make(chan regularResult, 1)
+	go func() {
+		response, err := http.Get("http://" + listener.Addr().String() + "/slow")
+		if err != nil {
+			regularResultCh <- regularResult{err: err}
+			return
+		}
+		defer response.Body.Close()
+		regularResultCh <- regularResult{status: response.StatusCode}
+	}()
+
 	select {
-	case <-requestDone:
+	case <-regularStarted:
+	case <-time.After(time.Second):
+		t.Fatal("обычный запрос не начался")
+	}
+
+	cancelSSE()
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	shutdownDone := make(chan error, 1)
+	go func() { shutdownDone <- server.Shutdown(shutdownCtx) }()
+
+	select {
+	case <-sseDone:
 	case <-time.After(time.Second):
 		t.Fatal("открытый SSE-запрос не завершился при остановке сервера")
 	}
+	select {
+	case err := <-shutdownDone:
+		t.Fatalf("Shutdown завершился до ответа обычному запросу: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(regularRelease)
+	released = true
+	select {
+	case result := <-regularResultCh:
+		require.NoError(t, result.err)
+		assert.Equal(t, http.StatusOK, result.status, "обычный запрос должен получить ответ")
+	case <-time.After(2 * time.Second):
+		t.Fatal("обычный запрос не получил ответ")
+	}
+	require.NoError(t, <-shutdownDone)
 	assert.ErrorIs(t, <-serveDone, http.ErrServerClosed)
 }
 
