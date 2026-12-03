@@ -1,0 +1,122 @@
+//go:build cgo
+
+package queue
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	database "eho-center/database_module"
+	"eho-center/internal/maxapi"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func setupOperationTest(t *testing.T, handler http.HandlerFunc) (*OperationManager, *maxapi.Client) {
+	t.Helper()
+
+	path := filepath.Join(t.TempDir(), "operations-test.db")
+	require.NoError(t, database.Init(database.Config{Path: path, Password: "test-db-password"}))
+
+	server := httptest.NewServer(handler)
+	client := maxapi.NewWithOptions(
+		"test-token",
+		maxapi.WithBaseURL(server.URL),
+		maxapi.WithRetryDelay(time.Millisecond),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	manager := NewOperationManager(ctx, client, 2)
+
+	t.Cleanup(func() {
+		cancel()
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutdownCancel()
+		_ = manager.Shutdown(shutdownCtx)
+		server.Close()
+		if db := database.GetDB(); db != nil {
+			_ = db.Close()
+		}
+	})
+	return manager, client
+}
+
+func TestOperationProcessesManyTargetsWithoutTimeout(t *testing.T) {
+	previousDelay := operationDelay
+	operationDelay = 0
+	t.Cleanup(func() { operationDelay = previousDelay })
+
+	manager, _ := setupOperationTest(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mids := make([]string, 350)
+	for i := range mids {
+		mids[i] = fmt.Sprintf("mid-%03d", i)
+	}
+	unicID, err := database.AddNewMessagesInf(mids, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	id, err := manager.Create(1, "delete", unicID, map[string]any{}, mids)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		op, _, e := database.GetMessageOperation(id, 1)
+		return e == nil && op.Status == "completed"
+	}, 30*time.Second, 20*time.Millisecond, "операция не должна прерываться общим таймаутом")
+}
+
+func TestOperationInterruptedByShutdownResumesOnStart(t *testing.T) {
+	previousDelay := operationDelay
+	operationDelay = time.Minute
+	t.Cleanup(func() { operationDelay = previousDelay })
+
+	manager, client := setupOperationTest(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	mids := []string{"mid-a", "mid-b"}
+	unicID, err := database.AddNewMessagesInf(mids, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	id, err := manager.Create(1, "delete", unicID, map[string]any{}, mids)
+	require.NoError(t, err)
+
+	// Ждём, пока первая цель отправлена, а воркер стоит на паузе перед второй.
+	require.Eventually(t, func() bool {
+		_, targets, e := database.GetMessageOperation(id, 1)
+		if e != nil || len(targets) != 2 {
+			return false
+		}
+		return targets[0].Status == "sent" && targets[1].Status == "pending"
+	}, 5*time.Second, 10*time.Millisecond)
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutdownCancel()
+	require.NoError(t, manager.Shutdown(shutdownCtx))
+
+	op, _, err := database.GetMessageOperation(id, 1)
+	require.NoError(t, err)
+	assert.Equal(t, "running", op.Status, "прерванная операция должна остаться running до восстановления")
+
+	operationDelay = 0
+	resumeCtx, resumeCancel := context.WithCancel(context.Background())
+	resumed := NewOperationManager(resumeCtx, client, 2)
+	t.Cleanup(func() {
+		resumeCancel()
+		stopCtx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		_ = resumed.Shutdown(stopCtx)
+	})
+	resumed.Start()
+
+	require.Eventually(t, func() bool {
+		op, _, e := database.GetMessageOperation(id, 1)
+		return e == nil && op.Status == "completed"
+	}, 5*time.Second, 20*time.Millisecond, "операция должна восстановиться после старта")
+}

@@ -20,6 +20,10 @@ type EditPayload struct {
 	Uploads []database.NewAttachment `json:"uploads"`
 }
 
+// operationDelay — пауза между запросами к MAX API при обработке истории.
+// Переменная пакета, чтобы тесты могли её обнулить.
+var operationDelay = 700 * time.Millisecond
+
 type OperationManager struct {
 	client    *maxapi.Client
 	ctx       context.Context
@@ -180,8 +184,7 @@ func (m *OperationManager) run(parent context.Context, id int64) {
 		slog.Error("failed to load message operation", "id", id, "error", err)
 		return
 	}
-	ctx, cancel := context.WithTimeout(parent, 30*time.Minute)
-	defer cancel()
+	ctx := parent
 	targets, err := database.GetPendingMessageOperationTargets(id)
 	if err != nil {
 		slog.Error("failed to load operation targets", "id", id, "error", err)
@@ -256,7 +259,7 @@ func (m *OperationManager) run(parent context.Context, id int64) {
 			}
 		}
 		progress.Default.Publish(op.UserID, progress.Event{Type: "progress", Task: op.Kind, ID: id, Current: done, Total: op.Total, Failed: failed, Status: "running", Message: fmt.Sprintf("Обработано %d из %d", done, op.Total)})
-		timer := time.NewTimer(700 * time.Millisecond)
+		timer := time.NewTimer(operationDelay)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
