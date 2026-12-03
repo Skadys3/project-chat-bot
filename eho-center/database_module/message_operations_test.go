@@ -32,6 +32,26 @@ func TestMessageOperationRestartRecoveryResetsSendingTargets(t *testing.T) {
 	assert.Equal(t, "pending", targets[0].Status)
 }
 
+func TestMessageOperationWithZeroTargets(t *testing.T) {
+	initTestDB(t)
+	unicID, err := AddNewMessagesInf([]string{"zero-mid"}, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	cancelID, err := CreateMessageOperation(10, "delete", unicID, "{}", nil)
+	require.NoError(t, err)
+	require.NoError(t, CancelMessageOperation(cancelID, 10))
+	op, _, err := GetMessageOperationInternal(cancelID)
+	require.NoError(t, err)
+	assert.Equal(t, "cancelled", op.Status)
+
+	finishID, err := CreateMessageOperation(10, "delete", unicID, "{}", nil)
+	require.NoError(t, err)
+	require.NoError(t, FinalizeMessageOperation(finishID, "completed", "", nil, nil))
+	op, _, err = GetMessageOperationInternal(finishID)
+	require.NoError(t, err)
+	assert.Equal(t, "completed", op.Status)
+}
+
 func TestCountMessageOperationTargets(t *testing.T) {
 	initTestDB(t)
 	unicID, err := AddNewMessagesInf([]string{"count-a", "count-b", "count-c"}, "text", nil, nil, nil, nil, 0)

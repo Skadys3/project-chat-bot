@@ -1505,7 +1505,7 @@ func CancelMessageOperation(id, userID int64) error {
 	}
 	if kind == "delete" {
 		var sent, total int
-		if err = tx.QueryRow(`SELECT SUM(status='sent'),COUNT(*) FROM message_op_targets WHERE op_id=?`, id).Scan(&sent, &total); err != nil {
+		if err = tx.QueryRow(`SELECT COALESCE(SUM(status='sent'),0),COUNT(*) FROM message_op_targets WHERE op_id=?`, id).Scan(&sent, &total); err != nil {
 			return err
 		}
 		if sent == total && total > 0 {
@@ -1583,7 +1583,7 @@ func FinalizeMessageOperation(id int64, status string, text string, keepIDs []in
 		return err
 	}
 	var sent, total int
-	if err = tx.QueryRow(`SELECT SUM(status='sent'),COUNT(*) FROM message_op_targets WHERE op_id=?`, id).Scan(&sent, &total); err != nil {
+	if err = tx.QueryRow(`SELECT COALESCE(SUM(status='sent'),0),COUNT(*) FROM message_op_targets WHERE op_id=?`, id).Scan(&sent, &total); err != nil {
 		return err
 	}
 	if kind == "edit" && status == "completed" {
