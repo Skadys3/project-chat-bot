@@ -224,7 +224,10 @@ func (m *OperationManager) run(parent context.Context, id int64) {
 		if ctx.Err() != nil {
 			return
 		}
-		_ = database.UpdateMessageOperationTarget(t.ID, "sending", "", t.Attempts+1)
+		if err := database.UpdateMessageOperationTarget(t.ID, "sending", "", t.Attempts+1); err != nil {
+			slog.Error("failed to mark operation target as sending", "target_id", t.ID, "error", err)
+			continue
+		}
 		var sendErr error
 		if op.Kind == "edit" {
 			sendErr = m.client.EditMessage(ctx, t.Mid, data)
@@ -268,7 +271,7 @@ func (m *OperationManager) run(parent context.Context, id int64) {
 	}
 	sent := done - failed
 	status := "completed"
-	if failed > 0 {
+	if failed > 0 || done < total {
 		status = "partial"
 		if sent == 0 {
 			status = "failed"
@@ -285,8 +288,9 @@ func (m *OperationManager) run(parent context.Context, id int64) {
 	}
 	msg := "Операция завершена"
 	eventType := "done"
-	if failed > 0 {
-		msg = fmt.Sprintf("Не обработано сообщений: %d", failed)
+	notProcessed := total - done + failed
+	if notProcessed > 0 {
+		msg = fmt.Sprintf("Не обработано сообщений: %d", notProcessed)
 		eventType = "error"
 	}
 	progress.Default.Publish(op.UserID, progress.Event{Type: eventType, Task: op.Kind, ID: id, Current: total, Total: total, Failed: failed, Status: status, Message: msg})

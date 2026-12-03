@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -131,6 +132,72 @@ collecting:
 	assert.Equal(t, 3, last.Current)
 	assert.Equal(t, 3, last.Total)
 	assert.Equal(t, "completed", last.Status)
+}
+
+func TestOperationSkipsTargetWhenSendingMarkFails(t *testing.T) {
+	previousDelay := operationDelay
+	operationDelay = 0
+	t.Cleanup(func() { operationDelay = previousDelay })
+
+	var mu sync.Mutex
+	var requested []string
+	manager, _ := setupOperationTest(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requested = append(requested, r.URL.Query().Get("message_id"))
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	})
+
+	db := database.GetDB()
+	_, err := db.Exec(`CREATE TABLE fail_marker(id INTEGER)`)
+	require.NoError(t, err)
+	_, err = db.Exec(`INSERT INTO fail_marker(id) VALUES(1)`)
+	require.NoError(t, err)
+	_, err = db.Exec(`CREATE TRIGGER fail_sending BEFORE UPDATE OF status ON message_op_targets
+		WHEN NEW.status = 'sending' AND (SELECT COUNT(*) FROM fail_marker) > 0
+		BEGIN
+			DELETE FROM fail_marker;
+			SELECT RAISE(FAIL, 'injected sending failure');
+		END`)
+	require.NoError(t, err)
+
+	mids := []string{"mid-skip", "mid-send"}
+	unicID, err := database.AddNewMessagesInf(mids, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	id, err := manager.Create(1, "delete", unicID, map[string]any{}, mids)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		op, _, e := database.GetMessageOperationInternal(id)
+		return e == nil && op.Status == "partial"
+	}, 5*time.Second, 20*time.Millisecond)
+
+	mu.Lock()
+	got := append([]string(nil), requested...)
+	mu.Unlock()
+	assert.Equal(t, []string{"mid-send"}, got,
+		"запрос не должен уходить для цели, которую не удалось пометить sending")
+
+	_, targets, err := database.GetMessageOperationInternal(id)
+	require.NoError(t, err)
+	require.Len(t, targets, 2)
+	assert.Equal(t, "pending", targets[0].Status, "пропущенная цель ждёт следующей попытки")
+	assert.Equal(t, "sent", targets[1].Status)
+
+	retried, err := manager.Retry(id, 1)
+	require.NoError(t, err)
+	assert.Equal(t, 1, retried)
+
+	require.Eventually(t, func() bool {
+		op, _, e := database.GetMessageOperationInternal(id)
+		return e == nil && op.Status == "completed"
+	}, 5*time.Second, 20*time.Millisecond)
+
+	mu.Lock()
+	got = append([]string(nil), requested...)
+	mu.Unlock()
+	assert.Equal(t, []string{"mid-send", "mid-skip"}, got)
 }
 
 func TestOperationDoesNotBlockBroadcast(t *testing.T) {

@@ -1566,7 +1566,7 @@ func RetryMessageOperation(id, userID int64) (int, error) {
 	if status != "partial" && status != "failed" {
 		return 0, fmt.Errorf("operation cannot be retried")
 	}
-	res, err := tx.Exec(`UPDATE message_op_targets SET status='pending',error='',updated_at=? WHERE op_id=? AND status='error'`, time.Now().UTC().Format(time.RFC3339Nano), id)
+	res, err := tx.Exec(`UPDATE message_op_targets SET status='pending',error='',updated_at=? WHERE op_id=? AND status IN ('error','pending')`, time.Now().UTC().Format(time.RFC3339Nano), id)
 	if err != nil {
 		return 0, err
 	}
