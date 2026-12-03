@@ -806,6 +806,91 @@ func mustJSON(t *testing.T, value any) []byte {
 	return data
 }
 
+func TestEditMessagesRejectsEmptyTextWithoutAttachments(t *testing.T) {
+	initHandlersDB(t)
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	configureTestMessageOperations(t)
+
+	unicID, err := database.AddNewMessagesInf([]string{"mid-empty"}, "old", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	body := mustJSON(t, map[string]any{"unic_id": unicID, "text": "   "})
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-message", body))
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+	payload := decodeBody(t, rr)
+	assert.Equal(t, false, payload["success"])
+	assert.Contains(t, payload["error"], "Введите текст")
+
+	var count int
+	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM message_ops`).Scan(&count))
+	assert.Zero(t, count, "некорректный запрос не должен попадать в очередь")
+}
+
+func TestEditMessagesRejectsTooLongText(t *testing.T) {
+	initHandlersDB(t)
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	configureTestMessageOperations(t)
+
+	unicID, err := database.AddNewMessagesInf([]string{"mid-long"}, "old", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	body := mustJSON(t, map[string]any{
+		"unic_id": unicID,
+		"text":    strings.Repeat("я", maxMessageTextRunes+1),
+	})
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-message", body))
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+	payload := decodeBody(t, rr)
+	assert.Equal(t, false, payload["success"])
+	assert.Contains(t, payload["error"], "4000")
+
+	var count int
+	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM message_ops`).Scan(&count))
+	assert.Zero(t, count, "слишком длинный текст не должен попадать в очередь")
+}
+
+func TestEditMessagesAllowsEmptyTextWithAttachment(t *testing.T) {
+	initHandlersDB(t)
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	configureTestMessageOperations(t)
+
+	require.NoError(t, database.AddTempStorage("old.pdf", 5, "old-token", "file", "old-hash"))
+	unicID, err := database.AddNewMessagesInf(
+		[]string{"mid-attach"}, "old", []string{"old.pdf"}, []int64{5}, []string{"old-token"}, []string{"file"}, 1,
+	)
+	require.NoError(t, err)
+	messages, _, err := database.GetMessagesPage(1, 0, "", "")
+	require.NoError(t, err)
+	require.Len(t, messages[0].Attachments, 1)
+	keepID := messages[0].Attachments[0].ID
+	require.NoError(t, database.AddTempStorage("new.png", 6, "new-token", "image", "new-hash"))
+
+	body := mustJSON(t, map[string]any{
+		"unic_id": unicID, "text": "",
+		"keep_attachment_ids": []int64{keepID}, "hashes": []string{"new-hash"},
+	})
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-message", body))
+	require.Equal(t, http.StatusAccepted, rr.Code, "вложения без текста должны приниматься")
+
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	waitForOperationStatus(t, id, "completed")
+
+	messages, _, err = database.GetMessagesPage(1, 0, "", "")
+	require.NoError(t, err)
+	require.Len(t, messages[0].Attachments, 2)
+	assert.Equal(t, "old-token", messages[0].Attachments[0].Token)
+	assert.Equal(t, "new-token", messages[0].Attachments[1].Token)
+}
+
 func TestEditMessagesRejectsUnknownHash(t *testing.T) {
 	initHandlersDB(t)
 	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {

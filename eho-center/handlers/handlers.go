@@ -931,6 +931,14 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Не указан unic_id"}, http.StatusBadRequest)
 		return
 	}
+	if utf8.RuneCountInString(body.Text) > maxMessageTextRunes {
+		util.WriteJSON(w, map[string]any{"success": false, "error": fmt.Sprintf("Текст длиннее %d символов", maxMessageTextRunes)}, http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(body.Text) == "" && len(body.KeepIDs) == 0 && len(body.Hashes) == 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Введите текст сообщения или прикрепите файл"}, http.StatusBadRequest)
+		return
+	}
 	user, ok := auth.UserFromContext(r.Context())
 	if !ok {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
