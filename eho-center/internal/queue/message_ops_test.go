@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -130,6 +131,65 @@ collecting:
 	assert.Equal(t, 3, last.Current)
 	assert.Equal(t, 3, last.Total)
 	assert.Equal(t, "completed", last.Status)
+}
+
+func TestOperationDoesNotBlockBroadcast(t *testing.T) {
+	release := make(chan struct{})
+	opStarted := make(chan struct{}, 1)
+	var sends atomic.Int32
+	manager := setupQueueTest(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			select {
+			case opStarted <- struct{}{}:
+			default:
+			}
+			<-release
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		sends.Add(1)
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid-send"}}}`))
+	})
+
+	opCtx, opCancel := context.WithCancel(context.Background())
+	opManager := NewOperationManagerWithPool(opCtx, manager.client)
+	t.Cleanup(func() {
+		opCancel()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = opManager.Shutdown(shutdownCtx)
+	})
+
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+
+	unicID, err := database.AddNewMessagesInf([]string{"mid-op"}, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+	id, err := opManager.Create(1, "delete", unicID, map[string]any{}, []string{"mid-op"})
+	require.NoError(t, err)
+
+	select {
+	case <-opStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("операция не начала запрос к MAX API")
+	}
+
+	broadcastID, err := manager.Create(1, "send", Message{Text: "hello", ChatIDs: []string{"chat-a"}}, 0)
+	require.NoError(t, err)
+	broadcast := waitForBroadcast(t, broadcastID, "completed")
+	assert.Equal(t, 1, broadcast.Sent)
+	assert.EqualValues(t, 1, sends.Load(), "рассылка должна пройти, пока операция занимает свой семафор")
+
+	close(release)
+	released = true
+	require.Eventually(t, func() bool {
+		op, _, e := database.GetMessageOperationInternal(id)
+		return e == nil && op.Status == "completed"
+	}, 5*time.Second, 20*time.Millisecond)
 }
 
 func TestOperationInterruptedByShutdownResumesOnStart(t *testing.T) {

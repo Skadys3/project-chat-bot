@@ -201,7 +201,7 @@ func main() {
 	broadcastQueue := queue.New(ctx, apiClient, cfg.SendConcurrency)
 	handlers.ConfigureQueue(broadcastQueue)
 	broadcastQueue.Start()
-	messageOperations := queue.NewOperationManagerWithPool(ctx, apiClient, broadcastQueue)
+	messageOperations := queue.NewOperationManagerWithPool(ctx, apiClient)
 	handlers.ConfigureMessageOperations(messageOperations)
 	messageOperations.Start()
 	go scheduler.New(broadcastQueue, cfg.SchedulerInterval).Start(ctx)

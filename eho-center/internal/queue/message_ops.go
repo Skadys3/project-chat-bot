@@ -34,6 +34,10 @@ type OperationManager struct {
 	wg        sync.WaitGroup
 }
 
+// operationConcurrency ограничивает число одновременных операций с историей.
+// Отдельный семафор нужен, чтобы долгая операция не занимала слоты рассылки.
+const operationConcurrency = 1
+
 func NewOperationManager(ctx context.Context, client *maxapi.Client, concurrency int) *OperationManager {
 	if concurrency < 1 {
 		concurrency = 1
@@ -42,12 +46,8 @@ func NewOperationManager(ctx context.Context, client *maxapi.Client, concurrency
 	return &OperationManager{client: client, ctx: opCtx, cancel: cancel, semaphore: make(chan struct{}, concurrency), active: make(map[int64]context.CancelFunc)}
 }
 
-func NewOperationManagerWithPool(ctx context.Context, client *maxapi.Client, pool *Manager) *OperationManager {
-	if pool == nil {
-		return NewOperationManager(ctx, client, 1)
-	}
-	opCtx, cancel := context.WithCancel(ctx)
-	return &OperationManager{client: client, ctx: opCtx, cancel: cancel, semaphore: pool.workerSlots, active: make(map[int64]context.CancelFunc)}
+func NewOperationManagerWithPool(ctx context.Context, client *maxapi.Client) *OperationManager {
+	return NewOperationManager(ctx, client, operationConcurrency)
 }
 
 func (m *OperationManager) Start() {
