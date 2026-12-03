@@ -222,6 +222,7 @@ func TestDeleteMessagesTreatsNotFoundAsDeleted(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
+	configureTestMessageOperations(t)
 
 	unicID, err := database.AddNewMessagesInf([]string{"mid-gone", "mid-live"}, "text", nil, nil, nil, nil, 0)
 	require.NoError(t, err)
@@ -231,10 +232,10 @@ func TestDeleteMessagesTreatsNotFoundAsDeleted(t *testing.T) {
 
 	rr := httptest.NewRecorder()
 	auth.RequireAuth(DeleteMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/delete-messages", body))
-	require.Equal(t, http.StatusOK, rr.Code)
+	require.Equal(t, http.StatusAccepted, rr.Code)
 
-	payload := decodeBody(t, rr)
-	assert.Equal(t, true, payload["success"], "404 от MAX должен считаться успешным удалением")
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	waitForOperationStatus(t, id, "completed")
 
 	mids, err := database.GetMidFromAllMessages(unicID)
 	require.NoError(t, err)
@@ -249,6 +250,7 @@ func TestDeleteMessagesProcessesAllMidsAfterClientCancel(t *testing.T) {
 		atomic.AddInt32(&requests, 1)
 		w.WriteHeader(http.StatusOK)
 	})
+	configureTestMessageOperations(t)
 
 	unicID, err := database.AddNewMessagesInf([]string{"mid-1", "mid-2"}, "text", nil, nil, nil, nil, 0)
 	require.NoError(t, err)
@@ -264,10 +266,10 @@ func TestDeleteMessagesProcessesAllMidsAfterClientCancel(t *testing.T) {
 
 	rr := httptest.NewRecorder()
 	auth.RequireAuth(DeleteMessages)(rr, req)
-	require.Equal(t, http.StatusOK, rr.Code)
+	require.Equal(t, http.StatusAccepted, rr.Code)
 
-	payload := decodeBody(t, rr)
-	assert.Equal(t, true, payload["success"])
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	waitForOperationStatus(t, id, "completed")
 	assert.EqualValues(t, 2, atomic.LoadInt32(&requests),
 		"обрыв соединения клиента не должен прерывать начатую операцию")
 }
@@ -281,6 +283,7 @@ func TestEditMessagesKeepsHistoryWhenMaxFails(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
+	configureTestMessageOperations(t)
 
 	unicID, err := database.AddNewMessagesInf([]string{"mid-ok", "mid-bad"}, "old text", nil, nil, nil, nil, 0)
 	require.NoError(t, err)
@@ -290,11 +293,10 @@ func TestEditMessagesKeepsHistoryWhenMaxFails(t *testing.T) {
 
 	rr := httptest.NewRecorder()
 	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-messages", body))
-	require.Equal(t, http.StatusOK, rr.Code)
+	require.Equal(t, http.StatusAccepted, rr.Code)
 
-	payload := decodeBody(t, rr)
-	assert.Equal(t, false, payload["success"])
-	assert.Contains(t, payload["error"], "не отредактированы")
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	waitForOperationStatus(t, id, "partial")
 
 	messages, _, err := database.GetMessagesPage(10, 0, "", "")
 	require.NoError(t, err)
@@ -303,12 +305,13 @@ func TestEditMessagesKeepsHistoryWhenMaxFails(t *testing.T) {
 		"история не должна обновляться, если обработаны не все mid")
 }
 
-func TestBatchStatusHidesMAXResponseBody(t *testing.T) {
+func TestMessageOperationHidesMAXResponseBody(t *testing.T) {
 	initHandlersDB(t)
 	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		_, _ = w.Write([]byte(`{"code":"bad_request","message":"secret max detail"}`))
 	})
+	configureTestMessageOperations(t)
 
 	unicID, err := database.AddNewMessagesInf([]string{"mid-secret"}, "old", nil, nil, nil, nil, 0)
 	require.NoError(t, err)
@@ -318,15 +321,15 @@ func TestBatchStatusHidesMAXResponseBody(t *testing.T) {
 
 	rr := httptest.NewRecorder()
 	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-messages", body))
-	require.Equal(t, http.StatusOK, rr.Code)
+	require.Equal(t, http.StatusAccepted, rr.Code)
 
-	payload := decodeBody(t, rr)
-	status, ok := payload["status"].([]any)
-	require.True(t, ok)
-	require.Len(t, status, 1)
-	entry, ok := status[0].(map[string]any)
-	require.True(t, ok)
-	assert.Equal(t, "Ошибка MAX API (код 400)", entry["error"])
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	waitForOperationStatus(t, id, "failed")
+
+	_, targets, err := database.GetMessageOperationInternal(id)
+	require.NoError(t, err)
+	require.Len(t, targets, 1)
+	assert.Equal(t, "Ошибка MAX API (код 400)", targets[0].Error)
 	assert.NotContains(t, rr.Body.String(), "secret max detail")
 }
 
@@ -526,6 +529,7 @@ func TestEditMessagesSuccessUpdatesHistory(t *testing.T) {
 	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	configureTestMessageOperations(t)
 
 	unicID, err := database.AddNewMessagesInf([]string{"mid-a", "mid-b"}, "old", nil, nil, nil, nil, 0)
 	require.NoError(t, err)
@@ -535,10 +539,10 @@ func TestEditMessagesSuccessUpdatesHistory(t *testing.T) {
 
 	rr := httptest.NewRecorder()
 	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-messages", body))
-	require.Equal(t, http.StatusOK, rr.Code)
+	require.Equal(t, http.StatusAccepted, rr.Code)
 
-	payload := decodeBody(t, rr)
-	assert.Equal(t, true, payload["success"])
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	waitForOperationStatus(t, id, "completed")
 
 	messages, _, err := database.GetMessagesPage(10, 0, "", "")
 	require.NoError(t, err)
@@ -555,6 +559,7 @@ func TestEditMessagesResolvesNewAttachmentsByHash(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&received)
 		w.WriteHeader(http.StatusOK)
 	})
+	configureTestMessageOperations(t)
 
 	require.NoError(t, database.AddTempStorage("new.pdf", 12, "hash-token", "file", "hash-1"))
 	unicID, err := database.AddNewMessagesInf([]string{"mid-hash"}, "old", nil, nil, nil, nil, 0)
@@ -567,8 +572,10 @@ func TestEditMessagesResolvesNewAttachmentsByHash(t *testing.T) {
 
 	rr := httptest.NewRecorder()
 	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-messages", body))
-	require.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, true, decodeBody(t, rr)["success"])
+	require.Equal(t, http.StatusAccepted, rr.Code)
+
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	waitForOperationStatus(t, id, "completed")
 
 	require.NotNil(t, received)
 	rawAttachments, ok := received["attachments"].([]any)
@@ -597,6 +604,7 @@ func TestEditMessagesKeepsSelectedAttachmentByRowID(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&received)
 		w.WriteHeader(http.StatusOK)
 	})
+	configureTestMessageOperations(t)
 	require.NoError(t, database.AddTempStorage("old.pdf", 8, "old-token", "file", "old-hash"))
 	unicID, err := database.AddNewMessagesInf(
 		[]string{"mid-keep"}, "old", []string{"old.pdf"}, []int64{8}, []string{"old-token"}, []string{"file"}, 1,
@@ -616,8 +624,10 @@ func TestEditMessagesKeepsSelectedAttachmentByRowID(t *testing.T) {
 	require.NoError(t, err)
 	rr := httptest.NewRecorder()
 	auth.RequireAuth(EditMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/edit-message", body))
-	require.Equal(t, http.StatusOK, rr.Code)
-	assert.True(t, decodeBody(t, rr)["success"].(bool))
+	require.Equal(t, http.StatusAccepted, rr.Code)
+
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	waitForOperationStatus(t, id, "completed")
 
 	rawAttachments, ok := received["attachments"].([]any)
 	require.True(t, ok)
@@ -646,6 +656,20 @@ func configureTestMessageOperations(t *testing.T) *queue.OperationManager {
 		ConfigureMessageOperations(nil)
 	})
 	return manager
+}
+
+func waitForOperationStatus(t *testing.T, id int64, status string) *database.MessageOperation {
+	t.Helper()
+	var operation *database.MessageOperation
+	require.Eventually(t, func() bool {
+		op, _, err := database.GetMessageOperationInternal(id)
+		if err != nil {
+			return false
+		}
+		operation = op
+		return op.Status == status
+	}, 10*time.Second, 20*time.Millisecond, "операция %d не достигла статуса %q", id, status)
+	return operation
 }
 
 func TestQueuedEditUpdatesHistoryAfterAllMAXMessages(t *testing.T) {
@@ -787,6 +811,7 @@ func TestEditMessagesRejectsUnknownHash(t *testing.T) {
 	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})
+	configureTestMessageOperations(t)
 
 	unicID, err := database.AddNewMessagesInf([]string{"mid-missing"}, "old", nil, nil, nil, nil, 0)
 	require.NoError(t, err)
@@ -811,6 +836,7 @@ func TestDeleteMessagesPartialFailureReportsError(t *testing.T) {
 		}
 		w.WriteHeader(http.StatusOK)
 	})
+	configureTestMessageOperations(t)
 
 	unicID, err := database.AddNewMessagesInf([]string{"mid-ok", "mid-fail"}, "text", nil, nil, nil, nil, 0)
 	require.NoError(t, err)
@@ -820,14 +846,71 @@ func TestDeleteMessagesPartialFailureReportsError(t *testing.T) {
 
 	rr := httptest.NewRecorder()
 	auth.RequireAuth(DeleteMessages)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/delete-messages", body))
-	require.Equal(t, http.StatusOK, rr.Code)
+	require.Equal(t, http.StatusAccepted, rr.Code)
 
-	payload := decodeBody(t, rr)
-	assert.Equal(t, false, payload["success"])
-	assert.Contains(t, payload["error"], "не удалено")
+	id := int64(decodeBody(t, rr)["id"].(float64))
+	waitForOperationStatus(t, id, "partial")
 
 	// Успешно удалённый mid убирается из истории, проблемный остаётся.
 	mids, err := database.GetMidFromAllMessages(unicID)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"mid-fail"}, mids)
+}
+
+func TestMessageOperationsNotConfiguredReturns503(t *testing.T) {
+	initHandlersDB(t)
+	ConfigureMessageOperations(nil)
+
+	tests := map[string]http.HandlerFunc{
+		"edit":   EditMessages,
+		"delete": DeleteMessages,
+	}
+	for name, handler := range tests {
+		t.Run(name, func(t *testing.T) {
+			body := mustJSON(t, map[string]any{"unic_id": 1, "text": "text"})
+			rr := httptest.NewRecorder()
+			auth.RequireAuth(handler)(rr, newAuthorizedRequest(t, http.MethodPost, "/api/message", body))
+			require.Equal(t, http.StatusServiceUnavailable, rr.Code)
+			payload := decodeBody(t, rr)
+			assert.Equal(t, false, payload["success"])
+			assert.Equal(t, "Очередь операций не настроена", payload["error"])
+		})
+	}
+}
+
+func TestCancelMessageOperationAPI(t *testing.T) {
+	initHandlersDB(t)
+	started := make(chan struct{}, 1)
+	configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	})
+	configureTestMessageOperations(t)
+
+	unicID, err := database.AddNewMessagesInf([]string{"mid-cancel"}, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	createReq := newAuthorizedRequest(t, http.MethodPost, "/api/delete-message", mustJSON(t, map[string]any{"unic_id": unicID}))
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(DeleteMessages)(rr, createReq)
+	require.Equal(t, http.StatusAccepted, rr.Code)
+	id := int64(decodeBody(t, rr)["id"].(float64))
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("запрос к MAX API не начался")
+	}
+
+	cancelReq := httptest.NewRequest(http.MethodPost, "/api/message-operation/cancel", bytes.NewReader(mustJSON(t, map[string]any{"id": id})))
+	cancelReq.AddCookie(createReq.Cookies()[0])
+	cancel := httptest.NewRecorder()
+	auth.RequireAuth(CancelMessageOperation)(cancel, cancelReq)
+	require.Equal(t, http.StatusOK, cancel.Code)
+	assert.Equal(t, true, decodeBody(t, cancel)["success"])
+
+	waitForOperationStatus(t, id, "cancelled")
 }

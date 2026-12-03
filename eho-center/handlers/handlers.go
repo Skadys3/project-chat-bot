@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -93,9 +92,6 @@ const (
 	// maxScheduleHorizon ограничивает горизонт планирования отложенных
 	// рассылок: дальше года ошибка в дате почти наверняка опечатка.
 	maxScheduleHorizon = 6 * 24 * time.Hour
-	// batchOperationTimeout ограничивает редактирование и удаление истории.
-	// Операция не привязана к соединению клиента, но не может длиться вечно.
-	batchOperationTimeout = 30 * time.Minute
 )
 
 // ConfigureRuntime подключает единый клиент MAX API и общий лимит загрузки.
@@ -916,29 +912,9 @@ func messageOperationAction(w http.ResponseWriter, r *http.Request, retry bool) 
 
 // ============================ РЕДАКТИРОВАНИЕ И УДАЛЕНИЕ ============================
 
-// sleepContext ждёт delay или завершения ctx.
-func sleepContext(ctx context.Context, delay time.Duration) bool {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
-// operationContext отвязывает долгую операцию от соединения клиента.
-// Раньше обрыв запроса прерывал цикл на середине, но флаги успеха
-// оставались истинными, и в БД менялось всё. Теперь операция продолжается
-// независимо от клиента, но ограничена общим таймаутом.
-func operationContext(r *http.Request) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(r.Context()), batchOperationTimeout)
-}
-
 func EditMessages(w http.ResponseWriter, r *http.Request) {
 	if messageOperations == nil {
-		editMessagesDirect(w, r)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Очередь операций не настроена"}, http.StatusServiceUnavailable)
 		return
 	}
 	var body struct {
@@ -1004,187 +980,9 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSON(w, map[string]any{"success": true, "id": id}, http.StatusAccepted)
 }
 
-func editMessagesDirect(w http.ResponseWriter, r *http.Request) {
-	if maxAPI == nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Клиент MAX не настроен"}, http.StatusInternalServerError)
-		return
-	}
-	var reqBody struct {
-		Text              string   `json:"text"`
-		UnicID            int64    `json:"unic_id"`
-		KeepAttachmentIDs []int64  `json:"keep_attachment_ids"`
-		Hashes            []string `json:"hashes"`
-	}
-
-	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
-		return
-	}
-
-	user, _ := auth.UserFromContext(r.Context())
-	text := reqBody.Text
-	unicID := reqBody.UnicID
-	hashes := reqBody.Hashes
-
-	if unicID == 0 {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет unic_ID"}, http.StatusBadRequest)
-		return
-	}
-
-	keptAttachments, err := database.GetAttachmentsByIDs(reqBody.KeepAttachmentIDs, unicID)
-	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось получить выбранные вложения"}, http.StatusBadRequest)
-		return
-	}
-	uploads, err := resolveUploads(hashes)
-	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения новых вложений"}, sendErrorStatus(err))
-		return
-	}
-	keepIDs := make([]int64, 0, len(keptAttachments))
-	attachments := make([]map[string]any, 0, len(keptAttachments)+len(uploads))
-	for _, attachment := range keptAttachments {
-		keepIDs = append(keepIDs, attachment.ID)
-		attachments = append(attachments, map[string]any{
-			"type":    attachment.Type,
-			"payload": map[string]any{"token": attachment.Token},
-		})
-	}
-	for _, upload := range uploads {
-		attachments = append(attachments, map[string]any{
-			"type":    upload.Type,
-			"payload": map[string]any{"token": upload.Token},
-		})
-	}
-	sendSuccess := false
-	sendError := false
-	sendErrorCount := 0
-
-	if attachments == nil {
-		attachments = []map[string]any{}
-	}
-
-	data := map[string]any{
-		"text":        text,
-		"format":      "markdown",
-		"attachments": attachments,
-	}
-
-	status := []map[string]any{}
-	messagesIDs, err := database.GetMidFromAllMessages(unicID)
-	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения mid"}, http.StatusInternalServerError)
-		return
-	}
-
-	opCtx, cancelOp := operationContext(r)
-	defer cancelOp()
-
-	total := len(messagesIDs)
-	processed := 0
-	for _, id := range messagesIDs {
-		if opCtx.Err() != nil {
-			break
-		}
-		if err := maxAPI.EditMessage(opCtx, id, data); err != nil {
-			slog.Warn("failed to edit message", "error", err, "message_id", id)
-			sendError = true
-			sendErrorCount++
-			status = append(status, map[string]any{"success": false, "error": maxAPIErrorMessage(err), "messages": id})
-		} else {
-			sendSuccess = true
-			status = append(status, map[string]any{"success": true, "message": "Отредактировано", "messages": id})
-		}
-		processed++
-
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "progress", Task: "edit", Current: processed, Total: total,
-				Message: fmt.Sprintf("Редактирование: %d из %d", processed, total),
-			})
-		}
-		if !sleepContext(opCtx, 700*time.Millisecond) {
-			break
-		}
-	}
-
-	respToClient := map[string]any{}
-	attFlag := 0
-	if len(uploads) > 0 || len(keptAttachments) > 0 {
-		attFlag = 1
-	}
-	dbFailed := false
-	allProcessed := processed == total
-
-	if allProcessed && !sendError {
-		if err := database.UpdateUnicMessage(text, attFlag, unicID); err != nil {
-			dbFailed = true
-			slog.Error("failed to update message record", "error", err)
-		}
-		if err := database.ReplaceAttachments(keepIDs, uploads, unicID); err != nil {
-			dbFailed = true
-			slog.Error("failed to replace attachments", "error", err)
-		}
-	}
-
-	switch {
-	case allProcessed && sendSuccess && !sendError && !dbFailed:
-		respToClient["success"] = true
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "done", Task: "edit", Current: total, Total: total,
-				Message: "Все сообщения отредактированы",
-			})
-		}
-	case !allProcessed:
-		respToClient["success"] = false
-		respToClient["error"] = fmt.Sprintf("Операция прервана: обработано %d из %d", processed, total)
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "error", Task: "edit", Current: processed, Total: total,
-				Message: "Редактирование прервано",
-			})
-		}
-	case dbFailed:
-		respToClient["success"] = false
-		respToClient["error"] = "Сообщения отредактированы, но история не обновлена"
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "error", Task: "edit", Current: total, Total: total,
-				Message: "Ошибка обновления истории",
-			})
-		}
-	case sendSuccess:
-		respToClient["success"] = false
-		respToClient["error"] = fmt.Sprintf("%d сообщений не отредактированы", sendErrorCount)
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "done", Task: "edit", Current: total, Total: total,
-				Message: "Частично отредактировано",
-			})
-		}
-	default:
-		respToClient["success"] = false
-		respToClient["error"] = "Сообщения не отредактированы"
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "error", Task: "edit", Current: total, Total: total,
-				Message: "Ошибка редактирования",
-			})
-		}
-	}
-
-	util.WriteJSON(w, respToClient, http.StatusOK)
-}
-
 func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 	if messageOperations == nil {
-		deleteMessagesDirect(w, r)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Очередь операций не настроена"}, http.StatusServiceUnavailable)
 		return
 	}
 	var body struct {
@@ -1231,134 +1029,6 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	util.WriteJSON(w, map[string]any{"success": true, "id": id}, http.StatusAccepted)
-}
-
-func deleteMessagesDirect(w http.ResponseWriter, r *http.Request) {
-	if maxAPI == nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Клиент MAX не настроен"}, http.StatusInternalServerError)
-		return
-	}
-	var reqBody struct {
-		UnicID int64 `json:"unic_id"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
-		return
-	}
-
-	user, _ := auth.UserFromContext(r.Context())
-	unicID := reqBody.UnicID
-	if unicID == 0 {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет unic_ID"}, http.StatusBadRequest)
-		return
-	}
-
-	deletedMessages := []string{}
-	status := []map[string]any{}
-	sendSuccess := false
-	sendError := false
-
-	messagesIDs, err := database.GetMidFromAllMessages(unicID)
-	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения mid"}, http.StatusInternalServerError)
-		return
-	}
-
-	opCtx, cancelOp := operationContext(r)
-	defer cancelOp()
-
-	total := len(messagesIDs)
-	processed := 0
-	for _, id := range messagesIDs {
-		if opCtx.Err() != nil {
-			break
-		}
-		if err := maxAPI.DeleteMessage(opCtx, id); err != nil {
-			if maxapi.IsMessageNotFound(err) {
-				// Сообщение уже удалено в MAX. Для истории это успех,
-				// иначе запись осталась бы навсегда.
-				sendSuccess = true
-				deletedMessages = append(deletedMessages, id)
-				status = append(status, map[string]any{"success": true, "message": "Удалено", "messages": id})
-			} else {
-				slog.Warn("failed to delete message", "error", err, "message_id", id)
-				sendError = true
-				status = append(status, map[string]any{"success": false, "error": maxAPIErrorMessage(err), "messages": id})
-			}
-		} else {
-			sendSuccess = true
-			deletedMessages = append(deletedMessages, id)
-			status = append(status, map[string]any{"success": true, "message": "Удалено", "messages": id})
-		}
-		processed++
-
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "progress", Task: "delete", Current: processed, Total: total,
-				Message: fmt.Sprintf("Удаление: %d из %d", processed, total),
-			})
-		}
-		if !sleepContext(opCtx, 700*time.Millisecond) {
-			break
-		}
-	}
-
-	respToClient := map[string]any{}
-	allProcessed := processed == total
-	switch {
-	case allProcessed && sendSuccess && !sendError:
-		respToClient["success"] = true
-		respToClient["status"] = status
-		if _, err := database.DeleteMessagesInfByUnicID(unicID); err != nil {
-			slog.Error("failed to delete message records", "error", err)
-			respToClient["success"] = false
-			respToClient["error"] = "Сообщения удалены, но история не очищена"
-		}
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "done", Task: "delete", Current: total, Total: total,
-				Message: "Все сообщения удалены",
-			})
-		}
-	case !allProcessed:
-		respToClient["success"] = false
-		respToClient["error"] = fmt.Sprintf("Операция прервана: удалено %d из %d", len(deletedMessages), total)
-		respToClient["status"] = status
-		if _, err := database.DeleteAllMessages(unicID, deletedMessages); err != nil {
-			slog.Error("failed to delete message links", "error", err)
-		}
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "error", Task: "delete", Current: processed, Total: total,
-				Message: "Удаление прервано",
-			})
-		}
-	case sendSuccess:
-		respToClient["success"] = false
-		respToClient["error"] = fmt.Sprintf("%d сообщений не удалено", total-len(deletedMessages))
-		respToClient["status"] = status
-		if _, err := database.DeleteAllMessages(unicID, deletedMessages); err != nil {
-			slog.Error("failed to delete message links", "error", err)
-		}
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "done", Task: "delete", Current: total, Total: total,
-				Message: "Частично удалено",
-			})
-		}
-	default:
-		respToClient["success"] = false
-		respToClient["error"] = "Сообщения не удалены"
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "error", Task: "delete", Current: total, Total: total,
-				Message: "Ошибка удаления",
-			})
-		}
-	}
-
-	util.WriteJSON(w, respToClient, http.StatusOK)
 }
 
 // ============================ ЧАТЫ ============================
