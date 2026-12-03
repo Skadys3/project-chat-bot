@@ -32,6 +32,27 @@ func TestMessageOperationRestartRecoveryResetsSendingTargets(t *testing.T) {
 	assert.Equal(t, "pending", targets[0].Status)
 }
 
+func TestCountMessageOperationTargets(t *testing.T) {
+	initTestDB(t)
+	unicID, err := AddNewMessagesInf([]string{"count-a", "count-b", "count-c"}, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+	id, err := CreateMessageOperation(9, "delete", unicID, "{}", []string{"count-a", "count-b", "count-c"})
+	require.NoError(t, err)
+
+	total, err := CountMessageOperationTargets(id)
+	require.NoError(t, err)
+	assert.Equal(t, 3, total)
+
+	targets, err := GetPendingMessageOperationTargets(id)
+	require.NoError(t, err)
+	require.Len(t, targets, 3)
+	require.NoError(t, UpdateMessageOperationTarget(targets[0].ID, "sent", "", 1))
+
+	total, err = CountMessageOperationTargets(id)
+	require.NoError(t, err)
+	assert.Equal(t, 3, total, "счётчик не зависит от статуса целей")
+}
+
 func TestPartialDeleteFinalizationKeepsFailedMids(t *testing.T) {
 	initTestDB(t)
 	unicID, err := AddNewMessagesInf([]string{"delete-ok", "delete-failed"}, "text", nil, nil, nil, nil, 0)

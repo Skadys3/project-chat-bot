@@ -1430,6 +1430,18 @@ func GetPendingMessageOperationTargets(id int64) ([]MessageOperationTarget, erro
 	return out, rows.Err()
 }
 
+// CountMessageOperationTargets возвращает общее число целей операции.
+// Лёгкий запрос для прогресса: не загружает сами цели.
+func CountMessageOperationTargets(id int64) (int, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database: not initialized")
+	}
+	var total int
+	err := d.QueryRow(`SELECT COUNT(*) FROM message_op_targets WHERE op_id=?`, id).Scan(&total)
+	return total, err
+}
+
 func UpdateMessageOperationTarget(id int64, status, errText string, attempts int) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {

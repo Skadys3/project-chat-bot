@@ -4,6 +4,7 @@ package queue
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 
 	database "eho-center/database_module"
 	"eho-center/internal/maxapi"
+	"eho-center/progress"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -69,6 +71,65 @@ func TestOperationProcessesManyTargetsWithoutTimeout(t *testing.T) {
 		op, _, e := database.GetMessageOperation(id, 1)
 		return e == nil && op.Status == "completed"
 	}, 30*time.Second, 20*time.Millisecond, "операция не должна прерываться общим таймаутом")
+}
+
+func TestOperationProgressUsesCounters(t *testing.T) {
+	previousDelay := operationDelay
+	operationDelay = 0
+	t.Cleanup(func() { operationDelay = previousDelay })
+
+	manager, _ := setupOperationTest(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+
+	const userID = int64(4242)
+	events := progress.Default.Subscribe(userID)
+	t.Cleanup(func() { progress.Default.Unsubscribe(userID, events) })
+
+	mids := []string{"mid-1", "mid-2", "mid-3"}
+	unicID, err := database.AddNewMessagesInf(mids, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	id, err := manager.Create(userID, "delete", unicID, map[string]any{}, mids)
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		op, _, e := database.GetMessageOperation(id, userID)
+		return e == nil && op.Status == "completed"
+	}, 10*time.Second, 20*time.Millisecond)
+
+	var progressEvents []progress.Event
+	deadline := time.After(2 * time.Second)
+collecting:
+	for {
+		select {
+		case raw := <-events:
+			var event progress.Event
+			require.NoError(t, json.Unmarshal(raw, &event))
+			progressEvents = append(progressEvents, event)
+			if event.Type == "done" {
+				break collecting
+			}
+		case <-deadline:
+			t.Fatal("не дождались итогового события прогресса")
+		}
+	}
+
+	var currents []int
+	for _, event := range progressEvents {
+		if event.Type != "progress" || event.Status != "running" {
+			continue
+		}
+		assert.Equal(t, 3, event.Total)
+		currents = append(currents, event.Current)
+	}
+	assert.Equal(t, []int{1, 2, 3}, currents)
+
+	last := progressEvents[len(progressEvents)-1]
+	assert.Equal(t, "done", last.Type)
+	assert.Equal(t, 3, last.Current)
+	assert.Equal(t, 3, last.Total)
+	assert.Equal(t, "completed", last.Status)
 }
 
 func TestOperationInterruptedByShutdownResumesOnStart(t *testing.T) {

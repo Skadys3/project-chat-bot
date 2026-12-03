@@ -185,6 +185,13 @@ func (m *OperationManager) run(parent context.Context, id int64) {
 		return
 	}
 	ctx := parent
+	total, err := database.CountMessageOperationTargets(id)
+	if err != nil {
+		slog.Error("failed to count operation targets", "id", id, "error", err)
+		return
+	}
+	done := op.Current + op.Failed
+	failed := op.Failed
 	targets, err := database.GetPendingMessageOperationTargets(id)
 	if err != nil {
 		slog.Error("failed to load operation targets", "id", id, "error", err)
@@ -243,22 +250,11 @@ func (m *OperationManager) run(parent context.Context, id int64) {
 		if e := database.UpdateMessageOperationTarget(t.ID, status, errText, t.Attempts+1); e != nil {
 			slog.Error("failed to store operation result", "target_id", t.ID, "error", e)
 		}
-		op, all, loadErr := database.GetMessageOperation(id, op.UserID)
-		if loadErr != nil {
-			slog.Error("failed to load operation progress", "id", id, "error", loadErr)
-			continue
+		done++
+		if sendErr != nil {
+			failed++
 		}
-		failed := 0
-		done := 0
-		for _, target := range all {
-			if target.Status == "error" {
-				failed++
-			}
-			if target.Status == "sent" || target.Status == "error" {
-				done++
-			}
-		}
-		progress.Default.Publish(op.UserID, progress.Event{Type: "progress", Task: op.Kind, ID: id, Current: done, Total: op.Total, Failed: failed, Status: "running", Message: fmt.Sprintf("Обработано %d из %d", done, op.Total)})
+		progress.Default.Publish(op.UserID, progress.Event{Type: "progress", Task: op.Kind, ID: id, Current: done, Total: total, Failed: failed, Status: "running", Message: fmt.Sprintf("Обработано %d из %d", done, total)})
 		timer := time.NewTimer(operationDelay)
 		select {
 		case <-timer.C:
@@ -270,22 +266,7 @@ func (m *OperationManager) run(parent context.Context, id int64) {
 	if ctx.Err() != nil {
 		return
 	}
-	op, all, err := database.GetMessageOperation(id, 0)
-	if err != nil {
-		op, all, err = database.GetMessageOperationInternal(id)
-	}
-	if err != nil {
-		return
-	}
-	failed, sent := 0, 0
-	for _, t := range all {
-		if t.Status == "error" {
-			failed++
-		}
-		if t.Status == "sent" {
-			sent++
-		}
-	}
+	sent := done - failed
 	status := "completed"
 	if failed > 0 {
 		status = "partial"
@@ -308,5 +289,5 @@ func (m *OperationManager) run(parent context.Context, id int64) {
 		msg = fmt.Sprintf("Не обработано сообщений: %d", failed)
 		eventType = "error"
 	}
-	progress.Default.Publish(op.UserID, progress.Event{Type: eventType, Task: op.Kind, ID: id, Current: op.Total, Total: op.Total, Failed: failed, Status: status, Message: msg})
+	progress.Default.Publish(op.UserID, progress.Event{Type: eventType, Task: op.Kind, ID: id, Current: total, Total: total, Failed: failed, Status: status, Message: msg})
 }
