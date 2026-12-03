@@ -978,6 +978,10 @@ func EditMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := messageOperations.Create(user.ID, "edit", body.UnicID, queue.EditPayload{Text: body.Text, KeepIDs: keepIDs, Uploads: uploads}, mids)
 	if err != nil {
+		if errors.Is(err, database.ErrOperationActive) {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "По этой записи уже выполняется операция"}, http.StatusConflict)
+			return
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			util.WriteJSON(w, map[string]any{"success": false, "error": "Сообщение не найдено"}, http.StatusNotFound)
 			return
@@ -1029,6 +1033,10 @@ func DeleteMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	id, err := messageOperations.Create(user.ID, "delete", body.UnicID, map[string]any{}, mids)
 	if err != nil {
+		if errors.Is(err, database.ErrOperationActive) {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "По этой записи уже выполняется операция"}, http.StatusConflict)
+			return
+		}
 		if errors.Is(err, sql.ErrNoRows) {
 			util.WriteJSON(w, map[string]any{"success": false, "error": "Сообщение не найдено"}, http.StatusNotFound)
 			return

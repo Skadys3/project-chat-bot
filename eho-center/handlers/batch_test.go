@@ -963,6 +963,44 @@ func TestMessageOperationsNotConfiguredReturns503(t *testing.T) {
 	}
 }
 
+func TestMessageOperationRejectsConcurrentRequest(t *testing.T) {
+	tests := []struct {
+		name    string
+		handler http.HandlerFunc
+		body    map[string]any
+	}{
+		{name: "edit", handler: EditMessages, body: map[string]any{"text": "first"}},
+		{name: "delete", handler: DeleteMessages, body: map[string]any{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			initHandlersDB(t)
+			release := make(chan struct{})
+			configureTestMaxAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				<-release
+				w.WriteHeader(http.StatusOK)
+			})
+			configureTestMessageOperations(t)
+			defer close(release)
+
+			unicID, err := database.AddNewMessagesInf([]string{"busy-mid"}, "text", nil, nil, nil, nil, 0)
+			require.NoError(t, err)
+			tc.body["unic_id"] = unicID
+
+			first := httptest.NewRecorder()
+			auth.RequireAuth(tc.handler)(first, newAuthorizedRequest(t, http.MethodPost, "/api/message", mustJSON(t, tc.body)))
+			require.Equal(t, http.StatusAccepted, first.Code)
+
+			second := httptest.NewRecorder()
+			auth.RequireAuth(tc.handler)(second, newAuthorizedRequest(t, http.MethodPost, "/api/message", mustJSON(t, tc.body)))
+			require.Equal(t, http.StatusConflict, second.Code)
+			payload := decodeBody(t, second)
+			assert.Equal(t, false, payload["success"])
+			assert.Equal(t, "По этой записи уже выполняется операция", payload["error"])
+		})
+	}
+}
+
 func TestCancelMessageOperationAPI(t *testing.T) {
 	initHandlersDB(t)
 	started := make(chan struct{}, 1)

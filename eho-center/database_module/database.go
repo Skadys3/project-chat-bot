@@ -144,9 +144,22 @@ const UploadCacheTTL = 7 * 24 * time.Hour
 // файл нельзя пересоздавать, пока не проверен прежний пароль.
 var ErrNotADatabase = errors.New("database file cannot be decrypted")
 
+// ErrOperationActive означает, что по этой записи уже выполняется операция.
+var ErrOperationActive = errors.New("message operation already active")
+
 // isNotADatabaseError распознаёт ответ SQLCipher на неверный ключ.
 func isNotADatabaseError(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "file is not a database")
+}
+
+// isActiveOperationError распознаёт нарушение уникального индекса активной
+// операции по истории.
+func isActiveOperationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint failed") && strings.Contains(msg, "message_ops.unic_id")
 }
 
 func Init(cfg Config) error {
@@ -1301,6 +1314,9 @@ func CreateMessageOperation(userID int64, kind string, unicID int64, payload str
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	res, err := tx.Exec(`INSERT INTO message_ops(user_id, kind, unic_id, payload, status, created_at) VALUES(?, ?, ?, ?, 'pending', ?)`, userID, kind, unicID, payload, now)
 	if err != nil {
+		if isActiveOperationError(err) {
+			return 0, fmt.Errorf("%w: %v", ErrOperationActive, err)
+		}
 		return 0, err
 	}
 	id, err := res.LastInsertId()

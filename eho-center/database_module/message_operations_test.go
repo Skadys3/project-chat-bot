@@ -32,6 +32,18 @@ func TestMessageOperationRestartRecoveryResetsSendingTargets(t *testing.T) {
 	assert.Equal(t, "pending", targets[0].Status)
 }
 
+func TestCreateMessageOperationRejectsActiveHistory(t *testing.T) {
+	initTestDB(t)
+	unicID, err := AddNewMessagesInf([]string{"active-mid"}, "text", nil, nil, nil, nil, 0)
+	require.NoError(t, err)
+
+	_, err = CreateMessageOperation(11, "delete", unicID, "{}", []string{"active-mid"})
+	require.NoError(t, err)
+
+	_, err = CreateMessageOperation(11, "edit", unicID, "{}", []string{"active-mid"})
+	require.ErrorIs(t, err, ErrOperationActive)
+}
+
 func TestMessageOperationWithZeroTargets(t *testing.T) {
 	initTestDB(t)
 	unicID, err := AddNewMessagesInf([]string{"zero-mid"}, "text", nil, nil, nil, nil, 0)
