@@ -609,15 +609,6 @@ func decodeErrorStatus(err error) int {
 	return http.StatusBadRequest
 }
 
-// maxAPIErrorMessage описывает ошибку MAX без тела ответа и токена бота.
-func maxAPIErrorMessage(err error) string {
-	var apiErr *maxapi.APIError
-	if errors.As(err, &apiErr) {
-		return fmt.Sprintf("Ошибка MAX API (код %d)", apiErr.StatusCode)
-	}
-	return "Ошибка MAX API"
-}
-
 // normalizeRecipients нормализует chatid: убирает пустые значения,
 // проверяет формат и дедуплицирует, сохраняя порядок первого появления.
 func normalizeRecipients(raw []string) ([]string, error) {

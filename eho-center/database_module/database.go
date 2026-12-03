@@ -1315,7 +1315,7 @@ func CreateMessageOperation(userID int64, kind string, unicID int64, payload str
 	res, err := tx.Exec(`INSERT INTO message_ops(user_id, kind, unic_id, payload, status, created_at) VALUES(?, ?, ?, ?, 'pending', ?)`, userID, kind, unicID, payload, now)
 	if err != nil {
 		if isActiveOperationError(err) {
-			return 0, fmt.Errorf("%w: %v", ErrOperationActive, err)
+			return 0, fmt.Errorf("%w: %w", ErrOperationActive, err)
 		}
 		return 0, err
 	}
