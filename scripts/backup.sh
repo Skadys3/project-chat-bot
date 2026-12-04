@@ -225,8 +225,7 @@ if [[ "$BACKUP_MODE_RESOLVED" == "docker" ]]; then
 
     timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
     target="$BACKUP_DIR/eho-$timestamp.db"
-    tmp_host="$BACKUP_DIR/.eho-$timestamp.db.partial"
-    tmp_container="$BACKUP_CONTAINER_DIR/.eho-$timestamp.db.partial"
+    target_container="$BACKUP_CONTAINER_DIR/eho-$timestamp.db"
     [[ ! -e "$target" ]] || die "backup already exists: $target"
 
     compose_run() {
@@ -235,13 +234,11 @@ if [[ "$BACKUP_MODE_RESOLVED" == "docker" ]]; then
         (cd "$ROOT_DIR" && BACKUP_DIR="$BACKUP_DIR" docker compose run --rm -T "$COMPOSE_SERVICE" "$@")
     }
 
-    trap 'rm -f "$tmp_host"' EXIT INT TERM
     # VACUUM INTO выполняется внутри контейнера приложением: sqlcipher CLI в
     # образе нет, а снимок должен включать зафиксированные страницы WAL.
-    compose_run -vacuum-into "$tmp_container" >/dev/null
-    compose_run -verify-backup "$tmp_container"
-    mv "$tmp_host" "$target"
-    trap - EXIT INT TERM
+    # Приложение само пишет .partial, проверяет его и переименовывает в
+    # итоговый файл, поэтому хосту не нужен write-доступ к каталогу бэкапов.
+    compose_run -vacuum-into "$target_container" >/dev/null
 
     if ((BACKUP_RETENTION_DAYS > 0)); then
         find "$BACKUP_DIR" -maxdepth 1 -type f -name 'eho-*.db' \

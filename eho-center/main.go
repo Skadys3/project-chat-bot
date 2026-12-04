@@ -392,14 +392,35 @@ func closeDatabase() {
 }
 
 // vacuumDatabase пишет снимок базы в dest и печатает путь в out.
+// Снимок создаётся как dest.partial, проверяется и только потом
+// переименовывается: недописанный файл не должен выглядеть готовым бэкапом.
 func vacuumDatabase(cfg config.Config, dest string, out io.Writer) error {
 	if err := openExistingDatabase(cfg); err != nil {
 		return err
 	}
 	defer closeDatabase()
-	if err := database.VacuumInto(dest); err != nil {
+
+	partial := dest + ".partial"
+	if err := os.Remove(partial); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove stale partial backup: %w", err)
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.Remove(partial)
+		}
+	}()
+
+	if err := database.VacuumInto(partial); err != nil {
 		return err
 	}
+	if err := database.VerifyBackup(partial, cfg.DBPassword); err != nil {
+		return fmt.Errorf("verify backup %s: %w", partial, err)
+	}
+	if err := os.Rename(partial, dest); err != nil {
+		return fmt.Errorf("publish backup %s: %w", dest, err)
+	}
+	published = true
 	_, err := fmt.Fprintln(out, dest)
 	return err
 }

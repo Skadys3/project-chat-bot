@@ -70,9 +70,13 @@ func TestVacuumAndVerifyBackup(t *testing.T) {
 	require.NoError(t, database.GetDB().Close())
 
 	dest := filepath.Join(t.TempDir(), "backup.db")
+	stale := dest + ".partial"
+	require.NoError(t, os.WriteFile(stale, []byte("stale"), 0600))
+
 	var vacuumOut bytes.Buffer
 	require.NoError(t, vacuumDatabase(cfg, dest, &vacuumOut))
 	assert.Equal(t, dest+"\n", vacuumOut.String())
+	assert.NoFileExists(t, stale, "временный .partial должен быть переименован")
 
 	info, err := os.Stat(dest)
 	require.NoError(t, err)
@@ -86,6 +90,19 @@ func TestVacuumAndVerifyBackup(t *testing.T) {
 
 	err = verifyBackupFile(config.Config{DBPath: cfg.DBPath, DBPassword: "wrong-password"}, dest, &bytes.Buffer{})
 	require.Error(t, err, "чужой DB_PASSWORD не должен проходить проверку бэкапа")
+}
+
+func TestVacuumCleansPartialWhenPublishFails(t *testing.T) {
+	_, cfg := initResetTestDB(t)
+	require.NoError(t, database.GetDB().Close())
+
+	dir := t.TempDir()
+	dest := filepath.Join(dir, "backup.db")
+	require.NoError(t, os.Mkdir(dest, 0700))
+
+	err := vacuumDatabase(cfg, dest, &bytes.Buffer{})
+	require.Error(t, err)
+	assert.NoFileExists(t, dest+".partial", "неудачная публикация не должна оставлять .partial")
 }
 
 func TestVacuumDatabaseMissing(t *testing.T) {
