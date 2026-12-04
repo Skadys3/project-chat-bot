@@ -454,7 +454,7 @@ go build -trimpath -o eho-center .
 
 Режимы (`BACKUP_MODE`):
 
-- `docker` — `VACUUM INTO` и проверка выполняются внутри контейнера самим приложением (`-vacuum-into`, `-verify-backup`), `sqlcipher` на хосте не нужен. `BACKUP_DIR` — путь на хосте; compose монтирует его в `/backups` (`${BACKUP_DIR:-./backups}:/backups`). Каталог должен быть доступен на запись UID 10001: `sudo install -d -m 0700 -o 10001 -g 10001 backups`.
+- `docker` — `VACUUM INTO`, проверка и переименование `.partial` выполняются внутри контейнера самим приложением (`-vacuum-into`), `sqlcipher` на хосте не нужен. `BACKUP_DIR` — путь на хосте; compose монтирует его в `/backups` (`${BACKUP_DIR:-./backups}:/backups`). Каталог должен быть доступен на запись UID 10001: `sudo install -d -m 0700 -o 10001 -g 10001 backups`.
 - `host` — прежний путь через `sqlcipher` CLI для systemd или локального запуска; расположение базы не меняется.
 - `auto` (по умолчанию) — `docker`, если compose-сервис запущен (`docker compose ps --status running --services` содержит `eho-center`), иначе `host`. Если контейнер остановлен, укажите `BACKUP_MODE=docker` явно.
 
