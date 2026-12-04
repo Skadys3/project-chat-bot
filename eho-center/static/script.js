@@ -1423,9 +1423,9 @@ confirmModal.addEventListener('click', (e) => { if (e.target === confirmModal) {
 function getDefaultDelay() {
     let raw;
     try { raw = localStorage.getItem('defaultDelay'); } catch (_) { raw = null; }
-    if (raw === null || !/^(0|[1-9]\d*)$/.test(raw)) return 1000;
+    if (raw === null || !/^(0|[1-9]\d*)$/.test(raw)) return 250;
     const value = Number.parseInt(raw, 10);
-    return Number.isFinite(value) && value >= 0 && value <= 60000 ? value : 1000;
+    return Number.isFinite(value) && value >= 0 && value <= 60000 ? value : 250;
 }
 
 // Оценка времени рассылки: получатели / min(общий лимит MAX, частота паузы).
@@ -1482,7 +1482,7 @@ loadTheme();
 // АВТОСОХРАНЕНИЕ ЗАДЕРЖКИ
 function autoSaveDelay() {
     const parsed = /^(0|[1-9]\d*)$/.test(settingsDefaultDelay.value) ? Number.parseInt(settingsDefaultDelay.value, 10) : NaN;
-    const val = Number.isFinite(parsed) ? Math.min(60000, Math.max(0, parsed)) : 1000;
+    const val = Number.isFinite(parsed) ? Math.min(60000, Math.max(0, parsed)) : 250;
     settingsDefaultDelay.value = String(val);
     if (val !== getDefaultDelay()) {
         try { localStorage.setItem('defaultDelay', String(val)); } catch (_) { }

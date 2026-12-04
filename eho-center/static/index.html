@@ -457,14 +457,15 @@
                 <!-- Вкладка: Основные -->
                 <div class="settings-content active" id="stab-general">
                     <label class="field-label migrated-style-76">Пауза между сообщениями одной рассылки (мс)</label>
-                    <input type="number" id="settingsDefaultDelay" value="1000" min="0" max="60000" step="1"
-                        class="migrated-style-77" title="Минимальный интервал между отправками в одной рассылке; 0 — без паузы">
+                    <input type="number" id="settingsDefaultDelay" value="250" min="0" max="60000" step="1"
+                        class="migrated-style-77" title="Минимальный интервал между отправками в одной рассылке; по умолчанию 250 мс, 0 — без паузы">
 
                     <div
                         class="migrated-style-78">
-                        <b>Рекомендуемое значение:</b> 1000 мс (1 секунда).<br>
-                        🔹 <b>От 700 до 1000 мс</b> — быстрая рассылка.<br>
-                        🔹 <b>От 1000 до 2000 мс</b> — безопасный режим.
+                        <b>По умолчанию:</b> 250 мс.<br>
+                        🔹 <b>0 мс</b> — без паузы, только общий лимит MAX_RPS.<br>
+                        🔹 <b>250–1000 мс</b> — обычная рассылка.<br>
+                        🔹 <b>От 1000 мс</b> — осторожный режим.
                     </div>
 
                     <label class="field-label">Тема оформления</label>

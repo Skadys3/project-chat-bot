@@ -62,6 +62,20 @@ func TestFrontendUsesSharedAPIAndExternalStyles(t *testing.T) {
 	assert.Contains(t, string(script), "loadNextChatPage", "chat results must support pagination")
 }
 
+func TestDefaultBroadcastDelayIs250ms(t *testing.T) {
+	script, err := staticFiles.ReadFile("static/script.js")
+	require.NoError(t, err)
+	text := string(script)
+	assert.Contains(t, text, "return 250;", "пустая или некорректная настройка должна давать 250 мс")
+	assert.Contains(t, text, "? value : 250;", "некорректное сохранённое значение должно давать 250 мс")
+	assert.Contains(t, text, "1000 / delay", "оценка времени должна учитывать паузу между сообщениями")
+
+	page, err := staticFiles.ReadFile("static/index.html")
+	require.NoError(t, err)
+	assert.Contains(t, string(page), `id="settingsDefaultDelay" value="250"`, "поле паузы должно по умолчанию показывать 250 мс")
+	assert.Contains(t, string(page), "Пауза между сообщениями одной рассылки (мс)", "подпись должна называть паузу одной рассылки")
+}
+
 // TestScriptConfirmsSendAndClearsDraftOnLogout проверяет требования к
 // фронтенду, которые легко потерять при рефакторинге script.js.
 func TestScriptConfirmsSendAndClearsDraftOnLogout(t *testing.T) {
