@@ -9,17 +9,7 @@ function escapeHtml(value) {
     return String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 }
 
-const nativeFetch = window.fetch.bind(window);
-const csrfTokenPromise = nativeFetch('/api/csrf', { credentials: 'same-origin' }).then(r => r.json()).then(data => data.csrf_token);
-window.fetch = async (input, init = {}) => {
-    const method = String(init.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
-    if (['POST', 'PUT', 'DELETE'].includes(method)) {
-        const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
-        headers.set('X-CSRF-Token', await csrfTokenPromise);
-        init = { ...init, headers, credentials: init.credentials || 'same-origin' };
-    }
-    return nativeFetch(input, init);
-};
+const api = window.api;
 
 const exitbtn = document.getElementById('exitbtn');
 const fileInput = document.getElementById('fileInput');
@@ -104,14 +94,30 @@ const mustChangePassword = new URLSearchParams(window.location.search).get('must
 /* ============================================================
    2. ЧЕРНОВИК И ТЕМА
    ============================================================ */
-let uploadedFiles = JSON.parse(localStorage.getItem('uploadedFiles') || '[]');
+function readStoredJSON(key, fallback, validate = () => true) {
+    try {
+        const raw = localStorage.getItem(key);
+        if (raw === null) return fallback;
+        const value = JSON.parse(raw);
+        if (!validate(value)) throw new Error('invalid storage value');
+        return value;
+    } catch (_) {
+        try { localStorage.removeItem(key); } catch (_) { }
+        return fallback;
+    }
+}
+let uploadedFiles = readStoredJSON('uploadedFiles', [], value => Array.isArray(value) && value.every(file => file && typeof file.hash === 'string' && typeof file.name === 'string' && typeof file.type === 'string' && Number.isFinite(file.size)));
 let editUploadedFiles = [];
 
 /* Постраничная история рассылок и список чатов. */
 let messages = [];
 let messagesTotal = 0;
 let messagesLoading = false;
-let chats = [];
+let loadedChats = [];
+let chatTotal = 0;
+let chatMaxRecipients = 5000;
+let chatQuery = new URLSearchParams();
+let selectedChatIds = new Set();
 const MESSAGES_PAGE_SIZE = 50;
 const CHATS_PAGE_SIZE = 1000;
 
@@ -119,15 +125,40 @@ const savedText = localStorage.getItem('draftText');
 if (savedText) messageInput.value = savedText;
 messageInput.addEventListener('input', () => { localStorage.setItem('draftText', messageInput.value); });
 
-function restoreFiles() {
-    if (uploadedFiles.length > 0) {
+async function restoreFiles() {
+    if (uploadedFiles.length === 0) return;
+    try {
+        const hashes = [...new Set(uploadedFiles.map(file => file.hash))];
+        const valid = new Set();
+        for (let offset = 0; offset < hashes.length; offset += 100) {
+            const response = await api('/api/uploads/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ hashes: hashes.slice(offset, offset + 100) }) });
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.error || 'Не удалось проверить вложения');
+            (data.valid_hashes || []).forEach(hash => valid.add(hash));
+        }
+        const expired = uploadedFiles.length - uploadedFiles.filter(file => valid.has(file.hash)).length;
+        uploadedFiles = uploadedFiles.filter(file => valid.has(file.hash)).map(file => ({ ...file, file: null, preview: null }));
+        saveFilesToStorage();
         renderFilesList(filesList, filesInfo, uploadedFiles, removeUploadedFile);
-        showStatus(`Восстановлено ${uploadedFiles.length} файлов из черновика`, 'info', 3000);
+        if (expired > 0) showStatus(`Удалено из черновика файлов с истёкшим сроком хранения: ${expired}`, 'info', 5000);
+        else if (uploadedFiles.length > 0) showStatus(`Восстановлено ${uploadedFiles.length} файлов из черновика`, 'info', 3000);
+    } catch (error) {
+        renderFilesList(filesList, filesInfo, uploadedFiles, removeUploadedFile);
+        showStatus(error.message || 'Не удалось восстановить вложения', 'error');
     }
 }
 restoreFiles();
 
-function saveFilesToStorage() { localStorage.setItem('uploadedFiles', JSON.stringify(uploadedFiles)); }
+function saveFilesToStorage() {
+    try { localStorage.setItem('uploadedFiles', JSON.stringify(uploadedFiles.map(({ name, size, type, hash }) => ({ name, size, type, hash })))); }
+    catch (_) { showStatus('Не удалось сохранить черновик вложений', 'error'); }
+}
+
+function revokeFilePreview(file) {
+    if (file && typeof file.preview === 'string' && file.preview.startsWith('blob:')) URL.revokeObjectURL(file.preview);
+    if (file) file.preview = null;
+}
+function releaseFilePreviews(files) { files.forEach(revokeFilePreview); }
 
 function loadTheme() {
     const saved = localStorage.getItem('theme') || 'dark';
@@ -259,10 +290,8 @@ function get_selected_chatid() {
     return [...document.querySelectorAll('.chat-checkbox:checked')].map(cb => cb.value);
 }
 
-function get_array_files_name(files) { return files.map(file => file.name); }
-function get_array_files_size(files) { return files.map(file => file.size); }
+function get_array_attachment_ids(files) { return files.filter(file => file.id).map(file => Number(file.id)); }
 function get_array_files_type(files) { return files.map(file => file.type); }
-function get_array_files_unic_id(files) { return files.map(file => file.unic_id ? file.unic_id : 0); }
 function get_array_files_hashes(files) { return files.map(file => file.hash || '').filter(Boolean); }
 
 function clearEditCard() {
@@ -271,8 +300,17 @@ function clearEditCard() {
     editText.value = '';
     unicid.value = '';
     editFileInput.value = '';
+    releaseFilePreviews(editUploadedFiles);
     editUploadedFiles = [];
     renderFilesList(editFilesList, editFilesInfo, editUploadedFiles, removeUploadedEditFile);
+}
+
+function clearUploadedFiles() {
+    releaseFilePreviews(uploadedFiles);
+    uploadedFiles = [];
+    fileInput.value = '';
+    try { localStorage.removeItem('uploadedFiles'); } catch (_) { }
+    renderFilesList(filesList, filesInfo, uploadedFiles, removeUploadedFile);
 }
 
 /* ============================================================
@@ -357,7 +395,10 @@ function renderFilesList(listEl, infoEl, filesArray, removeCallback) {
 
 function renderChatsList(chats) {
     if (chats.length === 0) {
-        chatsList.innerHTML = '<div style="color: #999; text-align: center; padding: 20px;">Нет чатов. Добавьте первый.</div>';
+        chatsList.innerHTML = '<div class="migrated-style-97">Нет чатов. Добавьте первый.</div>';
+        const paginationInfo = document.getElementById('chatsPaginationInfo');
+        if (paginationInfo) paginationInfo.textContent = `Показано 0 из ${chatTotal}`;
+        updateSelectedCounter();
         return;
     }
     chatsList.innerHTML = '';
@@ -367,34 +408,53 @@ function renderChatsList(chats) {
         div.title = `Нажмите, чтобы выбрать чат: ${chat.address}`;
         div.style.cursor = 'pointer';
 
-        const html = `<label style="display: flex; align-items: center; justify-content: space-between; flex: 1; margin: 5px 6px; cursor: pointer;">
-                    <div style="display: flex; align-items: center">
+        const html = `<label class="migrated-style-98">
+                    <div class="migrated-style-99">
                         <input type="checkbox" value="${escapeHtml(chat.id)}" class="chat-checkbox" title="Поставить галочку">
-                        <div style="display: flex; align-items: flex-start; flex-direction: column;">
-                            <span style="padding: 4px 0px">${escapeHtml(chat.address)}</span>
-                            <p style="margin: 0px; padding: 5px 0px; font-size: 10px; font-weight: 600; border-top: solid var(--border-color) 1px">${escapeHtml(chat.uk)}</p>
+                        <div class="migrated-style-100">
+                            <span class="migrated-style-101">${escapeHtml(chat.address)}</span>
+                            <p class="migrated-style-102">${escapeHtml(chat.uk)}</p>
                         </div>
                     </div>
-                    <small style="color: #999;">(${escapeHtml(chat.id)})</small>
+                    <small class="migrated-style-103">(${escapeHtml(chat.id)})</small>
                 </label>`
 
         div.innerHTML = html;
+        const checkbox = div.querySelector('.chat-checkbox');
+        checkbox.checked = selectedChatIds.has(String(chat.id));
+        div.style.background = checkbox.checked ? 'rgba(88,166,255,0.15)' : '';
         chatsList.appendChild(div);
 
         div.addEventListener('click', () => {
             const checkbox = div.querySelector('.chat-checkbox');
             if (checkbox) {
                 div.style.background = checkbox.checked ? 'rgba(88,166,255,0.15)' : '';
+                if (checkbox.checked && !selectedChatIds.has(String(checkbox.value)) && selectedChatIds.size >= chatMaxRecipients) {
+                    checkbox.checked = false; div.style.background = ''; showStatus(`Достигнут лимит ${chatMaxRecipients} выбранных чатов`, 'error');
+                    return;
+                }
+                if (checkbox.checked) selectedChatIds.add(String(checkbox.value));
+                else selectedChatIds.delete(String(checkbox.value));
                 updateSelectedCounter();
             }
         });
     });
+    const paginationInfo = document.getElementById('chatsPaginationInfo');
+    if (paginationInfo) paginationInfo.textContent = `Показано ${chats.length} из ${chatTotal}${chatTotal > chatMaxRecipients ? ` · Лимит рассылки: ${chatMaxRecipients}` : ''}`;
+    const oldMore = document.getElementById('loadMoreChatsBtn');
+    if (oldMore) oldMore.remove();
+    if (chats.length < chatTotal) {
+        const more = document.createElement('button');
+        more.type = 'button'; more.id = 'loadMoreChatsBtn'; more.className = 'btn btn-outline load-more-button';
+        more.textContent = 'Загрузить ещё'; more.addEventListener('click', () => loadNextChatPage());
+        chatsList.appendChild(more);
+    }
     updateSelectedCounter();
 }
 
 function renderEditChatsList(chats, error = []) {
     if (chats.length === 0) {
-        editChatsList.innerHTML = '<div style="color: #999; text-align: center; padding: 20px;">Нет чатов. Добавьте первый.</div>';
+        editChatsList.innerHTML = '<div class="migrated-style-104">Нет чатов. Добавьте первый.</div>';
         return;
     }
     editChatsList.innerHTML = '';
@@ -409,17 +469,17 @@ function renderEditChatsList(chats, error = []) {
             div.title = `Нажмите, чтобы отредактировать: ${chat.address}`;
             div.style.cursor = 'pointer';
 
-            div.innerHTML = `<div style="display: flex; align-items: center; justify-content: space-between; flex: 1; margin: 5px 6px;">
-                        <div style="display: flex; align-items: center">
-                            <div style="display: flex; align-items: flex-start; flex-direction: column;">
-                                <span style="padding: 4px 0px">${escapeHtml(chat.address)}</span>
-                                <p style="margin: 0px; padding: 5px 0px; font-size: 10px; font-weight: 600; border-top: solid var(--border-color) 1px">${escapeHtml(chat.uk)}</p>
-                                <small style="color: #999;">(${escapeHtml(chat.id)})</small>
+            div.innerHTML = `<div class="migrated-style-105">
+                        <div class="migrated-style-106">
+                            <div class="migrated-style-107">
+                                <span class="migrated-style-108">${escapeHtml(chat.address)}</span>
+                                <p class="migrated-style-109">${escapeHtml(chat.uk)}</p>
+                                <small class="migrated-style-110">(${escapeHtml(chat.id)})</small>
                             </div>
                         </div>
-                        <div style="display: flex; align-items: flex-start; flex-direction: column;">
-                            <button class="btn btn-danger delete-chat-btn" data-id="${escapeHtml(chat.id)}" title="Удалить этот чат" style="padding:4px 12px; margin: 4px; font-size:12px;">Удалить</button>
-                            <a href="https://web.max.ru/${encodeURIComponent(chat.id)}" target="_blank" class="btn btn-outline" title="Открыть чат в MAX" style="padding:4px 12px; margin: 4px; font-size:12px;">Перейти</a>
+                        <div class="migrated-style-111">
+                            <button class="btn btn-danger delete-chat-btn migrated-style-112" data-id="${escapeHtml(chat.id)}" title="Удалить этот чат">Удалить</button>
+                            <a href="https://web.max.ru/${encodeURIComponent(chat.id)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline migrated-style-113" title="Открыть чат в MAX">Перейти</a>
                         </div>
                     </div>`
 
@@ -432,18 +492,18 @@ function renderEditChatsList(chats, error = []) {
             div.title = `Чат с ошибкой: ${chat.address}`;
             div.style.cursor = 'pointer';
 
-            div.innerHTML = `<div style="display: flex; align-items: center; justify-content: space-between; flex: 1; padding: 5px 6px; border-left: 3px solid #c32c29; border-radius: 6px;">
-                        <div style="display: flex; align-items: center;">
-                            <div style="display: flex; align-items: flex-start; flex-direction: column;">
-                                <span style="padding: 4px 0px">${escapeHtml(chat.address)}</span>
-                                <p style="margin: 0px; padding: 5px 0px; font-size: 10px; font-weight: 600; border-top: solid var(--border-color) 1px">${escapeHtml(chat.uk)}</p>
-                                <small style="color: #999;">(${escapeHtml(chat.id)})</small>
-                                <small style="color: #c32c29;">Бота нет в чате</small>
+            div.innerHTML = `<div class="migrated-style-114">
+                        <div class="migrated-style-115">
+                            <div class="migrated-style-116">
+                                <span class="migrated-style-117">${escapeHtml(chat.address)}</span>
+                                <p class="migrated-style-118">${escapeHtml(chat.uk)}</p>
+                                <small class="migrated-style-119">(${escapeHtml(chat.id)})</small>
+                                <small class="migrated-style-120">Бота нет в чате</small>
                             </div>
                         </div>
-                        <div style="display: flex; align-items: flex-start; flex-direction: column;">
-                            <button class="btn btn-danger delete-chat-btn" data-id="${escapeHtml(chat.id)}" title="Удалить этот чат" style="padding:4px 12px; margin: 4px; font-size:12px;">Удалить</button>
-                            <a href="https://web.max.ru/${encodeURIComponent(chat.id)}" target="_blank" class="btn btn-outline" title="Открыть чат в MAX" style="padding:4px 12px; margin: 4px; font-size:12px;">Перейти</a>
+                        <div class="migrated-style-121">
+                            <button class="btn btn-danger delete-chat-btn migrated-style-122" data-id="${escapeHtml(chat.id)}" title="Удалить этот чат">Удалить</button>
+                            <a href="https://web.max.ru/${encodeURIComponent(chat.id)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline migrated-style-123" title="Открыть чат в MAX">Перейти</a>
                         </div>
                     </div>`
 
@@ -471,7 +531,7 @@ function renderEditChatsList(chats, error = []) {
             const id = btn.dataset.id;
             showConfirm('Удалить этот чат из базы данных?', async () => {
                 try {
-                    const response = await fetch('/db/delete_chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chatid: id }) });
+                    const response = await api('/db/delete_chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chatid: id }) });
                     const data = await response.json();
                     if (data.success) {
                         showStatus('Чат удален успешно', 'success');
@@ -486,7 +546,7 @@ function renderEditChatsList(chats, error = []) {
 function renderMessagesList(messages) {
     messagesList.innerHTML = '';
     if (!messages || messages.length === 0) {
-        messagesList.innerHTML = '<p style="color: var(--text-secondary); text-align:center; padding:20px 0;">В истории нет сообщений</p>';
+        messagesList.innerHTML = '<p class="migrated-style-124">В истории нет сообщений</p>';
         return;
     }
     messages.forEach(msg => {
@@ -505,25 +565,25 @@ function renderMessagesList(messages) {
             editUploadedFiles = [];
             if (msg.attachments) {
                 msg.attachments.forEach(file => {
-                    editUploadedFiles.push({ type: file.type, name: file.name, size: file.size, unic_id: msg.unic_id });
+                    editUploadedFiles.push({ id: file.id, type: file.type, name: file.name, size: file.size, unic_id: msg.unic_id });
                 });
             }
             renderFilesList(editFilesList, editFilesInfo, editUploadedFiles, removeUploadedEditFile);
             editFileInput.value = '';
         });
 
-        let html = `<div style="display:flex; justify-content:space-between; align-items:flex-start;">
-            <div style="flex:1; margin-right:12px;">
-                <div style="font-weight:500; margin-bottom:4px;">${escapeHtml(msg.text)}</div>`;
+        let html = `<div class="migrated-style-125">
+            <div class="migrated-style-126">
+                <div class="migrated-style-127">${escapeHtml(msg.text)}</div>`;
         if (msg.attachments && msg.attachments.length > 0) {
-            html += `<div style="font-size:12px; color:var(--text-secondary);">📎 Вложений: ${msg.attachments.length} (${msg.attachments.map(a => escapeHtml(a.name)).join(', ')})</div>`;
+            html += `<div class="migrated-style-128">📎 Вложений: ${msg.attachments.length} (${msg.attachments.map(a => escapeHtml(a.name)).join(', ')})</div>`;
         } else {
-            html += `<div style="font-size:12px; color:var(--text-secondary);">Без вложений</div>`;
+            html += `<div class="migrated-style-129">Без вложений</div>`;
         }
-        html += `<div style="font-size:11px; color:var(--text-secondary); margin-top:4px;">Создано: ${escapeHtml(msg.date)}</div>
+        html += `<div class="migrated-style-130">Создано: ${escapeHtml(msg.date)}</div>
             </div>
-            <div style="display:flex; gap:8px; flex-shrink:0;">
-                <button class="btn btn-danger delete-unique-btn" data-id="${escapeHtml(msg.unic_id)}" title="Удалить это сообщение из всех чатов" style="padding:4px 12px; font-size:12px;">Удалить</button>
+            <div class="migrated-style-131">
+                <button class="btn btn-danger delete-unique-btn migrated-style-132" data-id="${escapeHtml(msg.unic_id)}" title="Удалить это сообщение из всех чатов">Удалить</button>
             </div>
         </div>`;
         div.innerHTML = html;
@@ -534,13 +594,14 @@ function renderMessagesList(messages) {
         btn.addEventListener('click', async (e) => {
             e.stopPropagation();
             const id = Number(btn.dataset.id);
+            if (hasPendingMessageOperation(id)) { showStatus('Для этой записи уже выполняется операция', 'error', 6000); return; }
             showConfirm('Удалить это сообщение из всех чатов?', async () => {
                 try {
-                    const response = await fetch('/api/delete-message', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ unic_id: id }) });
+                    const response = await api('/api/delete-message', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ unic_id: id }) });
                     const data = await response.json();
                     if (data.success) {
-                        showStatus('Сообщения удалены успешно', 'success');
-                        loadMessages(); clearEditCard();
+                        saveMessageOperation(data.id, id, 'delete');
+                        showStatus('Операция удаления поставлена в очередь', 'success');
                     } else { showStatus('' + data.error, 'error'); }
                 } catch (err) { showStatus('Ошибка сети', 'error'); }
             });
@@ -550,7 +611,7 @@ function renderMessagesList(messages) {
     if (messages.length < messagesTotal) {
         const moreBtn = document.createElement('button');
         moreBtn.className = 'btn btn-secondary';
-        moreBtn.style.cssText = 'display:block; margin:16px auto 4px; padding:8px 20px;';
+        moreBtn.classList.add('load-more-button');
         moreBtn.textContent = 'Показать ещё';
         moreBtn.addEventListener('click', () => loadMessages(false));
         messagesList.appendChild(moreBtn);
@@ -558,12 +619,14 @@ function renderMessagesList(messages) {
 }
 
 function removeUploadedFile(index) {
+    revokeFilePreview(uploadedFiles[index]);
     uploadedFiles.splice(index, 1);
     renderFilesList(filesList, filesInfo, uploadedFiles, removeUploadedFile);
     saveFilesToStorage();
 }
 
 function removeUploadedEditFile(index) {
+    revokeFilePreview(editUploadedFiles[index]);
     editUploadedFiles.splice(index, 1);
     renderFilesList(editFilesList, editFilesInfo, editUploadedFiles, removeUploadedEditFile);
 }
@@ -571,21 +634,29 @@ function removeUploadedEditFile(index) {
 /* ============================================================
    7. API-ЗАПРОСЫ
    ============================================================ */
-async function loadChats() {
+async function loadChatPage(offset = 0, reset = true) {
     try {
-        const response = await fetch(`/db/get_search?limit=${CHATS_PAGE_SIZE}&offset=0`);
+        const params = new URLSearchParams(chatQuery);
+        params.set('limit', String(CHATS_PAGE_SIZE)); params.set('offset', String(offset));
+        const response = await api(`/db/get_search?${params.toString()}`);
         const data = await response.json();
-        chats = data.chats || [];
-        renderChatsList(chats);
-    } catch (error) { chatsList.innerHTML = '<div style="color: red; text-align: center; padding: 20px;">Ошибка загрузки чатов</div>'; }
+        if (!response.ok) throw new Error(data.error || 'Не удалось загрузить чаты');
+        const page = data.chats || [];
+        loadedChats = reset ? page : loadedChats.concat(page);
+        chatTotal = Number(data.total) || 0;
+        chatMaxRecipients = Number(data.max_recipients) || chatMaxRecipients;
+        renderChatsList(loadedChats);
+    } catch (error) { chatsList.innerHTML = '<div class="migrated-style-133">Ошибка загрузки чатов</div>'; showStatus(error.message, 'error'); }
 }
+async function loadChats() { chatQuery = new URLSearchParams(); selectedChatIds.clear(); await loadChatPage(0, true); }
+async function loadNextChatPage() { await loadChatPage(loadedChats.length, false); }
 
 async function loadMessages(reset = true) {
     if (messagesLoading) return;
     messagesLoading = true;
     try {
         const offset = reset ? 0 : messages.length;
-        const response = await fetch(`/db/get_messages?limit=${MESSAGES_PAGE_SIZE}&offset=${offset}`);
+        const response = await api(`/db/get_messages?limit=${MESSAGES_PAGE_SIZE}&offset=${offset}`);
         const data = await response.json();
         if (!response.ok) throw new Error(data.error || 'Ошибка загрузки сообщений');
         const page = data.messages || [];
@@ -593,55 +664,56 @@ async function loadMessages(reset = true) {
         messages = reset ? page : messages.concat(page);
         renderMessagesList(messages);
     } catch (error) {
-        messagesList.innerHTML = '<div style="color: red; text-align: center; padding: 20px;">Ошибка загрузки сообщений</div>';
+        messagesList.innerHTML = '<div class="migrated-style-134">Ошибка загрузки сообщений</div>';
     } finally {
         messagesLoading = false;
     }
 }
 
-async function loadSearchChats() {
-    const body = {
-        chatid: document.getElementById('searchChatId').value.trim(),
-        street: document.getElementById('searchChatAddress').value.trim(),
-        house: document.getElementById('searchChatHouse').value.trim(),
-        uk: document.getElementById('searchChatUk').value.trim()
+function chatSearchParams(ids) {
+    const params = new URLSearchParams();
+    const filters = {
+        chatid: document.getElementById(ids.chatid).value.trim(),
+        street: document.getElementById(ids.street).value.trim(),
+        house: document.getElementById(ids.house).value.trim(),
+        uk: document.getElementById(ids.uk).value.trim()
     };
-    try {
-        const response = await fetch('/db/get_search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-        const data = await response.json();
-        chats = data.chats || [];
-        renderChatsList(chats);
-    } catch (error) { chatsList.innerHTML = '<div style="color: red; text-align: center; padding: 20px;">Ошибка загрузки чатов</div>'; }
+    Object.entries(filters).forEach(([key, value]) => { if (value) params.set(key, value); });
+    return params;
+}
+
+async function loadSearchChats() {
+    chatQuery = chatSearchParams({
+        chatid: 'searchChatId', street: 'searchChatAddress', house: 'searchChatHouse', uk: 'searchChatUk'
+    });
+    selectedChatIds.clear();
+    await loadChatPage(0, true);
 }
 
 async function loadEditSearchChats(error = []) {
-    const body = {
-        chatid: document.getElementById('editSearchChatId').value.trim(),
-        street: document.getElementById('editSearchChatAddress').value.trim(),
-        house: document.getElementById('editSearchChatHouse').value.trim(),
-        uk: document.getElementById('editSearchChatUk').value.trim()
-    };
     if (!Array.isArray(error)) error = [];
-
+    let params = new URLSearchParams();
     if (error.length > 0) {
-        body.chatid = false; body.street = false; body.house = false; body.uk = false;
         selectErrorBtn.style.display = 'block';
     } else {
         selectErrorBtn.style.display = 'none';
+        params = chatSearchParams({
+            chatid: 'editSearchChatId', street: 'editSearchChatAddress', house: 'editSearchChatHouse', uk: 'editSearchChatUk'
+        });
     }
 
     try {
-        const response = await fetch('/db/get_search', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        const response = await api(`/db/get_search?${params.toString()}`);
         const data = await response.json();
-        chats = data.chats || [];
-        renderEditChatsList(chats, error);
+        const editChats = data.chats || [];
+        renderEditChatsList(editChats, error);
         editChatCard.style.display = 'none';
-    } catch (err) { editChatsList.innerHTML = '<div style="color: red; text-align: center; padding: 20px;">Ошибка загрузки чатов</div>'; }
+    } catch (err) { editChatsList.innerHTML = '<div class="migrated-style-135">Ошибка загрузки чатов</div>'; }
 }
 
 async function add_chat(chatid, street, address, house, uk) {
     try {
-        const response = await fetch('/db/add_chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chatid, street, address, house, uk }) });
+        const response = await api('/db/add_chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chatid, street, address, house, uk }) });
         const result = await response.json();
         if (result.success && result.add) showStatus('Чат добавлен успешно', 'success');
         else if (result.success && !result.add) showStatus('Чат уже существует', 'info');
@@ -651,7 +723,7 @@ async function add_chat(chatid, street, address, house, uk) {
 
 async function edit_chat(chatid, street, address, house, uk) {
     try {
-        const response = await fetch('/db/edit_chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chatid, street, address, house, uk }) });
+        const response = await api('/db/edit_chat', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ chatid, street, address, house, uk }) });
         const result = await response.json();
         if (result.success) showStatus('Чат изменен успешно', 'success');
         else showStatus('' + result.error, 'error');
@@ -665,13 +737,24 @@ const MAX_FILE_SIZE = { image: 50 * 1024 * 1024, video: 250 * 1024 * 1024, file:
 
 function uploadFileWithProgress(file, fileName, onProgress) {
     return new Promise((resolve, reject) => {
-        const xhr = new XMLHttpRequest();
-        xhr.open('POST', '/api/upload_file');
-        xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total); };
-        xhr.upload.onload = () => onProgress && onProgress(file.size, file.size);
-        xhr.onload = () => { try { resolve(JSON.parse(xhr.responseText)); } catch (err) { reject(new Error('Некорректный JSON: ' + err.message)); } };
-        xhr.onerror = () => reject(new Error('Ошибка сети'));
-        const formData = new FormData(); formData.append('file', file, fileName); xhr.send(formData);
+        const send = async retry => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', '/api/upload_file'); xhr.withCredentials = true;
+            try { xhr.setRequestHeader('X-CSRF-Token', await getCsrfToken(Boolean(retry))); }
+            catch (error) { reject(error); return; }
+            xhr.upload.onprogress = e => { if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total); };
+            xhr.upload.onload = () => onProgress && onProgress(file.size, file.size);
+            xhr.onload = () => {
+                let data = {}; try { data = JSON.parse(xhr.responseText); } catch (_) { }
+                if (xhr.status === 403 && !retry && data.code === 'csrf_invalid') { send(true); return; }
+                if (xhr.status === 401) { window.location.assign('/login'); reject(new Error('Требуется войти в систему')); return; }
+                if (xhr.status < 200 || xhr.status >= 300) { reject(new Error(data.error || (xhr.status === 413 ? 'Файл слишком большой.' : xhr.status === 429 ? 'Слишком много запросов.' : xhr.status >= 500 ? 'Сервис временно недоступен.' : `Ошибка загрузки (${xhr.status}).`))); return; }
+                resolve(data);
+            };
+            xhr.onerror = () => reject(new Error('Сеть недоступна. Проверьте подключение.'));
+            const formData = new FormData(); formData.append('file', file, fileName); xhr.send(formData);
+        };
+        send(false);
     });
 }
 
@@ -813,7 +896,7 @@ async function importExcelFile() {
     try {
         // Сначала предпросмотр: сервер считает added/updated, но не пишет.
         const previewForm = new FormData(); previewForm.append('file', file); previewForm.append('confirm', 'false');
-        const previewResp = await fetch('/api/import/excel', { method: 'POST', body: previewForm });
+        const previewResp = await api('/api/import/excel', { method: 'POST', body: previewForm });
         const preview = await previewResp.json().catch(() => ({}));
         if (!previewResp.ok || preview.success === false) {
             showStatus(`❌ ${preview.error || 'Ошибка чтения файла'}`, 'error');
@@ -822,7 +905,7 @@ async function importExcelFile() {
                 // Подтверждение: повторяем тот же файл с confirm=true.
                 const applyForm = new FormData(); applyForm.append('file', file); applyForm.append('confirm', 'true');
                 try {
-                    const resp = await fetch('/api/import/excel', { method: 'POST', body: applyForm });
+                    const resp = await api('/api/import/excel', { method: 'POST', body: applyForm });
                     const data = await resp.json().catch(() => ({}));
                     if (!resp.ok || data.success === false) showStatus(`❌ ${data.error || 'Ошибка импорта'}`, 'error');
                     else showStatus(`✅ Импортировано строк: ${data.rows} (добавлено ${data.added}, обновлено ${data.updated})`, 'success');
@@ -840,14 +923,15 @@ function exportExcelFile() { window.location.href = `/api/export/excel?table=cha
 /* ============================================================
    9. ОТПРАВКА / РЕДАКТИРОВАНИЕ СООБЩЕНИЙ
    ============================================================ */
-async function sendMessage(chatId, text, names, sizes, type, hashes) {
-    const delay = parseInt(localStorage.getItem('defaultDelay')) || 1000;
-    const data = { chatid: chatId, text: text, names: names, sizes: sizes, types: type, hashes: hashes || [], delay: delay };
+async function sendMessage(chatId, text, hashes) {
+    const delay = getDefaultDelay();
+    const data = { chatid: chatId, text: text, hashes: hashes || [], delay: delay };
 
     sendButton.disabled = true; selectAllBtn.disabled = true;
     try {
         const result = await runTask('/api/send-message', data);
         if (result.success) {
+            clearUploadedFiles();
             showStatus(`✅ Рассылка запущена (${result.count} чатов)`, 'success', 6000);
         } else {
             showStatus('❌ ' + result.error, 'error', 30000);
@@ -856,12 +940,13 @@ async function sendMessage(chatId, text, names, sizes, type, hashes) {
     sendButton.disabled = false; selectAllBtn.disabled = false;
 }
 
-async function editMessage(message, names, sizes, type, unic_id, file_unic_id, hashes) {
-    const data = { unic_id, text: message, names, sizes, types: type, file_unic_id, hashes: hashes || [] };
+async function editMessage(message, unic_id, keep_attachment_ids, hashes) {
+    if (hasPendingMessageOperation(unic_id)) { showStatus('Для этой записи уже выполняется операция', 'error', 6000); return; }
+    const data = { unic_id, text: message, keep_attachment_ids, hashes: hashes || [] };
     editSendButton.disabled = true;
     try {
         const result = await runTask('/api/edit-message', data);
-        if (result.success) showStatus('✅ Сообщения отредактированы', 'success');
+        if (result.success) { saveMessageOperation(result.id, unic_id, 'edit'); showStatus('Операция редактирования поставлена в очередь', 'success'); }
         else showStatus('❌ ' + result.error, 'error');
     } catch (error) { showStatus('❌ Нет соединения с сервером', 'error'); }
     editSendButton.disabled = false;
@@ -971,9 +1056,10 @@ function closePreview() { closeModal(previewModal); }
    ============================================================ */
 async function logout() {
     // Черновик и список файлов не должны переживать выход из аккаунта.
+    releaseFilePreviews(uploadedFiles); releaseFilePreviews(editUploadedFiles);
     try { localStorage.removeItem('draftText'); localStorage.removeItem('uploadedFiles'); } catch (e) { }
     try {
-        const resp = await fetch('/api/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
+        const resp = await api('/api/logout', { method: 'POST', credentials: 'same-origin', headers: { 'Accept': 'application/json' } });
         if (!resp.ok) { const data = await resp.json().catch(() => ({})); throw new Error(data.error || ('HTTP ' + resp.status)); }
     } catch (err) { console.error('Ошибка выхода:', err.message); }
     window.location.href = '/login';
@@ -988,6 +1074,45 @@ function hideProgress(delay = 2000) {
 }
 
 let currentBroadcastId = 0;
+let currentMessageOperationId = 0;
+
+function savedMessageOperations() {
+    try { const value = JSON.parse(localStorage.getItem('messageOperations') || '{}'); return value && typeof value === 'object' ? value : {}; }
+    catch (_) { localStorage.removeItem('messageOperations'); return {}; }
+}
+function saveMessageOperation(id, unicId, task) {
+    const items = savedMessageOperations(); items[String(id)] = { id: Number(id), unic_id: Number(unicId), task };
+    localStorage.setItem('messageOperations', JSON.stringify(items));
+}
+function forgetMessageOperation(id) {
+    const items = savedMessageOperations(); delete items[String(id)]; localStorage.setItem('messageOperations', JSON.stringify(items));
+}
+function hasPendingMessageOperation(unicId) {
+    return Object.values(savedMessageOperations()).some(item => Number(item.unic_id) === Number(unicId));
+}
+async function restoreMessageOperations() {
+    for (const item of Object.values(savedMessageOperations())) {
+        try {
+            const resp = await api(`/api/message-operation?id=${encodeURIComponent(item.id)}`);
+            if (!resp.ok) { forgetMessageOperation(item.id); continue; }
+            const data = await resp.json();
+            if (!data.success) { forgetMessageOperation(item.id); continue; }
+            const op = data.operation;
+            if (['pending', 'running'].includes(op.status) || op.status === 'partial' || op.status === 'failed') {
+                currentMessageOperationId = Number(op.id); showProgress();
+                updateProgress({ type: ['partial', 'failed'].includes(op.status) ? 'error' : 'progress', task: op.kind, id: op.id, current: op.current, total: op.total, failed: op.failed, status: op.status, message: ['partial', 'failed'].includes(op.status) ? 'Операция завершилась с ошибками' : `Выполняется: ${op.current} из ${op.total}` });
+                renderMessageOperationErrors(data.targets || []);
+            } else { forgetMessageOperation(item.id); }
+        } catch (_) { /* Keep the id for the next page load. */ }
+    }
+}
+function renderMessageOperationErrors(targets) {
+    const list = document.getElementById('progress-errors');
+    if (!list) return;
+    const failed = targets.filter(target => target.status === 'error');
+    list.replaceChildren(); list.style.display = failed.length ? 'block' : 'none';
+    failed.forEach(target => { const li = document.createElement('li'); li.textContent = `${target.mid}: ${target.error || 'ошибка обработки'}`; list.appendChild(li); });
+}
 
 function renderProgressActions(ev) {
     const cancelBtn = document.getElementById('progress-cancel-btn');
@@ -998,15 +1123,17 @@ function renderProgressActions(ev) {
     const finished = ev.type === 'done' || ev.type === 'error';
     const failed = Number(ev.failed) || 0;
 
-    const showCancel = isBroadcast && !finished && currentBroadcastId > 0;
-    const showRetry = isBroadcast && finished && currentBroadcastId > 0 && failed > 0;
+    const isMessageOperation = ev.task === 'edit' || ev.task === 'delete';
+    const showCancel = (isBroadcast && !finished && currentBroadcastId > 0) || (isMessageOperation && !finished && currentMessageOperationId > 0);
+    const showRetry = (isBroadcast && finished && currentBroadcastId > 0 && failed > 0) || (isMessageOperation && finished && currentMessageOperationId > 0 && failed > 0);
 
     cancelBtn.style.display = showCancel ? 'inline-flex' : 'none';
     retryBtn.style.display = showRetry ? 'inline-flex' : 'none';
 }
 
 function updateProgress(ev) {
-    if (ev.id) currentBroadcastId = Number(ev.id);
+    if (ev.id && (ev.task === 'edit' || ev.task === 'delete')) currentMessageOperationId = Number(ev.id);
+    else if (ev.id) currentBroadcastId = Number(ev.id);
 
     const msg = document.getElementById('progress-message');
     const bar = document.getElementById('progress-bar');
@@ -1019,33 +1146,75 @@ function updateProgress(ev) {
     bar.setAttribute('aria-valuenow', String(Math.round(percent)));
     bar.style.background = ev.type === 'error' ? '#e53935' : '#4CAF50';
     renderProgressActions(ev);
+    const retryBtn = document.getElementById('progress-retry-btn');
+    if (retryBtn) retryBtn.dataset.task = ev.task || '';
+    if ((ev.task === 'edit' || ev.task === 'delete') && ev.type !== 'progress') {
+        api(`/api/message-operation?id=${encodeURIComponent(ev.id)}`).then(resp => resp.ok ? resp.json() : null)
+            .then(data => { if (data && data.success) renderMessageOperationErrors(data.targets || []); }).catch(() => {});
+        if (ev.status === 'completed' || ev.status === 'cancelled') forgetMessageOperation(ev.id);
+    }
+}
+
+function handleProgressEvent(ev) {
+    if (ev.type === 'progress') {
+        showProgress(); updateProgress(ev);
+    } else if (ev.type === 'done') {
+        updateProgress(ev); hideProgress();
+        if (ev.task === 'send' || ev.task === 'schedule' || ev.task === 'edit' || ev.task === 'delete') loadMessages();
+        if (ev.task === 'schedule') loadScheduledList();
+    } else if (ev.type === 'error') {
+        updateProgress(ev); hideProgress(Number(ev.failed) > 0 ? 30000 : 2000);
+        if (ev.task === 'schedule') loadScheduledList();
+        if (ev.task === 'edit' || ev.task === 'delete') loadMessages();
+    }
 }
 
 if (!mustChangePassword) {
-const globalEvents = new EventSource('/api/events');
-
-globalEvents.onmessage = (e) => {
-    const ev = JSON.parse(e.data);
-
-    if (ev.type === 'progress') {
-        showProgress();
-        updateProgress(ev);
-    } else if (ev.type === 'done') {
-        updateProgress(ev);
-        hideProgress();
-        if (ev.task === 'send' || ev.task === 'schedule') loadMessages();
-        if (ev.task === 'schedule') loadScheduledList();
-    } else if (ev.type === 'error') {
-        updateProgress(ev);
-        hideProgress(Number(ev.failed) > 0 ? 30000 : 2000);
-        if (ev.task === 'schedule') loadScheduledList();
+    restoreMessageOperations();
+    const connectionStatus = document.getElementById('connectionStatus');
+    const setConnection = (state, text) => {
+        if (connectionStatus) { connectionStatus.dataset.state = state; connectionStatus.textContent = text; }
+    };
+    let retryDelay = 1000;
+    const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+    async function consumeEvents() {
+        const response = await api('/api/events', { headers: { Accept: 'text/event-stream' } });
+        if (response.status === 429) {
+            const data = await response.json().catch(() => ({}));
+            setConnection('rate-limited', data.error || 'Лимит подключений: обновите страницу позже');
+            return false;
+        }
+        if (!response.ok || !response.body) throw new Error('Поток событий недоступен');
+        setConnection('connected', 'События подключены');
+        const connectedAt = Date.now();
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+            const { value, done } = await reader.read();
+            if (done) throw new Error('Поток событий завершился');
+            if (Date.now() - connectedAt >= 30000) retryDelay = 1000;
+            buffer += decoder.decode(value, { stream: true });
+            const frames = buffer.split(/\r?\n\r?\n/);
+            buffer = frames.pop() || '';
+            for (const frame of frames) {
+                const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5).trim()).join('\n');
+                if (data) { try { handleProgressEvent(JSON.parse(data)); } catch (_) { } }
+            }
+        }
     }
-};
-
-globalEvents.onerror = () => {
-    console.warn('SSE отвалился, браузер попробует переподключиться автоматически...');
-};
-
+    (async function connectEvents() {
+        while (true) {
+            try {
+                const retry = await consumeEvents();
+                if (retry === false) return;
+            } catch (error) {
+                setConnection('reconnecting', 'Нет связи с событиями · повторное подключение…');
+                await wait(retryDelay);
+                retryDelay = Math.min(retryDelay * 2, 30000);
+            }
+        }
+    })();
 }
 
 const progressCancelBtn = document.getElementById('progress-cancel-btn');
@@ -1053,16 +1222,18 @@ const progressRetryBtn = document.getElementById('progress-retry-btn');
 
 if (progressCancelBtn) {
     progressCancelBtn.addEventListener('click', async () => {
-        if (!currentBroadcastId) return;
+        const task = document.getElementById('progress-retry-btn').dataset.task;
+        const isMessageOperation = task === 'edit' || task === 'delete';
+        if (isMessageOperation ? !currentMessageOperationId : !currentBroadcastId) return;
         progressCancelBtn.disabled = true;
         try {
-            const resp = await fetch('/api/broadcast/cancel', {
+            const resp = await api(isMessageOperation ? '/api/message-operation/cancel' : '/api/broadcast/cancel', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: currentBroadcastId }),
+                body: JSON.stringify({ id: isMessageOperation ? currentMessageOperationId : currentBroadcastId }),
             });
             const data = await resp.json();
-            if (data.success) showStatus('✅ Рассылка отменяется', 'success', 6000);
+            if (data.success) showStatus(isMessageOperation ? 'Операция отменяется' : 'Рассылка отменяется', 'success', 6000);
             else showStatus('❌ ' + data.error, 'error', 8000);
         } catch (err) { showStatus('❌ Нет соединения с сервером', 'error'); }
         progressCancelBtn.disabled = false;
@@ -1071,17 +1242,19 @@ if (progressCancelBtn) {
 
 if (progressRetryBtn) {
     progressRetryBtn.addEventListener('click', async () => {
-        if (!currentBroadcastId) return;
+        const task = progressRetryBtn.dataset.task;
+        const isMessageOperation = task === 'edit' || task === 'delete';
+        if (isMessageOperation ? !currentMessageOperationId : !currentBroadcastId) return;
         progressRetryBtn.disabled = true;
         try {
-            const resp = await fetch('/api/broadcast/retry', {
+            const resp = await api(isMessageOperation ? '/api/message-operation/retry' : '/api/broadcast/retry', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ id: currentBroadcastId }),
+                body: JSON.stringify({ id: isMessageOperation ? currentMessageOperationId : currentBroadcastId }),
             });
             const data = await resp.json();
             if (data.success) {
-                showStatus(`✅ Повтор запущен (${data.retried} чатов)`, 'success', 6000);
+                showStatus(isMessageOperation ? 'Повтор ошибок запущен' : `✅ Повтор запущен (${data.retried} чатов)`, 'success', 6000);
                 progressRetryBtn.style.display = 'none';
             } else {
                 showStatus('❌ ' + data.error, 'error', 8000);
@@ -1095,7 +1268,7 @@ async function runTask(url, payload) {
     showProgress();
     updateProgress({ current: 0, total: 1, message: 'Подготовка...', type: 'progress' });
 
-    const resp = await fetch(url, {
+    const resp = await api(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
@@ -1130,15 +1303,16 @@ function toScheduleUTC(value) {
     return isNaN(date.getTime()) ? value : date.toISOString();
 }
 
-async function scheduleMessage(chatId, text, names, sizes, type, hashes, scheduledAtValue) {
-    const delay = parseInt(localStorage.getItem('defaultDelay')) || 1000;
-    const data = { chatid: chatId, text, names, sizes, types: type, hashes: hashes || [], scheduled_at: toScheduleUTC(scheduledAtValue), delay: delay };
+async function scheduleMessage(chatId, text, hashes, scheduledAtValue) {
+    const delay = getDefaultDelay();
+    const data = { chatid: chatId, text, hashes: hashes || [], scheduled_at: toScheduleUTC(scheduledAtValue), delay: delay };
 
     sendButton.disabled = true; selectAllBtn.disabled = true;
     try {
-        const resp = await fetch('/api/schedule-message', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+        const resp = await api('/api/schedule-message', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
         const result = await resp.json();
         if (resp.ok && result.success) {
+            clearUploadedFiles();
             const when = result.scheduled_at ? new Date(result.scheduled_at).toLocaleString('ru-RU') : '';
             showStatus(`✅ Запланировано на ${when} (${result.count} чатов)`, 'success', 6000);
             scheduledAt.value = ''; scheduleToggle.checked = false; scheduleInput.classList.add('hidden');
@@ -1156,7 +1330,7 @@ function formatScheduledAt(value) {
 
 async function loadScheduledList() {
     try {
-        const resp = await fetch('/db/get_scheduled', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ok: true }) });
+        const resp = await api('/db/get_scheduled');
         const data = await resp.json();
         renderScheduledList(data.scheduled || []);
     } catch (err) { console.error('loadScheduledList:', err); }
@@ -1165,7 +1339,7 @@ async function loadScheduledList() {
 function renderScheduledList(items) {
     scheduledList.innerHTML = '';
     if (!items || items.length === 0) {
-        scheduledList.innerHTML = '<p style="color: var(--text-secondary); text-align:center; padding:20px 0;">Нет запланированных задач</p>';
+        scheduledList.innerHTML = '<p class="migrated-style-136">Нет запланированных задач</p>';
         return;
     }
 
@@ -1194,15 +1368,15 @@ function renderScheduledList(items) {
 
         // ОБОРАЧИВАЕМ СТАТУС В ПЛАШКУ С КЛАССОМ
         div.innerHTML = `
-            <div style="flex:1; cursor: default;">
-                <div style="font-weight:600; font-size:13px;">${escapeHtml(formatScheduledAt(item.scheduled_at))}</div>
-                <div style="font-size:12px; color:var(--text-secondary);">${escapeHtml(preview)}</div>
+            <div class="migrated-style-137">
+                <div class="migrated-style-138">${escapeHtml(formatScheduledAt(item.scheduled_at))}</div>
+                <div class="migrated-style-139">${escapeHtml(preview)}</div>
                 <div class="schedule-status ${['pending','sending','sent','error'].includes(item.status) ? item.status : 'error'}">
                     ${statusMap[item.status] || escapeHtml(item.status)} • чатов: ${count}
                 </div>
             </div>
             ${(item.status === 'pending' || item.status === 'error')
-                ? `<button class="btn btn-danger del-sched-btn" data-id="${escapeHtml(item.id)}" title="Удалить эту задачу из расписания" style="padding:4px 10px; font-size:12px; position:relative; z-index:10;">
+                ? `<button class="btn btn-danger del-sched-btn migrated-style-140" data-id="${escapeHtml(item.id)}" title="Удалить эту задачу из расписания">
                      <icon name="x"></icon>
                    </button>`
                 : ''}
@@ -1216,7 +1390,7 @@ function renderScheduledList(items) {
             const id = Number(btn.dataset.id);
             showConfirm('Удалить запланированную рассылку?', async () => {
                 try {
-                    const resp = await fetch('/db/delete_scheduled', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
+                    const resp = await api('/db/delete_scheduled', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id }) });
                     const data = await resp.json();
                     if (data.success) { showStatus('✅ Рассылка удалена', 'success'); loadScheduledList(); }
                     else { showStatus('❌ ' + data.error, 'error'); }
@@ -1244,8 +1418,16 @@ confirmModal.addEventListener('click', (e) => { if (e.target === confirmModal) {
    15. НАСТРОЙКИ И БЕЗОПАСНОСТЬ
    ============================================================ */
 // Открытие окна настроек
+function getDefaultDelay() {
+    let raw;
+    try { raw = localStorage.getItem('defaultDelay'); } catch (_) { raw = null; }
+    if (raw === null || !/^(0|[1-9]\d*)$/.test(raw)) return 1000;
+    const value = Number.parseInt(raw, 10);
+    return Number.isFinite(value) && value >= 0 && value <= 60000 ? value : 1000;
+}
+
 settingsBtn.addEventListener('click', () => {
-    let savedDelay = parseInt(localStorage.getItem('defaultDelay')) || 1000;
+    let savedDelay = getDefaultDelay();
     settingsDefaultDelay.value = savedDelay;
     openModal(settingsModal);
 });
@@ -1287,27 +1469,12 @@ loadTheme();
 
 // АВТОСОХРАНЕНИЕ ЗАДЕРЖКИ
 function autoSaveDelay() {
-    let val = parseInt(settingsDefaultDelay.value);
-    let savedVal = parseInt(localStorage.getItem('defaultDelay')) || 1000;
-
-    // Если ввели пустоту или буквы
-    if (isNaN(val)) {
-        val = 1000;
-        settingsDefaultDelay.value = 1000;
-    }
-    // Ограничиваем рамки
-    if (val < 500) {
-        val = 500;
-        settingsDefaultDelay.value = 500;
-    } else if (val > 2000) {
-        val = 2000;
-        settingsDefaultDelay.value = 2000;
-    }
-
-    // Показываем уведомление и сохраняем, ТОЛЬКО если значение реально изменилось
-    if (val !== savedVal) {
-        localStorage.setItem('defaultDelay', val);
-        showStatus(`✅ Задержка сохранена: ${val} мс`, 'success', 2000);
+    const parsed = /^(0|[1-9]\d*)$/.test(settingsDefaultDelay.value) ? Number.parseInt(settingsDefaultDelay.value, 10) : NaN;
+    const val = Number.isFinite(parsed) ? Math.min(60000, Math.max(0, parsed)) : 1000;
+    settingsDefaultDelay.value = String(val);
+    if (val !== getDefaultDelay()) {
+        try { localStorage.setItem('defaultDelay', String(val)); } catch (_) { }
+        showStatus(`Задержка сохранена: ${val} мс`, 'success', 2000);
     }
 }
 
@@ -1324,11 +1491,8 @@ settingsDefaultDelay.addEventListener('keydown', (e) => {
 
 // Загрузка сохраненных настроек при старте страницы
 document.addEventListener('DOMContentLoaded', () => {
-    let savedDelay = parseInt(localStorage.getItem('defaultDelay'));
-    if (!savedDelay || savedDelay < 500 || savedDelay > 2000) {
-        savedDelay = 1000;
-        localStorage.setItem('defaultDelay', savedDelay);
-    }
+    let savedDelay = getDefaultDelay();
+    try { localStorage.setItem('defaultDelay', String(savedDelay)); } catch (_) { }
     if (settingsDefaultDelay) settingsDefaultDelay.value = savedDelay;
 });
 
@@ -1399,7 +1563,7 @@ changePasswordBtn.addEventListener('click', async () => {
     changePasswordBtn.textContent = 'Смена...';
 
     try {
-        const resp = await fetch('/api/change-password', {
+        const resp = await api('/api/change-password', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ old_password: oldPwd, new_password: newPwd })
@@ -1451,14 +1615,13 @@ sendButton.addEventListener('click', () => {
     if (sendButton.disabled) return;
     const chatId = get_selected_chatid();
     const message = messageInput.value.trim();
-    const names = get_array_files_name(uploadedFiles);
-    const sizes = get_array_files_size(uploadedFiles);
-    const type = get_array_files_type(uploadedFiles);
+    const types = uploadedFiles.map(file => file.type);
 
     let image_video_count = 0; let file_audio_count = 0;
-    for (const t of type) { if (t === "image" || t === "video") image_video_count++; else file_audio_count++; }
+    for (const t of types) { if (t === "image" || t === "video") image_video_count++; else file_audio_count++; }
 
     if (chatId.length === 0) { showStatus('Выберите хотя бы один чат', 'error'); }
+    else if (chatId.length > chatMaxRecipients) { showStatus(`Лимит рассылки — ${chatMaxRecipients} чатов за один запуск`, 'error'); }
     else if ((image_video_count + file_audio_count) > 12) { showStatus('Нельзя отослать больше 12 вложений', 'error'); }
     else if ((image_video_count > 0) && (file_audio_count > 0)) { showStatus('Фото/Видео и Аудио/Файл не могут быть в одном сообщении', 'error'); }
     else if (file_audio_count > 1) { showStatus('Больше 1 Файла/Аудио не могут быть в одном сообщении', 'error'); }
@@ -1469,9 +1632,9 @@ sendButton.addEventListener('click', () => {
         const preview = message.length > 80 ? message.slice(0, 80) + '…' : message;
         showConfirm(`${action} в ${chatId.length} чатов? «${preview}» Вложений: ${uploadedFiles.length}`, () => {
             if (scheduleToggle.checked) {
-                scheduleMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles), scheduledAt.value);
+                scheduleMessage(chatId, message, get_array_files_hashes(uploadedFiles), scheduledAt.value);
             } else {
-                sendMessage(chatId, message, names, sizes, type, get_array_files_hashes(uploadedFiles));
+                sendMessage(chatId, message, get_array_files_hashes(uploadedFiles));
             }
         });
     }
@@ -1479,14 +1642,9 @@ sendButton.addEventListener('click', () => {
 
 editSendButton.addEventListener('click', () => {
     const message = editText.value.trim();
-    // Существующие вложения отправляем legacy-массивами, новые — по hash:
-    // сервер возьмёт их имя, размер и тип из temp_storage.
     const existingFiles = editUploadedFiles.filter(f => f.unic_id);
     const newFiles = editUploadedFiles.filter(f => !f.unic_id);
-    const names = get_array_files_name(existingFiles);
-    const sizes = get_array_files_size(existingFiles);
-    const type = get_array_files_type(existingFiles);
-    const file_unic_id = get_array_files_unic_id(existingFiles);
+    const keepAttachmentIDs = get_array_attachment_ids(existingFiles);
     const hashes = newFiles.map(f => f.hash).filter(Boolean);
     const unic_id = unicid.value;
 
@@ -1499,24 +1657,30 @@ editSendButton.addEventListener('click', () => {
     else if (file_audio_count > 1) { showStatus('Больше 1 Файла/Аудио не могут быть в одном сообщении', 'error'); }
     else if (!unic_id) { showStatus('Уникальный ID сообщения не найден', 'error'); }
     else if (newFiles.length > 0 && hashes.length !== newFiles.length) { showStatus('Не все файлы загружены, повторите загрузку', 'error'); }
-    else { editMessage(message, names, sizes, type, Number(unic_id), file_unic_id, hashes); }
+    else { editMessage(message, Number(unic_id), keepAttachmentIDs, hashes); }
 });
 
 editCancleButton.addEventListener('click', clearEditCard);
-clearFilesBtn.addEventListener('click', () => { uploadedFiles = []; renderFilesList(filesList, filesInfo, uploadedFiles, removeUploadedFile); fileInput.value = ''; localStorage.removeItem('uploadedFiles'); showStatus('Файлы очищены', 'info'); });
-editClearFilesBtn.addEventListener('click', () => { editUploadedFiles = []; renderFilesList(editFilesList, editFilesInfo, editUploadedFiles, removeUploadedEditFile); editFileInput.value = ''; showStatus('Файлы очищены', 'info'); });
+clearFilesBtn.addEventListener('click', () => { clearUploadedFiles(); showStatus('Файлы очищены', 'info'); });
+editClearFilesBtn.addEventListener('click', () => { releaseFilePreviews(editUploadedFiles); editUploadedFiles = []; renderFilesList(editFilesList, editFilesInfo, editUploadedFiles, removeUploadedEditFile); editFileInput.value = ''; showStatus('Файлы очищены', 'info'); });
 
 selectAllBtn.addEventListener('click', () => {
     const checkboxes = document.querySelectorAll('.chat-checkbox');
     const selected = document.querySelectorAll('.chat-checkbox:checked');
-    if ([...checkboxes].length > [...selected].length) {
-        checkboxes.forEach(cb => cb.checked = true);
-        document.querySelectorAll('.chat-item').forEach(cb => cb.style.background = 'rgba(88,166,255,0.15)');
+    if ([...checkboxes].length > [...selected].length && selectedChatIds.size < chatMaxRecipients) {
+        checkboxes.forEach(cb => {
+            if (cb.checked) return;
+            if (selectedChatIds.size >= chatMaxRecipients) return;
+            cb.checked = true; selectedChatIds.add(String(cb.value));
+            cb.closest('.chat-item').style.background = 'rgba(88,166,255,0.15)';
+        });
     } else {
         checkboxes.forEach(cb => cb.checked = false);
+        checkboxes.forEach(cb => selectedChatIds.delete(String(cb.value)));
         document.querySelectorAll('.chat-item').forEach(cb => cb.style.background = '');
     }
     updateSelectedCounter();
+    if (chatTotal > chatMaxRecipients || selectedChatIds.size >= chatMaxRecipients) showStatus(`Лимит рассылки: ${chatMaxRecipients} чатов. Сейчас выбрано ${get_selected_chatid().length}.`, 'error', 7000);
 });
 
 addChatBtn.addEventListener('click', () => {

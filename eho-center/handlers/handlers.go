@@ -1,7 +1,6 @@
 package handlers
 
 import (
-	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -30,9 +29,10 @@ import (
 )
 
 var (
-	maxAPI         *maxapi.Client
-	broadcastQueue *queue.Manager
-	maxUploadBytes int64 = 250 << 20
+	maxAPI            *maxapi.Client
+	broadcastQueue    *queue.Manager
+	messageOperations *queue.OperationManager
+	maxUploadBytes    int64 = 250 << 20
 
 	// maxRecipients — верхняя граница числа уникальных получателей рассылки.
 	// Значение задаётся через MAX_RECIPIENTS.
@@ -91,20 +91,8 @@ var (
 const (
 	// maxScheduleHorizon ограничивает горизонт планирования отложенных
 	// рассылок: дальше года ошибка в дате почти наверняка опечатка.
-	maxScheduleHorizon = 365 * 24 * time.Hour
-	// batchOperationTimeout ограничивает редактирование и удаление истории.
-	// Операция не привязана к соединению клиента, но не может длиться вечно.
-	batchOperationTimeout = 30 * time.Minute
+	maxScheduleHorizon = 6 * 24 * time.Hour
 )
-
-// Handler сохраняет зависимости для вариантов API, которым нужен объект.
-type Handler struct {
-	DB *database.DB
-}
-
-func NewHandler(db *database.DB) *Handler {
-	return &Handler{DB: db}
-}
 
 // ConfigureRuntime подключает единый клиент MAX API и общий лимит загрузки.
 func ConfigureRuntime(client *maxapi.Client, maxUploadMB int) {
@@ -129,6 +117,8 @@ func ConfigureLimits(recipients, textRunes int) {
 func ConfigureQueue(manager *queue.Manager) {
 	broadcastQueue = manager
 }
+
+func ConfigureMessageOperations(manager *queue.OperationManager) { messageOperations = manager }
 
 func uploadLimitFor(mimeType string) int64 {
 	limit := maxUploadBytes
@@ -294,6 +284,40 @@ func UploadFile(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSON(w, map[string]any{"success": true, "file": "Отправлено", "hash": hash}, http.StatusOK)
 }
 
+func CheckUploads(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Hashes []string `json:"hashes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
+		return
+	}
+	if len(body.Hashes) > 100 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Слишком много файлов для проверки"}, http.StatusBadRequest)
+		return
+	}
+	valid := make([]string, 0, len(body.Hashes))
+	missing := make([]string, 0)
+	seen := make(map[string]struct{}, len(body.Hashes))
+	for _, hash := range body.Hashes {
+		if _, ok := seen[hash]; ok {
+			continue
+		}
+		seen[hash] = struct{}{}
+		uploads, err := database.GetUploadsByHashes([]string{hash})
+		if err != nil {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка проверки загрузок"}, http.StatusInternalServerError)
+			return
+		}
+		if len(uploads) == 1 {
+			valid = append(valid, hash)
+		} else {
+			missing = append(missing, hash)
+		}
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "valid_hashes": valid, "missing_hashes": missing}, http.StatusOK)
+}
+
 // ============================ SSE-СОБЫТИЯ ============================
 
 // EventsStream — единый SSE-поток для всех событий пользователя.
@@ -351,43 +375,59 @@ func EventsStream(w http.ResponseWriter, r *http.Request) {
 
 // ============================ ОТПРАВКА СООБЩЕНИЙ ============================
 
-func resolveTokens(hashes, names []string, sizes []int64, types []string) ([]string, error) {
-	if len(hashes) > 0 {
-		tokens, err := database.GetTokensByHashes(hashes)
-		if err != nil {
-			return nil, err
+func resolveUploads(hashes []string) ([]database.NewAttachment, error) {
+	seen := make(map[string]struct{}, len(hashes))
+	unique := make([]string, 0, len(hashes))
+	for _, hash := range hashes {
+		if _, ok := seen[hash]; ok {
+			continue
 		}
-		if len(tokens) != len(hashes) {
-			return nil, errMissingTokens
-		}
-		return tokens, nil
+		seen[hash] = struct{}{}
+		unique = append(unique, hash)
 	}
-	if len(names) == 0 && len(sizes) == 0 && len(types) == 0 {
+	if len(unique) == 0 {
 		return nil, nil
 	}
-	if len(names) != len(sizes) || len(names) != len(types) {
-		return nil, errors.New("несовпадение длины массивов вложений")
-	}
-	tokens, err := database.GetTokensFromTempStorage(names, sizes, types)
+	uploads, err := database.GetUploadsByHashes(unique)
 	if err != nil {
 		return nil, err
 	}
-	if len(tokens) < len(types) {
+	if len(uploads) != len(unique) {
 		return nil, errMissingTokens
 	}
-	return tokens, nil
+	return uploads, nil
 }
 
-func buildAttachments(tokens, types []string) []queue.Attachment {
-	attachments := make([]queue.Attachment, 0, len(tokens))
-	for i, token := range tokens {
-		attachmentType := "file"
-		if i < len(types) && types[i] != "" {
-			attachmentType = types[i]
-		}
-		attachments = append(attachments, queue.Attachment{Type: attachmentType, Token: token})
+func attachmentsFromUploads(uploads []database.NewAttachment) []queue.Attachment {
+	attachments := make([]queue.Attachment, 0, len(uploads))
+	for _, upload := range uploads {
+		attachments = append(attachments, queue.Attachment{Type: upload.Type, Token: upload.Token})
 	}
 	return attachments
+}
+
+func uploadNames(uploads []database.NewAttachment) []string {
+	values := make([]string, 0, len(uploads))
+	for _, upload := range uploads {
+		values = append(values, upload.Name)
+	}
+	return values
+}
+
+func uploadSizes(uploads []database.NewAttachment) []int64 {
+	values := make([]int64, 0, len(uploads))
+	for _, upload := range uploads {
+		values = append(values, upload.Size)
+	}
+	return values
+}
+
+func uploadTypes(uploads []database.NewAttachment) []string {
+	values := make([]string, 0, len(uploads))
+	for _, upload := range uploads {
+		values = append(values, upload.Type)
+	}
+	return values
 }
 
 func sendErrorStatus(err error) int {
@@ -397,28 +437,11 @@ func sendErrorStatus(err error) int {
 	return http.StatusInternalServerError
 }
 
-func cleanUploadedFiles(hashes, names []string, sizes []int64, types []string) {
-	// Записи с hash — это кеш «SHA-256 → токен MAX». Их удаляет
-	// периодическая очистка по created_at, иначе повторная отправка
-	// того же файла из UI требовала бы загрузки заново.
-	if len(hashes) > 0 {
-		return
-	}
-	if len(names) > 0 {
-		if err := database.CleanTempFiles(names, sizes, types); err != nil {
-			slog.Warn("failed to clean temporary uploads", "error", err)
-		}
-	}
-}
-
 // SendMessages ставит рассылку в очередь и сразу возвращает её id.
 func SendMessages(w http.ResponseWriter, r *http.Request) {
 	var reqBody struct {
 		Text   string   `json:"text"`
 		ChatID []string `json:"chatid"`
-		Names  []string `json:"names"`
-		Sizes  []int64  `json:"sizes"`
-		Types  []string `json:"types"`
 		Hashes []string `json:"hashes"`
 		Delay  int      `json:"delay"`
 	}
@@ -450,7 +473,7 @@ func SendMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tokens, err := resolveTokens(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
+	uploads, err := resolveUploads(reqBody.Hashes)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токенов вложений"}, sendErrorStatus(err))
 		return
@@ -459,10 +482,10 @@ func SendMessages(w http.ResponseWriter, r *http.Request) {
 	message := queue.Message{
 		Text:        reqBody.Text,
 		ChatIDs:     recipients,
-		Names:       reqBody.Names,
-		Sizes:       reqBody.Sizes,
-		Types:       reqBody.Types,
-		Attachments: buildAttachments(tokens, reqBody.Types),
+		Names:       uploadNames(uploads),
+		Sizes:       uploadSizes(uploads),
+		Types:       uploadTypes(uploads),
+		Attachments: attachmentsFromUploads(uploads),
 		Delay:       clampDelay(reqBody.Delay),
 	}
 
@@ -472,8 +495,6 @@ func SendMessages(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка создания рассылки"}, http.StatusInternalServerError)
 		return
 	}
-	cleanUploadedFiles(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
-
 	util.WriteJSON(w, map[string]any{
 		"success": true,
 		"id":      id,
@@ -486,9 +507,6 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 	var reqBody struct {
 		Text        string   `json:"text"`
 		ChatID      []string `json:"chatid"`
-		Names       []string `json:"names"`
-		Sizes       []int64  `json:"sizes"`
-		Types       []string `json:"types"`
 		Hashes      []string `json:"hashes"`
 		ScheduledAt string   `json:"scheduled_at"`
 		Delay       int      `json:"delay"`
@@ -511,8 +529,7 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Новый фронтенд присылает UTC в RFC3339, старый — локальное время
-	// без пояса. В БД в обоих случаях храним UTC.
+	// Время принимается только в RFC3339 с поясом; в БД храним UTC.
 	t, err := parseScheduledAt(reqBody.ScheduledAt)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Неверный формат даты/времени"}, http.StatusBadRequest)
@@ -524,7 +541,7 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if t.After(now.Add(maxScheduleHorizon)) {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Слишком далеко: планировать можно не более чем на 365 дней вперёд"}, http.StatusBadRequest)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Слишком далеко: планировать можно не более чем на 6 дней вперёд"}, http.StatusBadRequest)
 		return
 	}
 
@@ -539,20 +556,17 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	tokens, err := resolveTokens(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
+	uploads, err := resolveUploads(reqBody.Hashes)
 	if err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токенов вложений"}, sendErrorStatus(err))
 		return
 	}
 
 	payload := map[string]any{
-		"text":   reqBody.Text,
-		"chatid": recipients,
-		"names":  reqBody.Names,
-		"sizes":  reqBody.Sizes,
-		"types":  reqBody.Types,
-		"tokens": tokens,
-		"delay":  clampDelay(reqBody.Delay),
+		"text":    reqBody.Text,
+		"chatid":  recipients,
+		"uploads": uploads,
+		"delay":   clampDelay(reqBody.Delay),
 	}
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
@@ -567,8 +581,6 @@ func ScheduleMessages(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка БД"}, http.StatusInternalServerError)
 		return
 	}
-	cleanUploadedFiles(reqBody.Hashes, reqBody.Names, reqBody.Sizes, reqBody.Types)
-
 	util.WriteJSON(w, map[string]any{
 		"success":      true,
 		"id":           id,
@@ -595,15 +607,6 @@ func decodeErrorStatus(err error) int {
 		return http.StatusRequestEntityTooLarge
 	}
 	return http.StatusBadRequest
-}
-
-// maxAPIErrorMessage описывает ошибку MAX без тела ответа и токена бота.
-func maxAPIErrorMessage(err error) string {
-	var apiErr *maxapi.APIError
-	if errors.As(err, &apiErr) {
-		return fmt.Sprintf("Ошибка MAX API (код %d)", apiErr.StatusCode)
-	}
-	return "Ошибка MAX API"
 }
 
 // normalizeRecipients нормализует chatid: убирает пустые значения,
@@ -660,15 +663,11 @@ func validateRecipients(w http.ResponseWriter, raw []string) ([]string, bool) {
 	return recipients, true
 }
 
-// parseScheduledAt разбирает время отложенной рассылки. Принимает RFC3339
-// (новый фронтенд отправляет toISOString, то есть UTC) и устаревший формат
-// "2006-01-02T15:04" без пояса: его по-прежнему трактуем как локальное
-// время сервера, чтобы не сломать старый интерфейс и legacy-копию.
+// parseScheduledAt разбирает время отложенной рассылки. Принимается только
+// RFC3339 с явным поясом (фронтенд отправляет toISOString, то есть UTC);
+// время без пояса отклоняется, чтобы сервер не угадывал часовой пояс.
 func parseScheduledAt(value string) (time.Time, error) {
-	if parsed, err := time.Parse(time.RFC3339, value); err == nil {
-		return parsed, nil
-	}
-	return time.ParseInLocation("2006-01-02T15:04", value, time.Local)
+	return time.Parse(time.RFC3339, value)
 }
 
 // extractScheduledPreview оставляет для UI только безопасные поля payload.
@@ -678,6 +677,9 @@ func extractScheduledPreview(payload string) string {
 		return payload
 	}
 	delete(data, "tokens")
+	// Вложения в payload содержат token MAX; UI показывает только текст и
+	// число чатов, поэтому токены не должны покидать сервер.
+	delete(data, "uploads")
 	cleaned, err := json.Marshal(data)
 	if err != nil {
 		return payload
@@ -841,406 +843,209 @@ func GetBroadcastStatus(w http.ResponseWriter, r *http.Request) {
 	util.WriteJSON(w, map[string]any{"success": true, "broadcast": broadcast, "targets": targets}, http.StatusOK)
 }
 
-// ============================ РЕДАКТИРОВАНИЕ И УДАЛЕНИЕ ============================
-
-// sleepContext ждёт delay или завершения ctx.
-func sleepContext(ctx context.Context, delay time.Duration) bool {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return true
-	case <-ctx.Done():
-		return false
-	}
-}
-
-// operationContext отвязывает долгую операцию от соединения клиента.
-// Раньше обрыв запроса прерывал цикл на середине, но флаги успеха
-// оставались истинными, и в БД менялось всё. Теперь операция продолжается
-// независимо от клиента, но ограничена общим таймаутом.
-func operationContext(r *http.Request) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(context.WithoutCancel(r.Context()), batchOperationTimeout)
-}
-
-func EditMessages(w http.ResponseWriter, r *http.Request) {
-	if maxAPI == nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Клиент MAX не настроен"}, http.StatusInternalServerError)
+func GetMessageOperationStatus(w http.ResponseWriter, r *http.Request) {
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
 		return
 	}
-	var reqBody struct {
-		Text       string   `json:"text"`
-		UnicID     int64    `json:"unic_id"`
-		Names      []string `json:"names"`
-		Sizes      []int64  `json:"sizes"`
-		Types      []string `json:"types"`
-		Hashes     []string `json:"hashes"`
-		FileUnicID []int64  `json:"file_unic_id"`
+	id, err := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+	if err != nil || id <= 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный id"}, http.StatusBadRequest)
+		return
 	}
+	op, targets, err := database.GetMessageOperation(id, user.ID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Операция не найдена"}, http.StatusNotFound)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "operation": op, "targets": targets, "can_retry": op.Status == "partial" || op.Status == "failed"}, http.StatusOK)
+}
 
-	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+func RetryMessageOperation(w http.ResponseWriter, r *http.Request) {
+	messageOperationAction(w, r, true)
+}
+func CancelMessageOperation(w http.ResponseWriter, r *http.Request) {
+	messageOperationAction(w, r, false)
+}
+func messageOperationAction(w http.ResponseWriter, r *http.Request, retry bool) {
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+	var body struct {
+		ID int64 `json:"id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ID <= 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный id"}, http.StatusBadRequest)
+		return
+	}
+	if messageOperations == nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Очередь операций не настроена"}, http.StatusServiceUnavailable)
+		return
+	}
+	if retry {
+		n, err := messageOperations.Retry(body.ID, user.ID)
+		if err != nil {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "Операция не найдена или не готова к повтору"}, http.StatusConflict)
+			return
+		}
+		util.WriteJSON(w, map[string]any{"success": true, "retried": n, "id": body.ID}, http.StatusOK)
+		return
+	}
+	if err := messageOperations.Cancel(body.ID, user.ID); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось отменить операцию"}, http.StatusConflict)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "id": body.ID}, http.StatusOK)
+}
+
+// ============================ РЕДАКТИРОВАНИЕ И УДАЛЕНИЕ ============================
+
+func EditMessages(w http.ResponseWriter, r *http.Request) {
+	if messageOperations == nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Очередь операций не настроена"}, http.StatusServiceUnavailable)
+		return
+	}
+	var body struct {
+		Text    string   `json:"text"`
+		UnicID  int64    `json:"unic_id"`
+		KeepIDs []int64  `json:"keep_attachment_ids"`
+		Hashes  []string `json:"hashes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
-
-	user, _ := auth.UserFromContext(r.Context())
-	text := reqBody.Text
-	unicID := reqBody.UnicID
-	names := reqBody.Names
-	sizes := reqBody.Sizes
-	types := reqBody.Types
-	hashes := reqBody.Hashes
-	fileUnicIDs := reqBody.FileUnicID
-
-	if unicID == 0 {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет unic_ID"}, http.StatusBadRequest)
+	if body.UnicID <= 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не указан unic_id"}, http.StatusBadRequest)
 		return
 	}
-
-	var newTokens, newNames, newTypes, oldTokens []string
-	var newSizes []int64
-	sendSuccess := false
-	sendError := false
-	sendErrorCount := 0
-
-	// Legacy-массивы описывают уже существующие вложения (file_unic_id != 0)
-	// либо, для старого фронтенда, только что загруженные файлы без hash.
-	// Длины проверяются, даже если новых файлов в запросе нет.
-	if len(names) != len(types) || len(sizes) != len(types) || len(fileUnicIDs) != len(types) {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Несовпадение длины массивов вложений"}, http.StatusBadRequest)
+	if utf8.RuneCountInString(body.Text) > maxMessageTextRunes {
+		util.WriteJSON(w, map[string]any{"success": false, "error": fmt.Sprintf("Текст длиннее %d символов", maxMessageTextRunes)}, http.StatusBadRequest)
 		return
 	}
-
-	var attachments []map[string]any
-	// Новые файлы ищем по hash: имя, размер и тип берём из temp_storage,
-	// чтобы клиент не мог подменить тип вложения.
-	if len(hashes) > 0 {
-		uploads, err := database.GetUploadsByHashes(hashes)
-		if err != nil {
-			util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токенов по hash"}, http.StatusInternalServerError)
-			return
-		}
-		if len(uploads) != len(hashes) {
-			util.WriteJSON(w, map[string]any{"success": false, "error": errMissingTokens.Error()}, http.StatusBadRequest)
-			return
-		}
-		attachments = make([]map[string]any, 0, len(uploads)+len(types))
-		for _, upload := range uploads {
-			newTokens = append(newTokens, upload.Token)
-			newNames = append(newNames, upload.Name)
-			newSizes = append(newSizes, upload.Size)
-			newTypes = append(newTypes, upload.Type)
-			attachments = append(attachments, map[string]any{
-				"type":    upload.Type,
-				"payload": map[string]any{"token": upload.Token},
-			})
-		}
-	} else if len(types) > 0 {
-		attachments = make([]map[string]any, 0, len(types))
+	if strings.TrimSpace(body.Text) == "" && len(body.KeepIDs) == 0 && len(body.Hashes) == 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Введите текст сообщения или прикрепите файл"}, http.StatusBadRequest)
+		return
 	}
-
-	// Legacy-путь: существующие вложения берём из attachments по
-	// name+size+type, новые (без hash) — из temp_storage.
-	for i, typeOne := range types {
-		var token string
-		if fileUnicIDs[i] != 0 {
-			t, err := database.GetTokenFromAttachments(names[i], sizes[i], typeOne, fileUnicIDs[i])
-			if err != nil {
-				util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токена из attachments"}, http.StatusInternalServerError)
-				return
-			}
-			token = t
-			oldTokens = append(oldTokens, token)
-		} else {
-			// Новые файлы уже разрешены по hash — не дублируем их.
-			if len(hashes) > 0 {
-				continue
-			}
-			tokens, err := database.GetTokensFromTempStorage([]string{names[i]}, []int64{sizes[i]}, []string{typeOne})
-			if err != nil || len(tokens) == 0 {
-				util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения токена из temp_storage"}, http.StatusInternalServerError)
-				return
-			}
-			token = tokens[0]
-			newTokens = append(newTokens, token)
-			newNames = append(newNames, names[i])
-			newSizes = append(newSizes, sizes[i])
-			newTypes = append(newTypes, typeOne)
-		}
-		attachments = append(attachments, map[string]any{
-			"type": typeOne,
-			"payload": map[string]any{
-				"token": token,
-			},
-		})
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
 	}
-	if attachments == nil {
-		attachments = []map[string]any{}
-	}
-
-	data := map[string]any{
-		"text":        text,
-		"format":      "markdown",
-		"attachments": attachments,
-	}
-
-	status := []map[string]any{}
-	messagesIDs, err := database.GetMidFromAllMessages(unicID)
+	exists, err := database.HistoryExists(body.UnicID)
 	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения mid"}, http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка базы данных"}, http.StatusInternalServerError)
 		return
 	}
-
-	opCtx, cancelOp := operationContext(r)
-	defer cancelOp()
-
-	total := len(messagesIDs)
-	processed := 0
-	for _, id := range messagesIDs {
-		if opCtx.Err() != nil {
-			break
-		}
-		if err := maxAPI.EditMessage(opCtx, id, data); err != nil {
-			slog.Warn("failed to edit message", "error", err, "message_id", id)
-			sendError = true
-			sendErrorCount++
-			status = append(status, map[string]any{"success": false, "error": maxAPIErrorMessage(err), "messages": id})
-		} else {
-			sendSuccess = true
-			status = append(status, map[string]any{"success": true, "message": "Отредактировано", "messages": id})
-		}
-		processed++
-
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "progress", Task: "edit", Current: processed, Total: total,
-				Message: fmt.Sprintf("Редактирование: %d из %d", processed, total),
-			})
-		}
-		if !sleepContext(opCtx, 700*time.Millisecond) {
-			break
-		}
+	if !exists {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Сообщение не найдено"}, http.StatusNotFound)
+		return
 	}
-
-	respToClient := map[string]any{}
-	attFlag := 0
-	if len(newTokens) > 0 || len(oldTokens) > 0 {
-		attFlag = 1
+	kept, err := database.GetAttachmentsByIDs(body.KeepIDs, body.UnicID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось получить выбранные вложения"}, http.StatusBadRequest)
+		return
 	}
-	dbFailed := false
-	allProcessed := processed == total
-
-	if allProcessed && !sendError {
-		if err := database.UpdateUnicMessage(text, attFlag, unicID); err != nil {
-			dbFailed = true
-			slog.Error("failed to update message record", "error", err)
-		}
-		if err := database.NotDeleteOldAttachments(oldTokens, unicID); err != nil {
-			dbFailed = true
-			slog.Error("failed to refresh attachments", "error", err)
-		}
-		if len(newTokens) > 0 {
-			if err := database.AddNewAttachments(newTokens, newNames, newSizes, newTypes, unicID); err != nil {
-				dbFailed = true
-				slog.Error("failed to add new attachments", "error", err)
-			}
-		}
+	uploads, err := resolveUploads(body.Hashes)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения новых вложений"}, sendErrorStatus(err))
+		return
 	}
-
-	switch {
-	case allProcessed && sendSuccess && !sendError && !dbFailed:
-		respToClient["success"] = true
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "done", Task: "edit", Current: total, Total: total,
-				Message: "Все сообщения отредактированы",
-			})
-		}
-	case !allProcessed:
-		respToClient["success"] = false
-		respToClient["error"] = fmt.Sprintf("Операция прервана: обработано %d из %d", processed, total)
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "error", Task: "edit", Current: processed, Total: total,
-				Message: "Редактирование прервано",
-			})
-		}
-	case dbFailed:
-		respToClient["success"] = false
-		respToClient["error"] = "Сообщения отредактированы, но история не обновлена"
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "error", Task: "edit", Current: total, Total: total,
-				Message: "Ошибка обновления истории",
-			})
-		}
-	case sendSuccess:
-		respToClient["success"] = false
-		respToClient["error"] = fmt.Sprintf("%d сообщений не отредактированы", sendErrorCount)
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "done", Task: "edit", Current: total, Total: total,
-				Message: "Частично отредактировано",
-			})
-		}
-	default:
-		respToClient["success"] = false
-		respToClient["error"] = "Сообщения не отредактированы"
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "error", Task: "edit", Current: total, Total: total,
-				Message: "Ошибка редактирования",
-			})
-		}
+	keepIDs := make([]int64, 0, len(kept))
+	for _, a := range kept {
+		keepIDs = append(keepIDs, a.ID)
 	}
-
-	util.WriteJSON(w, respToClient, http.StatusOK)
+	mids, err := database.GetMidFromAllMessages(body.UnicID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка базы данных"}, http.StatusInternalServerError)
+		return
+	}
+	if len(mids) == 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "У истории нет сообщений для обработки"}, http.StatusConflict)
+		return
+	}
+	id, err := messageOperations.Create(user.ID, "edit", body.UnicID, queue.EditPayload{Text: body.Text, KeepIDs: keepIDs, Uploads: uploads}, mids)
+	if err != nil {
+		if errors.Is(err, database.ErrOperationActive) {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "По этой записи уже выполняется операция"}, http.StatusConflict)
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "Сообщение не найдено"}, http.StatusNotFound)
+			return
+		}
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось поставить операцию в очередь"}, http.StatusConflict)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "id": id}, http.StatusAccepted)
 }
 
 func DeleteMessages(w http.ResponseWriter, r *http.Request) {
-	if maxAPI == nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Клиент MAX не настроен"}, http.StatusInternalServerError)
+	if messageOperations == nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Очередь операций не настроена"}, http.StatusServiceUnavailable)
 		return
 	}
-	var reqBody struct {
+	var body struct {
 		UnicID int64 `json:"unic_id"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
-
-	user, _ := auth.UserFromContext(r.Context())
-	unicID := reqBody.UnicID
-	if unicID == 0 {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Нет unic_ID"}, http.StatusBadRequest)
+	if body.UnicID <= 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не указан unic_id"}, http.StatusBadRequest)
 		return
 	}
-
-	deletedMessages := []string{}
-	status := []map[string]any{}
-	sendSuccess := false
-	sendError := false
-
-	messagesIDs, err := database.GetMidFromAllMessages(unicID)
+	user, ok := auth.UserFromContext(r.Context())
+	if !ok {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не авторизован"}, http.StatusUnauthorized)
+		return
+	}
+	exists, err := database.HistoryExists(body.UnicID)
 	if err != nil {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка получения mid"}, http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка базы данных"}, http.StatusInternalServerError)
 		return
 	}
-
-	opCtx, cancelOp := operationContext(r)
-	defer cancelOp()
-
-	total := len(messagesIDs)
-	processed := 0
-	for _, id := range messagesIDs {
-		if opCtx.Err() != nil {
-			break
-		}
-		if err := maxAPI.DeleteMessage(opCtx, id); err != nil {
-			if maxapi.IsMessageNotFound(err) {
-				// Сообщение уже удалено в MAX. Для истории это успех,
-				// иначе запись осталась бы навсегда.
-				sendSuccess = true
-				deletedMessages = append(deletedMessages, id)
-				status = append(status, map[string]any{"success": true, "message": "Удалено", "messages": id})
-			} else {
-				slog.Warn("failed to delete message", "error", err, "message_id", id)
-				sendError = true
-				status = append(status, map[string]any{"success": false, "error": maxAPIErrorMessage(err), "messages": id})
-			}
-		} else {
-			sendSuccess = true
-			deletedMessages = append(deletedMessages, id)
-			status = append(status, map[string]any{"success": true, "message": "Удалено", "messages": id})
-		}
-		processed++
-
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "progress", Task: "delete", Current: processed, Total: total,
-				Message: fmt.Sprintf("Удаление: %d из %d", processed, total),
-			})
-		}
-		if !sleepContext(opCtx, 700*time.Millisecond) {
-			break
-		}
+	if !exists {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Сообщение не найдено"}, http.StatusNotFound)
+		return
 	}
-
-	respToClient := map[string]any{}
-	allProcessed := processed == total
-	switch {
-	case allProcessed && sendSuccess && !sendError:
-		respToClient["success"] = true
-		respToClient["status"] = status
-		if _, err := database.DeleteMessagesInfByUnicID(unicID); err != nil {
-			slog.Error("failed to delete message records", "error", err)
-			respToClient["success"] = false
-			respToClient["error"] = "Сообщения удалены, но история не очищена"
-		}
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "done", Task: "delete", Current: total, Total: total,
-				Message: "Все сообщения удалены",
-			})
-		}
-	case !allProcessed:
-		respToClient["success"] = false
-		respToClient["error"] = fmt.Sprintf("Операция прервана: удалено %d из %d", len(deletedMessages), total)
-		respToClient["status"] = status
-		if _, err := database.DeleteAllMessages(unicID, deletedMessages); err != nil {
-			slog.Error("failed to delete message links", "error", err)
-		}
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "error", Task: "delete", Current: processed, Total: total,
-				Message: "Удаление прервано",
-			})
-		}
-	case sendSuccess:
-		respToClient["success"] = false
-		respToClient["error"] = fmt.Sprintf("%d сообщений не удалено", total-len(deletedMessages))
-		respToClient["status"] = status
-		if _, err := database.DeleteAllMessages(unicID, deletedMessages); err != nil {
-			slog.Error("failed to delete message links", "error", err)
-		}
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "done", Task: "delete", Current: total, Total: total,
-				Message: "Частично удалено",
-			})
-		}
-	default:
-		respToClient["success"] = false
-		respToClient["error"] = "Сообщения не удалены"
-		respToClient["status"] = status
-		if user.ID != 0 {
-			progress.Default.Publish(user.ID, progress.Event{
-				Type: "error", Task: "delete", Current: total, Total: total,
-				Message: "Ошибка удаления",
-			})
-		}
+	mids, err := database.GetMidFromAllMessages(body.UnicID)
+	if err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка базы данных"}, http.StatusInternalServerError)
+		return
 	}
-
-	util.WriteJSON(w, respToClient, http.StatusOK)
+	if len(mids) == 0 {
+		util.WriteJSON(w, map[string]any{"success": false, "error": "У истории нет сообщений для обработки"}, http.StatusConflict)
+		return
+	}
+	id, err := messageOperations.Create(user.ID, "delete", body.UnicID, map[string]any{}, mids)
+	if err != nil {
+		if errors.Is(err, database.ErrOperationActive) {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "По этой записи уже выполняется операция"}, http.StatusConflict)
+			return
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			util.WriteJSON(w, map[string]any{"success": false, "error": "Сообщение не найдено"}, http.StatusNotFound)
+			return
+		}
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Не удалось поставить операцию в очередь"}, http.StatusConflict)
+		return
+	}
+	util.WriteJSON(w, map[string]any{"success": true, "id": id}, http.StatusAccepted)
 }
 
 // ============================ ЧАТЫ ============================
 
 func GetSearch(w http.ResponseWriter, r *http.Request) {
-	// POST с фильтрами остаётся для совместимости, GET с limit/offset —
-	// основной способ постраничной загрузки.
-	var body map[string]any
-	if r.Method == http.MethodPost && r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			util.WriteJSON(w, map[string]any{"error": "Некорректный JSON"}, decodeErrorStatus(err))
-			return
-		}
+	// Поиск работает только через GET и query-параметры.
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		util.WriteJSON(w, map[string]any{"error": "Метод не поддерживается"}, http.StatusMethodNotAllowed)
+		return
 	}
 
 	limit, offset, err := pageParams(r, 1000, 5000)
@@ -1249,11 +1054,15 @@ func GetSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	id := stringParam(r, body, "chatid", "id")
-	address := stringParam(r, body, "address")
-	street := stringParam(r, body, "street")
-	house := stringParam(r, body, "house")
-	uk := stringParam(r, body, "uk")
+	query := r.URL.Query()
+	id := strings.TrimSpace(query.Get("chatid"))
+	if id == "" {
+		id = strings.TrimSpace(query.Get("id"))
+	}
+	address := strings.TrimSpace(query.Get("address"))
+	street := strings.TrimSpace(query.Get("street"))
+	house := strings.TrimSpace(query.Get("house"))
+	uk := strings.TrimSpace(query.Get("uk"))
 
 	chats, total, err := database.GetChatsPage(id, address, street, house, uk, limit, offset)
 	if err != nil {
@@ -1263,10 +1072,11 @@ func GetSearch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	util.WriteJSON(w, map[string]any{
-		"chats":  chats,
-		"total":  total,
-		"limit":  limit,
-		"offset": offset,
+		"chats":          chats,
+		"total":          total,
+		"limit":          limit,
+		"offset":         offset,
+		"max_recipients": maxRecipients,
 	}, http.StatusOK)
 }
 
@@ -1351,23 +1161,6 @@ func dateParam(r *http.Request, name string) (string, error) {
 	return raw, nil
 }
 
-// stringParam берёт значение сначала из query, затем из JSON-тела.
-// Нестроковые значения (например, false от старого фронтенда) игнорируются.
-func stringParam(r *http.Request, body map[string]any, names ...string) string {
-	for _, name := range names {
-		if value := strings.TrimSpace(r.URL.Query().Get(name)); value != "" {
-			return value
-		}
-		if body == nil {
-			continue
-		}
-		if value, ok := body[name].(string); ok && strings.TrimSpace(value) != "" {
-			return strings.TrimSpace(value)
-		}
-	}
-	return ""
-}
-
 func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	var reqBody struct {
 		ChatID  string `json:"chatid"`
@@ -1378,7 +1171,7 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := json.NewDecoder(r.Body).Decode(&reqBody); err != nil {
-		util.WriteJSON(w, map[string]any{"error": "Некорректный JSON"}, decodeErrorStatus(err))
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Некорректный JSON"}, decodeErrorStatus(err))
 		return
 	}
 
@@ -1389,7 +1182,11 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	}
 	reqBody.ChatID = chatID
 
-	if reqBody.ChatID == "" || reqBody.Street == "" || reqBody.Address == "" || reqBody.House == "" || reqBody.Uk == "" {
+	reqBody.Address = strings.TrimSpace(reqBody.Address)
+	reqBody.Street = strings.TrimSpace(reqBody.Street)
+	reqBody.House = strings.TrimSpace(reqBody.House)
+	reqBody.Uk = strings.TrimSpace(reqBody.Uk)
+	if err := validateChatFields(reqBody.ChatID, reqBody.Address, reqBody.Street, reqBody.House, reqBody.Uk); err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "add": false, "error": "Заполните все поля"}, http.StatusBadRequest)
 		return
 	}
@@ -1397,7 +1194,7 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	chatIDInDB, err := database.LookForChatID(reqBody.ChatID)
 	if err != nil {
 		slog.Error("failed to look up chat", "error", err)
-		util.WriteJSON(w, map[string]any{"error": "Ошибка поиска чата"}, http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка поиска чата"}, http.StatusInternalServerError)
 		return
 	}
 	if chatIDInDB {
@@ -1406,7 +1203,7 @@ func AddChatToDb(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := database.AddChat(reqBody.ChatID, reqBody.Address, reqBody.Street, reqBody.House, reqBody.Uk); err != nil {
 		slog.Error("failed to add chat", "error", err)
-		util.WriteJSON(w, map[string]any{"error": "Ошибка добавления чата"}, http.StatusInternalServerError)
+		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка добавления чата"}, http.StatusInternalServerError)
 		return
 	}
 	util.WriteJSON(w, map[string]any{"success": true, "add": true}, http.StatusOK)
@@ -1476,7 +1273,11 @@ func EditChatToDb(w http.ResponseWriter, r *http.Request) {
 	}
 	reqBody.ChatID = chatID
 
-	if reqBody.ChatID == "" || reqBody.Street == "" || reqBody.Address == "" || reqBody.House == "" || reqBody.Uk == "" {
+	reqBody.Address = strings.TrimSpace(reqBody.Address)
+	reqBody.Street = strings.TrimSpace(reqBody.Street)
+	reqBody.House = strings.TrimSpace(reqBody.House)
+	reqBody.Uk = strings.TrimSpace(reqBody.Uk)
+	if err := validateChatFields(reqBody.ChatID, reqBody.Address, reqBody.Street, reqBody.House, reqBody.Uk); err != nil {
 		util.WriteJSON(w, map[string]any{
 			"success": false,
 			"error":   "Заполните все поля",

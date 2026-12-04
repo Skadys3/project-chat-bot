@@ -17,6 +17,7 @@
             <span class="header-icon"></span>
             <h1>ЭХО Центра</h1>
             <div class="header-controls">
+                <span class="connection-status" id="connectionStatus" data-state="connecting" role="status">Подключение к событиям…</span>
                 <span class="user-badge" id="userBadge">Разработано Центральным РЖА</span>
 
                 <button class="settings-btn" id="settingsBtn" title="Открыть настройки" aria-label="Настройки">
@@ -66,22 +67,22 @@
         <div class="tab-content active" id="tab-send" role="tabpanel" aria-labelledby="tabBtn-send">
             <section class="card" title="Здесь вы вводите сам текст сообщения и прикрепляете файлы.">
                 <div class="card-title">Сообщение</div>
-                <label style="font-weight:500; font-size:14px; display:block; margin-bottom:4px;">Текст</label>
+                <label class="migrated-style-1">Текст</label>
                 <textarea id="message" rows="3" placeholder="Введите текст сообщения..."></textarea>
 
                 <div class="markdown-toggle">
-                    <input type="checkbox" id="markdownToggle" checked style="display:none;" />
+                    <input type="checkbox" id="markdownToggle" checked class="migrated-style-2" />
                     <span class="markdown-hint"># заголовок > цитата *курсив* **жирный** ~~зачеркнутый~~
                         ++подчеркнутый++</span>
                 </div>
 
                 <label
-                    style="font-weight:500; font-size:14px; display:block; margin-top:14px; margin-bottom:4px;">Вложения
+                    class="migrated-style-3">Вложения
                     (до 10 файлов)</label>
                 <div class="drop-zone" id="dropZoneSend">
                     <div class="drop-zone-content">
-                        <div class="drop-icon"><svg class="icon"
-                                style="width: 32px; height: 32px; margin: 0; color: var(--text-secondary);">
+                        <div class="drop-icon"><svg class="icon migrated-style-4"
+                               >
                                 <use href="/static/sprite.svg#icon-paperclip"></use>
                             </svg></div>
                         <span class="drop-text">Перетащите файлы сюда или <strong>нажмите</strong> для выбора</span>
@@ -89,21 +90,21 @@
                         <span class="drop-hint">Максимум 1: файл - 4 ГБ, аудио - 256 МБ</span>
                     </div>
                 </div>
-                <input type="file" id="fileInput" style="display: none;" multiple />
+                <input type="file" id="fileInput" class="migrated-style-5" multiple />
 
                 <div class="progress" id="uploadProgress" role="status" aria-live="polite">
                     <span>⏳ Загружено <span id="uploadedCount">0</span> из <span id="totalCount">0</span></span>
-                    <div class="bar" id="uploadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" style="width:0%"></div>
+                    <div class="bar migrated-style-6" id="uploadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"></div>
                 </div>
 
                 <div class="files-info" id="filesInfo">
                     <strong>Загруженные файлы</strong>
                     <ul id="filesList"></ul>
-                    <button class="btn btn-outline" id="clearFilesBtn" style="margin-top:6px;">Очистить все</button>
+                    <button class="btn btn-outline migrated-style-7" id="clearFilesBtn">Очистить все</button>
                 </div>
             </section>
 
-            <div style="margin: 30px 5px;"></div>
+            <div class="migrated-style-8"></div>
 
             <section class="card" title="Выберите чаты, куда хотите отправить сообщение.">
                 <div class="card-title">
@@ -112,8 +113,8 @@
                 </div>
 
                 <div class="add-chat-form">
-                    <input type="text" id="searchChatAddress" style="flex:5;" placeholder="Адрес">
-                    <input type="text" id="searchChatUk" style="flex:5;" placeholder="УК">
+                    <input type="text" id="searchChatAddress" class="migrated-style-9" placeholder="Адрес">
+                    <input type="text" id="searchChatUk" class="migrated-style-10" placeholder="УК">
                     <button class="btn btn-icon" id="searchChatBtn" title="Поиск" aria-label="Поиск чатов">
                         <svg class="icon">
                             <use href="/static/sprite.svg#icon-search"></use>
@@ -121,24 +122,25 @@
                     </button>
                 </div>
                 <div class="add-chat-form">
-                    <input type="text" id="searchChatHouse" style="flex:1;" placeholder="Номер дома">
-                    <input type="text" id="searchChatId" style="flex:5;"
+                    <input type="text" id="searchChatHouse" class="migrated-style-11" placeholder="Номер дома">
+                    <input type="text" id="searchChatId" class="migrated-style-12"
                         placeholder="ID чата (например -12345678901234)">
                 </div>
 
                 <div class="chat-list" id="chatsList">
-                    <div style="color: #999; text-align: center; padding: 20px;">Загрузка чатов...</div>
+                    <div class="migrated-style-13">Загрузка чатов...</div>
                 </div>
+                <div id="chatsPaginationInfo" class="chat-pagination-info" aria-live="polite">Показано 0 из 0</div>
 
                 <button class="btn btn-primary" id="selectAllBtn">Выбрать все</button>
             </section>
 
-            <div style="margin: 30px 5px;"></div>
+            <div class="migrated-style-14"></div>
 
             <section class="card" title="Нажмите «Отправить», чтобы разослать сообщение сейчас.">
                 <div class="card-title">Отправка</div>
 
-                <div class="schedule-toggle" style="margin-bottom: 10px;">
+                <div class="schedule-toggle migrated-style-15">
                     <input type="checkbox" id="scheduleToggle" class="hidden" />
                     <label for="scheduleToggle" class="schedule-label">
                         <span class="schedule-check"></span>
@@ -151,7 +153,7 @@
                     <input type="datetime-local" id="scheduledAt">
                 </div>
 
-                <div id="timeEstimate" class="time-estimate" style="display:none;"></div>
+                <div id="timeEstimate" class="time-estimate migrated-style-16"></div>
 
                 <div id="progressIndicator" class="progress-indicator" role="status" aria-live="polite">
                     <div class="progress-text">
@@ -159,14 +161,14 @@
                         <span id="progressPercent">0%</span>
                     </div>
                     <div class="progress-bar">
-                        <div class="progress-fill" id="progressFill" role="progressbar" aria-valuemin="0"
-                            aria-valuemax="100" aria-valuenow="0" style="width:0%;"></div>
+                        <div class="progress-fill migrated-style-17" id="progressFill" role="progressbar" aria-valuemin="0"
+                            aria-valuemax="100" aria-valuenow="0"></div>
                     </div>
                 </div>
 
-                <div class="flex-row" style="margin-top:16px; max-width: 400px;">
-                    <button class="btn btn-primary" id="sendButton" style="flex:1;">Отправить</button>
-                    <button class="btn btn-outline" id="previewButton" style="flex:1;">Предпросмотр</button>
+                <div class="flex-row migrated-style-18">
+                    <button class="btn btn-primary migrated-style-19" id="sendButton">Отправить</button>
+                    <button class="btn btn-outline migrated-style-20" id="previewButton">Предпросмотр</button>
                 </div>
                 <div class="status" id="status"></div>
             </section>
@@ -177,53 +179,53 @@
             <section class="card" title="Список всех ранее отправленных сообщений.">
                 <div class="card-title">История рассылок</div>
 
-                <button class="btn btn-secondary" id="exportMessagesBtn" type="button"
-                    style="margin-bottom: 12px;">Экспорт в xlsx</button>
+                <button class="btn btn-secondary migrated-style-21" id="exportMessagesBtn" type="button"
+                   >Экспорт в xlsx</button>
 
                 <div class="unique-list" id="messagesList">
-                    <div style="color: #999; text-align: center; padding: 20px;">Загрузка сообщений...</div>
+                    <div class="migrated-style-22">Загрузка сообщений...</div>
                 </div>
             </section>
 
-            <div style="margin: 30px 5px;"></div>
+            <div class="migrated-style-23"></div>
 
-            <section class="card" style="display: none;" id="editCard"
+            <section class="card migrated-style-24" id="editCard"
                 title="Здесь вы можете изменить текст уже отправленного сообщения.">
                 <div class="card-title">Редактор сообщения</div>
 
-                <label style="font-weight:500; font-size:14px; display:block; margin-top:10px;">Новый текст</label>
-                <input type="text" style="display: none;" id="unicid">
+                <label class="migrated-style-25">Новый текст</label>
+                <input type="text" class="migrated-style-26" id="unicid">
                 <textarea id="editText" rows="2" placeholder="Введите новый текст..."></textarea>
 
-                <label style="font-weight:500; font-size:14px; display:block; margin-top:14px;">Новые вложения (заменят
+                <label class="migrated-style-27">Новые вложения (заменят
                     старые)</label>
                 <div class="drop-zone" id="dropZoneEdit">
                     <div class="drop-zone-content">
-                        <div class="drop-icon"><svg class="icon"
-                                style="width: 32px; height: 32px; margin: 0; color: var(--text-secondary);">
+                        <div class="drop-icon"><svg class="icon migrated-style-28"
+                               >
                                 <use href="/static/sprite.svg#icon-paperclip"></use>
                             </svg></div>
                         <span class="drop-text">Перетащите файлы сюда или <strong>нажмите</strong> для выбора</span>
                         <span class="drop-hint">Максимум 12: фото - 50 МБ и видео - 250 МБ каждый</span>
                         <span class="drop-hint">Максимум 1: файл - 4 ГБ, аудио - 256 МБ</span>
                     </div>
-                    <input type="file" id="editFileInput" multiple style="display:none;" />
+                    <input type="file" id="editFileInput" multiple class="migrated-style-29" />
                 </div>
                 <div class="progress" id="editUploadProgress" role="status" aria-live="polite">
                     <span>⏳ Загружено <span id="editUploadedCount">0</span> из <span id="editTotalCount">0</span></span>
-                    <div class="bar" id="editUploadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
-                        aria-valuenow="0" style="width:0%"></div>
+                    <div class="bar migrated-style-30" id="editUploadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+                        aria-valuenow="0"></div>
                 </div>
                 <div class="files-info" id="editFilesInfo">
                     <strong>Файлы для редактирования</strong>
                     <ul id="editFilesList"></ul>
-                    <button class="btn btn-outline" id="editClearFilesBtn" style="margin-top:6px;">Очистить</button>
+                    <button class="btn btn-outline migrated-style-31" id="editClearFilesBtn">Очистить</button>
                 </div>
 
-                <div class="flex-row" style="margin-top:16px; max-width: 600px;">
-                    <button class="btn btn-primary" id="editSendButton" style="flex:1;">Редактировать</button>
-                    <button class="btn btn-danger" id="editCancleButton" style="flex:1;">Отмена</button>
-                    <button class="btn btn-outline" id="editpreviewButton" style="flex:1;">Предпросмотр</button>
+                <div class="flex-row migrated-style-32">
+                    <button class="btn btn-primary migrated-style-33" id="editSendButton">Редактировать</button>
+                    <button class="btn btn-danger migrated-style-34" id="editCancleButton">Отмена</button>
+                    <button class="btn btn-outline migrated-style-35" id="editpreviewButton">Предпросмотр</button>
                 </div>
             </section>
         </div>
@@ -234,53 +236,53 @@
                 <div class="card-title">Добавить чат</div>
 
                 <div class="add-chat-form">
-                    <input type="text" id="newChatAddress" style="flex:1;" placeholder="Адрес дома">
+                    <input type="text" id="newChatAddress" class="migrated-style-36" placeholder="Адрес дома">
                 </div>
                 <div class="add-chat-form">
-                    <input type="text" id="newChatUk" style="flex:1;" placeholder="УК">
+                    <input type="text" id="newChatUk" class="migrated-style-37" placeholder="УК">
                 </div>
                 <div class="add-chat-form">
-                    <input type="text" id="newChatId" style="flex:3;" placeholder="ID чата (например -12345678901234)">
-                    <input type="text" id="newChatStreet" style="flex:1;" placeholder="Улица">
-                    <input type="text" id="newChatHouse" style="flex:1;" placeholder="Номер дома">
-                    <button class="btn btn-warning" id="addChatBtn" style="flex:1;">Добавить</button>
+                    <input type="text" id="newChatId" class="migrated-style-38" placeholder="ID чата (например -12345678901234)">
+                    <input type="text" id="newChatStreet" class="migrated-style-39" placeholder="Улица">
+                    <input type="text" id="newChatHouse" class="migrated-style-40" placeholder="Номер дома">
+                    <button class="btn btn-warning migrated-style-41" id="addChatBtn">Добавить</button>
                 </div>
             </section>
 
-            <div style="margin: 30px 5px;"></div>
+            <div class="migrated-style-42"></div>
 
             <section class="card" title="Загрузите Excel-файл (.xlsx) с колонками (id, address, street, house, uk).">
                 <div class="card-title">Импортировать чаты из XL</div>
 
                 <div class="drop-zone" id="dropZoneImport">
                     <div class="drop-zone-content">
-                        <div class="drop-icon"><svg class="icon"
-                                style="width: 32px; height: 32px; margin: 0; color: var(--text-secondary);">
+                        <div class="drop-icon"><svg class="icon migrated-style-43"
+                               >
                                 <use href="/static/sprite.svg#icon-paperclip"></use>
                             </svg></div>
                         <span class="drop-text">Перетащите файлы сюда или <strong>нажмите</strong> для выбора</span>
                         <span class="drop-hint">1 файл xl</span>
                     </div>
-                    <input type="file" id="ImportFileInput" multiple style="display:none;" />
+                    <input type="file" id="ImportFileInput" multiple class="migrated-style-44" />
                 </div>
                 <div class="progress" id="ImportUploadProgress" role="status" aria-live="polite">
                     <span>⏳ Загружено <span id="ImportUploadedCount">0</span> из <span
                             id="ImportTotalCount">0</span></span>
-                    <div class="bar" id="ImportUploadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
-                        aria-valuenow="0" style="width:0%"></div>
+                    <div class="bar migrated-style-45" id="ImportUploadBar" role="progressbar" aria-valuemin="0" aria-valuemax="100"
+                        aria-valuenow="0"></div>
                 </div>
 
                 <button class="btn btn-primary" id="exportBdBtn">Экспорт в xlsx</button>
             </section>
 
-            <div style="margin: 30px 5px;"></div>
+            <div class="migrated-style-46"></div>
 
             <section class="card" title="Список всех чатов в базе.">
                 <div class="card-title">Список чатов</div>
 
                 <div class="add-chat-form">
-                    <input type="text" id="editSearchChatAddress" style="flex:5;" placeholder="Адрес">
-                    <input type="text" id="editSearchChatUk" style="flex:5;" placeholder="УК">
+                    <input type="text" id="editSearchChatAddress" class="migrated-style-47" placeholder="Адрес">
+                    <input type="text" id="editSearchChatUk" class="migrated-style-48" placeholder="УК">
                     <button class="btn btn-icon" id="editSearchChatBtn" title="Поиск" aria-label="Поиск чатов для редактирования">
                         <svg class="icon">
                             <use href="/static/sprite.svg#icon-search"></use>
@@ -288,43 +290,43 @@
                     </button>
                 </div>
                 <div class="add-chat-form">
-                    <input type="text" id="editSearchChatHouse" style="flex:1;" placeholder="Номер дома">
-                    <input type="text" id="editSearchChatId" style="flex:5;"
+                    <input type="text" id="editSearchChatHouse" class="migrated-style-49" placeholder="Номер дома">
+                    <input type="text" id="editSearchChatId" class="migrated-style-50"
                         placeholder="ID чата (например -12345678901234)">
                 </div>
 
                 <div class="edit-list" id="editChatsList">
-                    <div style="color: #999; text-align: center; padding: 20px;">Загрузка чатов...</div>
+                    <div class="migrated-style-51">Загрузка чатов...</div>
                 </div>
 
-                <div class="flex-row" style="margin-top:16px; max-width: 200px;">
-                    <button class="btn btn-primary" id="selectErrorBtn" style="flex:1; display: none;">Выделить
+                <div class="flex-row migrated-style-52">
+                    <button class="btn btn-primary migrated-style-53" id="selectErrorBtn">Выделить
                         неотправленные</button>
                 </div>
             </section>
 
-            <div style="margin: 30px 5px;"></div>
+            <div class="migrated-style-54"></div>
 
-            <section class="card" style="display: none;" id="editChatCard"
+            <section class="card migrated-style-55" id="editChatCard"
                 title="Форма изменения данных выбранного чата.">
                 <div class="card-title">Редактировать информацию о чате</div>
 
                 <div class="add-chat-form">
-                    <input type="text" id="editChatAddress" style="flex:1;" placeholder="Адрес дома">
+                    <input type="text" id="editChatAddress" class="migrated-style-56" placeholder="Адрес дома">
                 </div>
                 <div class="add-chat-form">
-                    <input type="text" id="editChatUk" style="flex:1;" placeholder="УК">
+                    <input type="text" id="editChatUk" class="migrated-style-57" placeholder="УК">
                 </div>
                 <div class="add-chat-form">
-                    <input type="text" disabled id="editChatId" style="flex:2; color: var(--text-secondary)"
+                    <input type="text" disabled id="editChatId" class="migrated-style-58"
                         placeholder="ID чата">
-                    <input type="text" id="editChatStreet" style="flex:2;" placeholder="Улица">
-                    <input type="text" id="editChatHouse" style="flex:1;" placeholder="Номер дома">
+                    <input type="text" id="editChatStreet" class="migrated-style-59" placeholder="Улица">
+                    <input type="text" id="editChatHouse" class="migrated-style-60" placeholder="Номер дома">
                 </div>
 
-                <div class="flex-row" style="margin-top:16px; max-width: 400px;">
-                    <button class="btn btn-primary" id="editChatButton" style="flex:1;">Редактировать</button>
-                    <button class="btn btn-danger" id="editChatCancleButton" style="flex:1;">Отмена</button>
+                <div class="flex-row migrated-style-61">
+                    <button class="btn btn-primary migrated-style-62" id="editChatButton">Редактировать</button>
+                    <button class="btn btn-danger migrated-style-63" id="editChatCancleButton">Отмена</button>
                 </div>
             </section>
         </div>
@@ -334,14 +336,14 @@
             <section class="card" title="Список отложенных сообщений.">
                 <div class="card-title">
                     Запланированные задачи
-                    <button class="btn btn-icon" id="refreshScheduledBtn" title="Обновить" aria-label="Обновить список" style="margin-left:auto;">
+                    <button class="btn btn-icon migrated-style-64" id="refreshScheduledBtn" title="Обновить" aria-label="Обновить список">
                         <svg class="icon">
                             <use href="/static/sprite.svg#icon-refresh"></use>
                         </svg>
                     </button>
                 </div>
                 <div class="scheduled-list" id="scheduledList">
-                    <p style="color: var(--text-secondary); text-align:center; padding:20px 0;">Нет запланированных
+                    <p class="migrated-style-65">Нет запланированных
                         задач</p>
                 </div>
             </section>
@@ -356,9 +358,9 @@
                     </svg> Инструкция по использованию
                 </div>
 
-                <div style="display: flex; flex-direction: column; gap: 28px; line-height: 1.8; font-size: 15px;">
+                <div class="migrated-style-66">
                     <div>
-                        <h3 style="margin-bottom: 10px; color: var(--accent-blue); font-size: 18px;">
+                        <h3 class="migrated-style-67">
                             <svg class="icon">
                                 <use href="/static/sprite.svg#icon-send"></use>
                             </svg> Добро пожаловать в ЭХО Центра!
@@ -368,8 +370,8 @@
                             и сотни чатов за один раз.</p>
                     </div>
                     <div
-                        style="background: rgba(88,166,255,0.1); border: 1px solid var(--accent-blue); border-radius: var(--radius); padding: 16px 20px;">
-                        <h3 style="margin-bottom: 6px; color: var(--accent-blue);">
+                        class="migrated-style-68">
+                        <h3 class="migrated-style-69">
                             <svg class="icon">
                                 <use href="/static/sprite.svg#icon-search"></use>
                             </svg> Главная фишка — подсказки
@@ -378,12 +380,12 @@
                                 подсказка</strong>. Просто наведите на них курсор мышки и задержите на полсекунды.</p>
                     </div>
                     <div>
-                        <h3 style="margin-bottom: 10px; color: var(--accent-blue); font-size: 18px;">
+                        <h3 class="migrated-style-70">
                             <svg class="icon">
                                 <use href="/static/sprite.svg#icon-edit"></use>
                             </svg> Как отправить сообщение
                         </h3>
-                        <ol style="padding-left: 24px; margin-bottom: 16px;">
+                        <ol class="migrated-style-71">
                             <li>Перейдите на вкладку <strong>«Отправка»</strong>.</li>
                             <li>В блоке <strong>«Сообщение»</strong> введите нужный текст.</li>
                             <li>Если нужно, перетащите файлы в зону загрузки.</li>
@@ -393,13 +395,13 @@
                         </ol>
                     </div>
                     <div>
-                        <h3 style="margin-bottom: 10px; color: var(--accent-blue); font-size: 18px;">
+                        <h3 class="migrated-style-72">
                             <svg class="icon">
                                 <use href="/static/sprite.svg#icon-clock"></use>
                             </svg> Отложенная отправка
                         </h3>
                         <p>Если вам нужно, чтобы сообщение ушло не сейчас, а в конкретное время:</p>
-                        <ol style="padding-left: 24px;">
+                        <ol class="migrated-style-73">
                             <li>Поставьте галочку на <strong>«Отложенная отправка»</strong>.</li>
                             <li>Выберите точную дату и время.</li>
                             <li>Нажмите «Отправить».</li>
@@ -418,7 +420,7 @@
             <div class="modal-box max-preview-box">
                 <button class="modal-close" id="closePreviewBtn" title="Закрыть предпросмотр"
                     aria-label="Закрыть предпросмотр">&times;</button>
-                <div class="modal-title" id="previewModalTitle" style="margin-bottom: 0;">Предпросмотр сообщения</div>
+                <div class="modal-title migrated-style-74" id="previewModalTitle">Предпросмотр сообщения</div>
                 <div class="max-chat-bg">
                     <div class="max-message-row">
                         <div class="max-avatar">Э</div>
@@ -438,7 +440,7 @@
         <!-- ===== ОКНО НАСТРОЕК ===== -->
         <div class="modal-overlay" id="settingsModal" role="dialog" aria-modal="true"
             aria-labelledby="settingsModalTitle">
-            <div class="modal-box" style="max-width: 450px;">
+            <div class="modal-box migrated-style-75">
                 <button class="modal-close" id="closeSettingsBtn" title="Закрыть настройки"
                     aria-label="Закрыть настройки">&times;</button>
                 <div class="modal-title" id="settingsModalTitle">
@@ -454,20 +456,20 @@
 
                 <!-- Вкладка: Основные -->
                 <div class="settings-content active" id="stab-general">
-                    <label class="field-label" style="margin-top: 0;">Задержка между отправками (мс)</label>
-                    <input type="number" id="settingsDefaultDelay" value="1000" min="500" max="2000" step="100"
-                        style="margin-bottom: 8px;" title="Сколько миллисекунд ждать перед отправкой в следующий чат">
+                    <label class="field-label migrated-style-76">Задержка между отправками (мс)</label>
+                    <input type="number" id="settingsDefaultDelay" value="1000" min="0" max="60000" step="1"
+                        class="migrated-style-77" title="Сколько миллисекунд ждать перед отправкой в следующий чат">
 
                     <div
-                        style="background: var(--bg-input); border-radius: 8px; padding: 12px; margin-bottom: 20px; font-size: 13px; color: var(--text-secondary); line-height: 1.5;">
+                        class="migrated-style-78">
                         <b>Рекомендуемое значение:</b> 1000 мс (1 секунда).<br>
                         🔹 <b>От 700 до 1000 мс</b> — быстрая рассылка.<br>
                         🔹 <b>От 1000 до 2000 мс</b> — безопасный режим.
                     </div>
 
                     <label class="field-label">Тема оформления</label>
-                    <button class="btn btn-outline" id="settingsThemeToggle"
-                        style="width: 100%; justify-content: center; margin-bottom: 20px;">
+                    <button class="btn btn-outline migrated-style-79" id="settingsThemeToggle"
+                       >
                         <svg class="icon theme-icon-moon">
                             <use href="/static/sprite.svg#icon-theme"></use>
                         </svg>
@@ -477,9 +479,9 @@
                         <span id="themeBtnText">Сменить тему</span>
                     </button>
 
-                    <label class="field-label" style="color: var(--accent-red);">Управление аккаунтом</label>
-                    <button class="btn btn-danger" id="exitbtn"
-                        style="width: 100%; justify-content: center; margin-bottom: 10px;">
+                    <label class="field-label migrated-style-80">Управление аккаунтом</label>
+                    <button class="btn btn-danger migrated-style-81" id="exitbtn"
+                       >
                         <svg class="icon">
                             <use href="/static/sprite.svg#icon-logout"></use>
                         </svg> Выйти из аккаунта
@@ -488,7 +490,7 @@
 
                 <!-- Вкладка: Безопасность -->
                 <div class="settings-content" id="stab-security">
-                    <label class="field-label" style="margin-top: 0;">Текущий пароль</label>
+                    <label class="field-label migrated-style-82">Текущий пароль</label>
                     <div class="password-wrapper">
                         <input type="checkbox" id="toggle_oldPassword" class="pwd-toggle">
                         <input type="text" id="oldPassword" class="pwd-input" placeholder="Введите старый пароль">
@@ -519,7 +521,7 @@
                     <div class="password-strength">
                         <div class="password-strength-bar" id="pwdStrengthBar"></div>
                     </div>
-                    <div class="password-strength-text" id="pwdStrengthText" style="color: var(--text-secondary);">
+                    <div class="password-strength-text migrated-style-83" id="pwdStrengthText">
                         Сложность пароля</div>
 
                     <label class="field-label">Подтвердите новый пароль</label>
@@ -536,9 +538,9 @@
                         </label>
                     </div>
 
-                    <div class="flex-row" style="margin-top: 20px;">
-                        <button class="btn btn-warning" id="changePasswordBtn"
-                            style="flex: 1; justify-content: center;">Сменить пароль</button>
+                    <div class="flex-row migrated-style-84">
+                        <button class="btn btn-warning migrated-style-85" id="changePasswordBtn"
+                           >Сменить пароль</button>
                     </div>
                 </div>
             </div>
@@ -547,17 +549,17 @@
         <!-- ===== ОКНО ПОДТВЕРЖДЕНИЯ ===== -->
         <div class="modal-overlay" id="confirmModal" role="dialog" aria-modal="true"
             aria-labelledby="confirmModalTitle">
-            <div class="modal-box" style="max-width: 400px; text-align: center; padding: 30px 24px;">
-                <div class="modal-title" id="confirmModalTitle" style="margin-bottom: 12px; font-size: 20px;">Подтверждение</div>
+            <div class="modal-box migrated-style-86">
+                <div class="modal-title migrated-style-87" id="confirmModalTitle">Подтверждение</div>
                 <div id="confirmMessage"
-                    style="color: var(--text-secondary); margin-bottom: 24px; line-height: 1.5; font-size: 15px;">
+                    class="migrated-style-88">
                     Вы уверены, что хотите это сделать?
                 </div>
-                <div class="flex-row" style="justify-content: center; gap: 12px;">
-                    <button class="btn btn-danger" id="confirmYesBtn" style="flex: 1; justify-content: center;">Да,
+                <div class="flex-row migrated-style-89">
+                    <button class="btn btn-danger migrated-style-90" id="confirmYesBtn">Да,
                         удалить</button>
-                    <button class="btn btn-outline" id="confirmNoBtn"
-                        style="flex: 1; justify-content: center;">Отмена</button>
+                    <button class="btn btn-outline migrated-style-91" id="confirmNoBtn"
+                       >Отмена</button>
                 </div>
             </div>
         </div>
@@ -569,16 +571,18 @@
                 <div id="progress-bar" class="progress-track-bar" role="progressbar" aria-valuemin="0"
                     aria-valuemax="100" aria-valuenow="0"></div>
             </div>
-            <div style="display:flex; align-items:center; justify-content:space-between; gap:12px; margin-top:8px;">
+            <ul id="progress-errors" class="progress-counter migrated-style-92"></ul>
+            <div class="migrated-style-93">
                 <div id="progress-counter" class="progress-counter">0 / 0</div>
-                <div id="progress-actions" style="display:flex; gap:8px;">
-                    <button class="btn btn-outline" id="progress-retry-btn" type="button" style="display:none; padding:4px 10px; font-size:12px;">Повторить ошибки</button>
-                    <button class="btn btn-danger" id="progress-cancel-btn" type="button" style="display:none; padding:4px 10px; font-size:12px;">Отменить</button>
+                <div id="progress-actions" class="migrated-style-94">
+                    <button class="btn btn-outline migrated-style-95" id="progress-retry-btn" type="button">Повторить ошибки</button>
+                    <button class="btn btn-danger migrated-style-96" id="progress-cancel-btn" type="button">Отменить</button>
                 </div>
             </div>
         </div>
 
     </div>
+    <script src="/static/api.js"></script>
     <script src="/static/script.js"></script>
 </body>
 

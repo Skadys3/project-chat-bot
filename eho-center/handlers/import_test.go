@@ -84,6 +84,10 @@ func TestImportExcelRejectsBrokenFile(t *testing.T) {
 
 	assert.Equal(t, http.StatusBadRequest, rr.Code)
 	assert.Contains(t, rr.Body.String(), "Excel")
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &payload))
+	assert.Equal(t, false, payload["success"])
+	assert.NotEmpty(t, payload["error"])
 }
 
 func TestImportExcelReturnsRowErrorReport(t *testing.T) {
@@ -112,6 +116,28 @@ func TestImportExcelReturnsRowErrorReport(t *testing.T) {
 	require.Len(t, payload.Errors, 1)
 	assert.Equal(t, 3, payload.Errors[0].Row)
 	assert.Contains(t, payload.Errors[0].Error, "5 колонок")
+}
+
+func TestImportExcelRejectsBlankRequiredFieldsAndCapsErrors(t *testing.T) {
+	content := buildWorkbook(t, [][]any{
+		{"id", "address", "street", "house", "uk"},
+		{"chat-1", "Address", "Street", "   ", "UK"},
+	})
+	rr := httptest.NewRecorder()
+	ImportExcel(rr, multipartRequest(t, "file", "blank-field.xlsx", content))
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+	var payload map[string]any
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &payload))
+	assert.Equal(t, false, payload["success"])
+	assert.NotEmpty(t, payload["errors"])
+
+	var rowErrors []importRowError
+	for i := 0; i < maxImportErrors+5; i++ {
+		rowErrors = appendImportError(rowErrors, i+1, "invalid")
+	}
+	assert.Len(t, rowErrors, maxImportErrors)
+	assert.False(t, exceedsImportRowLimit(maxImportRows+1))
+	assert.True(t, exceedsImportRowLimit(maxImportRows+2))
 }
 
 func TestImportExcelRequiresFileField(t *testing.T) {

@@ -9,7 +9,7 @@ linters:
   # Набор из govet и ineffassign почти ничего не ловил: незакрытые rows,
   # непроверенные ошибки и мёртвый код проходили в CI. Здесь включены
   # линтеры, которые на текущем коде дают ноль замечаний и ловят реальные
-  # ошибки, не требуя правок в замороженном eho-center-legacy.
+  # ошибки.
   enable:
     - bodyclose
     - errcheck
@@ -28,12 +28,3 @@ linters:
     # в отложенных вызовах, оставляя содержательные проверки.
     presets:
       - std-error-handling
-
-    rules:
-      # eho-center-legacy заморожен: новые линтеры проверяют только
-      # поддерживаемый модуль, иначе CI требовал бы правок в legacy.
-      - path: ^eho-center-legacy/
-        linters:
-          - errcheck
-          - rowserrcheck
-          - sqlclosecheck

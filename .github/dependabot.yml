@@ -10,15 +10,6 @@ updates:
       go-dependencies:
         patterns: ["*"]
 
-  - package-ecosystem: gomod
-    directory: /eho-center-legacy
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-    groups:
-      go-dependencies:
-        patterns: ["*"]
-
   - package-ecosystem: github-actions
     directory: /
     schedule:
@@ -30,12 +21,6 @@ updates:
 
   - package-ecosystem: docker
     directory: /eho-center
-    schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
-
-  - package-ecosystem: docker
-    directory: /eho-center-legacy
     schedule:
       interval: weekly
     open-pull-requests-limit: 5

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -88,6 +89,7 @@ type Chat struct {
 }
 
 type Attachment struct {
+	ID    int64  `json:"id"`
 	Name  string `json:"name"`
 	Size  int64  `json:"size"`
 	Token string `json:"token"`
@@ -96,10 +98,34 @@ type Attachment struct {
 }
 
 type NewAttachment struct {
-	Name  string
-	Size  int64
-	Token string
-	Type  string
+	Name  string `json:"name"`
+	Size  int64  `json:"size"`
+	Token string `json:"token"`
+	Type  string `json:"type"`
+}
+
+// MessageOperation is a durable edit or delete request.
+type MessageOperation struct {
+	ID         int64  `json:"id"`
+	UserID     int64  `json:"user_id"`
+	Kind       string `json:"kind"`
+	UnicID     int64  `json:"unic_id"`
+	Payload    string `json:"-"`
+	Status     string `json:"status"`
+	CreatedAt  string `json:"created_at"`
+	StartedAt  string `json:"started_at,omitempty"`
+	FinishedAt string `json:"finished_at,omitempty"`
+	Total      int    `json:"total"`
+	Current    int    `json:"current"`
+	Failed     int    `json:"failed"`
+}
+
+type MessageOperationTarget struct {
+	ID       int64  `json:"id"`
+	Mid      string `json:"mid"`
+	Status   string `json:"status"`
+	Error    string `json:"error,omitempty"`
+	Attempts int    `json:"attempts"`
 }
 
 type UnicMessage struct {
@@ -111,14 +137,29 @@ type UnicMessage struct {
 
 var defaultDB *DB
 
+const UploadCacheTTL = 7 * 24 * time.Hour
+
 // ErrNotADatabase означает, что файл существует, но SQLCipher не смог его
 // расшифровать. Почти всегда это неверный DB_PASSWORD, а не повреждение:
 // файл нельзя пересоздавать, пока не проверен прежний пароль.
 var ErrNotADatabase = errors.New("database file cannot be decrypted")
 
+// ErrOperationActive означает, что по этой записи уже выполняется операция.
+var ErrOperationActive = errors.New("message operation already active")
+
 // isNotADatabaseError распознаёт ответ SQLCipher на неверный ключ.
 func isNotADatabaseError(err error) bool {
 	return err != nil && strings.Contains(strings.ToLower(err.Error()), "file is not a database")
+}
+
+// isActiveOperationError распознаёт нарушение уникального индекса активной
+// операции по истории.
+func isActiveOperationError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint failed") && strings.Contains(msg, "message_ops.unic_id")
 }
 
 func Init(cfg Config) error {
@@ -145,12 +186,7 @@ func Open(cfg Config) (*DB, error) {
 	}
 
 	// _pragma_key применяется к каждому соединению из пула автоматически.
-	dsn := fmt.Sprintf(
-		"file:%s?_pragma_key=%s&_pragma_cipher_page_size=%d&_busy_timeout=5000&_foreign_keys=on&_journal_mode=WAL&_synchronous=NORMAL",
-		cfg.Path,
-		url.QueryEscape(cfg.Password),
-		cfg.CipherPageSize,
-	)
+	dsn := databaseDSN(cfg.Path, cfg.Password, cfg.CipherPageSize)
 
 	sqlDB, err := sql.Open("sqlite3", dsn)
 	if err != nil {
@@ -179,6 +215,37 @@ func Open(cfg Config) (*DB, error) {
 	}
 
 	return &DB{DB: sqlDB, path: cfg.Path}, nil
+}
+
+func databaseDSN(path, password string, cipherPageSize int) string {
+	fileURL := sqliteFileURL(path)
+	query := url.Values{}
+	query.Set("_pragma_key", password)
+	query.Set("_pragma_cipher_page_size", strconv.Itoa(cipherPageSize))
+	query.Set("_busy_timeout", "5000")
+	query.Set("_foreign_keys", "on")
+	query.Set("_journal_mode", "WAL")
+	query.Set("_synchronous", "NORMAL")
+	fileURL.RawQuery = query.Encode()
+	return fileURL.String()
+}
+
+func readOnlyDatabaseDSN(path, password string) string {
+	fileURL := sqliteFileURL(path)
+	query := url.Values{}
+	query.Set("mode", "ro")
+	query.Set("_pragma_key", password)
+	query.Set("_busy_timeout", "5000")
+	fileURL.RawQuery = query.Encode()
+	return fileURL.String()
+}
+
+func sqliteFileURL(path string) url.URL {
+	path = filepath.ToSlash(path)
+	if len(path) >= 3 && path[1] == ':' && path[2] == '/' {
+		path = "/" + path
+	}
+	return url.URL{Scheme: "file", Path: path}
 }
 
 // applyMigrations применяет встроенные SQL-миграции, каждую в своей транзакции.
@@ -343,13 +410,13 @@ func migrateScheduledToUTC(db *sql.DB) error {
 	}
 	defer rows.Close()
 
-	type legacy struct {
+	type scheduledTimestamp struct {
 		id    int64
 		value string
 	}
-	var pending []legacy
+	var pending []scheduledTimestamp
 	for rows.Next() {
-		var item legacy
+		var item scheduledTimestamp
 		if err := rows.Scan(&item.id, &item.value); err != nil {
 			return fmt.Errorf("storage: inspect scheduled timestamps: %w", err)
 		}
@@ -490,12 +557,6 @@ func GetChatsPage(id, address, street, house, uk string, limit, offset int) ([]C
 		return nil, 0, err
 	}
 	return chats, total, nil
-}
-
-// GetChats оставлен для вызовов, которым нужен полный список.
-func GetChats(id, address, street, house, uk string) ([]Chat, error) {
-	chats, _, err := GetChatsPage(id, address, street, house, uk, 0, 0)
-	return chats, err
 }
 
 func AddChat(id, address, street, house, uk string) error {
@@ -766,8 +827,8 @@ func loadAttachments(d *DB, messages []UnicMessage) error {
 	}
 
 	rows, err := d.Query(
-		`SELECT unic_id, name, size, token, type, date FROM attachments WHERE unic_id IN (`+
-			strings.Join(placeholders, ",")+`) ORDER BY unic_id, name`,
+		`SELECT unic_id, id, name, size, token, type, date FROM attachments WHERE unic_id IN (`+
+			strings.Join(placeholders, ",")+`) ORDER BY unic_id, id`,
 		args...)
 	if err != nil {
 		return err
@@ -779,7 +840,7 @@ func loadAttachments(d *DB, messages []UnicMessage) error {
 			unicID int64
 			a      Attachment
 		)
-		if err := rows.Scan(&unicID, &a.Name, &a.Size, &a.Token, &a.Type, &a.Date); err != nil {
+		if err := rows.Scan(&unicID, &a.ID, &a.Name, &a.Size, &a.Token, &a.Type, &a.Date); err != nil {
 			return err
 		}
 		if i, ok := positions[unicID]; ok {
@@ -787,12 +848,6 @@ func loadAttachments(d *DB, messages []UnicMessage) error {
 		}
 	}
 	return rows.Err()
-}
-
-// GetMessagesDB оставлен для вызовов, которым нужна вся история.
-func GetMessagesDB() ([]UnicMessage, error) {
-	messages, _, err := GetMessagesPage(0, 0, "", "")
-	return messages, err
 }
 
 func UpdateUnicMessage(text string, attachments int, unicID int64) error {
@@ -882,6 +937,16 @@ func GetMidFromAllMessages(unicID int64) ([]string, error) {
 		result = append(result, s)
 	}
 	return result, rows.Err()
+}
+
+func HistoryExists(unicID int64) (bool, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return false, fmt.Errorf("database: not initialized")
+	}
+	var exists int
+	err := d.QueryRow(`SELECT EXISTS(SELECT 1 FROM unic_messages WHERE unic_id=?)`, unicID).Scan(&exists)
+	return exists == 1, err
 }
 
 // CleanOldMessages удаляет сообщения старше указанного числа дней.
@@ -1023,35 +1088,11 @@ func GetTokenByHash(hash string) (string, error) {
 		return "", fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
 	}
 	var token string
-	err := d.QueryRow(`SELECT token FROM temp_storage WHERE hash = ? LIMIT 1`, hash).Scan(&token)
+	err := d.QueryRow(
+		`SELECT token FROM temp_storage WHERE hash = ? AND created_at >= ? LIMIT 1`,
+		hash, time.Now().UTC().Add(-UploadCacheTTL).Format(time.RFC3339),
+	).Scan(&token)
 	return token, err
-}
-
-// GetTokensByHashes возвращает токены в порядке переданных hash-значений.
-// Запросы выполняются по одному: встроенный SQLCipher не всегда содержит
-// расширение JSON1, поэтому json_each здесь не используется.
-func GetTokensByHashes(hashes []string) ([]string, error) {
-	d := defaultDB
-	if d == nil || d.DB == nil {
-		return nil, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
-	}
-	if len(hashes) == 0 {
-		return nil, nil
-	}
-
-	tokens := make([]string, 0, len(hashes))
-	for _, hash := range hashes {
-		var token string
-		err := d.QueryRow(`SELECT token FROM temp_storage WHERE hash = ? LIMIT 1`, hash).Scan(&token)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return nil, fmt.Errorf("ошибка при получении токенов по hash: %w", err)
-		}
-		tokens = append(tokens, token)
-	}
-	return tokens, nil
 }
 
 // GetUploadsByHashes возвращает параметры ранее загруженных файлов по SHA-256
@@ -1066,11 +1107,17 @@ func GetUploadsByHashes(hashes []string) ([]NewAttachment, error) {
 		return nil, nil
 	}
 
+	cutoff := time.Now().UTC().Add(-UploadCacheTTL).Format(time.RFC3339)
 	uploads := make([]NewAttachment, 0, len(hashes))
+	seen := make(map[string]struct{}, len(hashes))
 	for _, hash := range hashes {
+		if _, ok := seen[hash]; ok {
+			continue
+		}
+		seen[hash] = struct{}{}
 		var upload NewAttachment
 		err := d.QueryRow(
-			`SELECT name, size, token, type FROM temp_storage WHERE hash = ? LIMIT 1`, hash).
+			`SELECT name, size, token, type FROM temp_storage WHERE hash = ? AND created_at >= ? LIMIT 1`, hash, cutoff).
 			Scan(&upload.Name, &upload.Size, &upload.Token, &upload.Type)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
@@ -1121,82 +1168,31 @@ func CleanOldTempFiles(cutoff time.Time) (int64, error) {
 	return res.RowsAffected()
 }
 
-func GetTokensFromTempStorage(names []string, sizes []int64, types []string) ([]string, error) {
+//================ ATTACHMENTS====================
+
+func GetAttachmentsByIDs(ids []int64, unicID int64) ([]Attachment, error) {
 	d := defaultDB
 	if d == nil || d.DB == nil {
 		return nil, fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
 	}
-
-	if len(names) != len(sizes) || len(names) != len(types) {
-		return nil, errors.New("все три массива должны быть одной длины")
-	}
-
-	// SQLCipher может быть собран без JSON1, поэтому не используем json_each.
-	// Список вложений невелик, отдельные запросы предсказуемы и сохраняют порядок.
-	tokens := make([]string, 0, len(names))
-	for i := range names {
-		var token string
-		err := d.QueryRow(
-			`SELECT token FROM temp_storage
-			 WHERE name = ? AND size = ? AND type = ? LIMIT 1`,
-			names[i], sizes[i], types[i]).Scan(&token)
-		if errors.Is(err, sql.ErrNoRows) {
+	attachments := make([]Attachment, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if _, ok := seen[id]; ok {
 			continue
 		}
+		seen[id] = struct{}{}
+		var attachment Attachment
+		err := d.QueryRow(
+			`SELECT id, name, size, token, type, date FROM attachments WHERE id = ? AND unic_id = ?`,
+			id, unicID,
+		).Scan(&attachment.ID, &attachment.Name, &attachment.Size, &attachment.Token, &attachment.Type, &attachment.Date)
 		if err != nil {
-			return nil, fmt.Errorf("ошибка при получении токена из временного хранилища: %w", err)
+			return nil, err
 		}
-		tokens = append(tokens, token)
+		attachments = append(attachments, attachment)
 	}
-	return tokens, nil
-}
-
-// CleanTempFiles удаляет из временного хранилища только те файлы,
-// которые были успешно отправлены. Остальные остаются нетронутыми.
-func CleanTempFiles(names []string, sizes []int64, types []string) error {
-	d := defaultDB
-	if d == nil || d.DB == nil {
-		return fmt.Errorf("database: соединение не инициализировано")
-	}
-
-	tx, err := d.Begin()
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	for i := range names {
-		if i >= len(sizes) || i >= len(types) {
-			break
-		}
-		_, err := tx.Exec(
-			`DELETE FROM temp_storage WHERE name = ? AND size = ? AND type = ?`,
-			names[i], sizes[i], types[i],
-		)
-		if err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-//================ ATTACHMENTS====================
-
-func GetTokenFromAttachments(name string, size int64, typeStr string, unicID int64) (string, error) {
-	d := defaultDB
-	if d == nil || d.DB == nil {
-		return "", fmt.Errorf("database: соединение не инициализировано (вызван ли database.Init?)")
-	}
-
-	var token string
-	err := d.QueryRow(
-		`SELECT token FROM attachments
-		 WHERE name = ? AND size = ? AND type = ? AND unic_id = ?`,
-		name, size, typeStr, unicID).Scan(&token)
-	if err != nil {
-		return "", err
-	}
-	return token, nil
+	return attachments, nil
 }
 
 func NotDeleteOldAttachments(oldTokens []string, unicID int64) error {
@@ -1251,6 +1247,432 @@ func AddNewAttachments(tokens []string, names []string, sizes []int64, types []s
 			names[i], sizes[i], tokens[i], types[i], unicID, date); err != nil {
 			return err
 		}
+	}
+	return tx.Commit()
+}
+
+func ReplaceAttachments(keepIDs []int64, uploads []NewAttachment, unicID int64) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: соединение не инициализировано")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if len(keepIDs) == 0 {
+		if _, err := tx.Exec(`DELETE FROM attachments WHERE unic_id = ?`, unicID); err != nil {
+			return err
+		}
+	} else {
+		placeholders := make([]string, len(keepIDs))
+		args := make([]any, 0, len(keepIDs)+1)
+		args = append(args, unicID)
+		for i, id := range keepIDs {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		if _, err := tx.Exec(`DELETE FROM attachments WHERE unic_id = ? AND id NOT IN (`+strings.Join(placeholders, ",")+")", args...); err != nil {
+			return err
+		}
+	}
+	var date string
+	if err := tx.QueryRow(`SELECT date FROM unic_messages WHERE unic_id = ?`, unicID).Scan(&date); err != nil {
+		return err
+	}
+	for _, upload := range uploads {
+		if _, err := tx.Exec(
+			`INSERT INTO attachments(name, size, token, type, unic_id, date) VALUES(?, ?, ?, ?, ?, ?)`,
+			upload.Name, upload.Size, upload.Token, upload.Type, unicID, date,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// CreateMessageOperation persists the request and its targets before returning.
+func CreateMessageOperation(userID int64, kind string, unicID int64, payload string, mids []string) (int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database: not initialized")
+	}
+	if kind != "edit" && kind != "delete" {
+		return 0, fmt.Errorf("invalid operation kind")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists int
+	if err := tx.QueryRow(`SELECT 1 FROM unic_messages WHERE unic_id = ?`, unicID).Scan(&exists); err != nil {
+		return 0, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.Exec(`INSERT INTO message_ops(user_id, kind, unic_id, payload, status, created_at) VALUES(?, ?, ?, ?, 'pending', ?)`, userID, kind, unicID, payload, now)
+	if err != nil {
+		if isActiveOperationError(err) {
+			return 0, fmt.Errorf("%w: %w", ErrOperationActive, err)
+		}
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	for _, mid := range mids {
+		if _, err := tx.Exec(`INSERT INTO message_op_targets(op_id, mid, status, updated_at) VALUES(?, ?, 'pending', ?)`, id, mid, now); err != nil {
+			return 0, err
+		}
+	}
+	return id, tx.Commit()
+}
+
+func GetMessageOperation(id, userID int64) (*MessageOperation, []MessageOperationTarget, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, nil, fmt.Errorf("database: not initialized")
+	}
+	var op MessageOperation
+	err := d.QueryRow(`SELECT id,user_id,kind,unic_id,payload,status,created_at,COALESCE(started_at,''),COALESCE(finished_at,'') FROM message_ops WHERE id=? AND (?=0 OR user_id=?)`, id, userID, userID).
+		Scan(&op.ID, &op.UserID, &op.Kind, &op.UnicID, &op.Payload, &op.Status, &op.CreatedAt, &op.StartedAt, &op.FinishedAt)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows, err := d.Query(`SELECT id,mid,status,error,attempts FROM message_op_targets WHERE op_id=? ORDER BY id`, id)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var targets []MessageOperationTarget
+	for rows.Next() {
+		var t MessageOperationTarget
+		if err := rows.Scan(&t.ID, &t.Mid, &t.Status, &t.Error, &t.Attempts); err != nil {
+			return nil, nil, err
+		}
+		targets = append(targets, t)
+		op.Total++
+		if t.Status == "sent" {
+			op.Current++
+		}
+		if t.Status == "error" {
+			op.Failed++
+		}
+	}
+	return &op, targets, rows.Err()
+}
+
+func GetMessageOperationInternal(id int64) (*MessageOperation, []MessageOperationTarget, error) {
+	return GetMessageOperation(id, 0)
+}
+
+func GetPendingMessageOperations() ([]int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: not initialized")
+	}
+	rows, err := d.Query(`SELECT id FROM message_ops WHERE status='pending' ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func RecoverMessageOperations() ([]int64, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: not initialized")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err = tx.Exec(`UPDATE message_op_targets SET status='pending',error='',updated_at=? WHERE status='sending' AND op_id IN (SELECT id FROM message_ops WHERE status='running')`, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+	if _, err = tx.Exec(`UPDATE message_ops SET status='pending' WHERE status='running'`); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return GetPendingMessageOperations()
+}
+
+func MarkMessageOperationRunning(id int64) (bool, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return false, fmt.Errorf("database: not initialized")
+	}
+	res, err := d.Exec(`UPDATE message_ops SET status='running',started_at=COALESCE(started_at,?) WHERE id=? AND status='pending'`, time.Now().UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+func GetPendingMessageOperationTargets(id int64) ([]MessageOperationTarget, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return nil, fmt.Errorf("database: not initialized")
+	}
+	rows, err := d.Query(`SELECT id,mid,status,error,attempts FROM message_op_targets WHERE op_id=? AND status='pending' ORDER BY id`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []MessageOperationTarget
+	for rows.Next() {
+		var t MessageOperationTarget
+		if err := rows.Scan(&t.ID, &t.Mid, &t.Status, &t.Error, &t.Attempts); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// CountMessageOperationTargets возвращает общее число целей операции.
+// Лёгкий запрос для прогресса: не загружает сами цели.
+func CountMessageOperationTargets(id int64) (int, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database: not initialized")
+	}
+	var total int
+	err := d.QueryRow(`SELECT COUNT(*) FROM message_op_targets WHERE op_id=?`, id).Scan(&total)
+	return total, err
+}
+
+func UpdateMessageOperationTarget(id int64, status, errText string, attempts int) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: not initialized")
+	}
+	_, err := d.Exec(`UPDATE message_op_targets SET status=?,error=?,attempts=?,updated_at=? WHERE id=?`, status, errText, attempts, time.Now().UTC().Format(time.RFC3339Nano), id)
+	return err
+}
+
+// sentMessageIDs возвращает mid целей операции, которые уже отправлены.
+// Используется при частичном удалении: неудавшиеся mid остаются в истории.
+func sentMessageIDs(tx *sql.Tx, id int64) ([]string, error) {
+	rows, err := tx.Query(`SELECT mid FROM message_op_targets WHERE op_id=? AND status='sent'`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var mids []string
+	for rows.Next() {
+		var mid string
+		if err := rows.Scan(&mid); err != nil {
+			return nil, err
+		}
+		mids = append(mids, mid)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return mids, nil
+}
+
+func CancelMessageOperation(id, userID int64) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: not initialized")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err := tx.Exec(`UPDATE message_ops SET status='cancelled',finished_at=? WHERE id=? AND user_id=? AND status IN ('pending','running')`, now, id, userID)
+	if err != nil {
+		return err
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed == 0 {
+		return fmt.Errorf("operation is not active")
+	}
+	if _, err = tx.Exec(`UPDATE message_op_targets SET status='cancelled',updated_at=? WHERE op_id=? AND status IN ('pending','sending')`, now, id); err != nil {
+		return err
+	}
+	var kind string
+	var unicID int64
+	if err = tx.QueryRow(`SELECT kind,unic_id FROM message_ops WHERE id=? AND user_id=?`, id, userID).Scan(&kind, &unicID); err != nil {
+		return err
+	}
+	if kind == "delete" {
+		var sent, total int
+		if err = tx.QueryRow(`SELECT COALESCE(SUM(status='sent'),0),COUNT(*) FROM message_op_targets WHERE op_id=?`, id).Scan(&sent, &total); err != nil {
+			return err
+		}
+		if sent == total && total > 0 {
+			if _, err = tx.Exec(`DELETE FROM all_messages WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(`DELETE FROM attachments WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(`DELETE FROM unic_messages WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		mids, e := sentMessageIDs(tx, id)
+		if e != nil {
+			return e
+		}
+		for _, mid := range mids {
+			if _, err = tx.Exec(`DELETE FROM all_messages WHERE unic_id=? AND self_id=?`, unicID, mid); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+func RetryMessageOperation(id, userID int64) (int, error) {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return 0, fmt.Errorf("database: not initialized")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var status string
+	if err = tx.QueryRow(`SELECT status FROM message_ops WHERE id=? AND user_id=?`, id, userID).Scan(&status); err != nil {
+		return 0, err
+	}
+	if status != "partial" && status != "failed" {
+		return 0, fmt.Errorf("operation cannot be retried")
+	}
+	res, err := tx.Exec(`UPDATE message_op_targets SET status='pending',error='',updated_at=? WHERE op_id=? AND status IN ('error','pending')`, time.Now().UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return int(n), err
+	}
+	_, err = tx.Exec(`UPDATE message_ops SET status='pending',finished_at=NULL WHERE id=?`, id)
+	if err != nil {
+		return 0, err
+	}
+	return int(n), tx.Commit()
+}
+
+// FinalizeMessageOperation applies history changes and closes the operation atomically.
+func FinalizeMessageOperation(id int64, status string, text string, keepIDs []int64, uploads []NewAttachment) error {
+	d := defaultDB
+	if d == nil || d.DB == nil {
+		return fmt.Errorf("database: not initialized")
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var kind string
+	var unicID int64
+	var userID int64
+	if err = tx.QueryRow(`SELECT kind,unic_id,user_id FROM message_ops WHERE id=?`, id).Scan(&kind, &unicID, &userID); err != nil {
+		return err
+	}
+	var sent, total int
+	if err = tx.QueryRow(`SELECT COALESCE(SUM(status='sent'),0),COUNT(*) FROM message_op_targets WHERE op_id=?`, id).Scan(&sent, &total); err != nil {
+		return err
+	}
+	if kind == "edit" && status == "completed" {
+		flag := 0
+		if len(keepIDs)+len(uploads) > 0 {
+			flag = 1
+		}
+		res, e := tx.Exec(`UPDATE unic_messages SET text=?,attachments=? WHERE unic_id=?`, text, flag, unicID)
+		if e != nil {
+			return e
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return fmt.Errorf("history record not found")
+		}
+		if len(keepIDs) == 0 {
+			if _, e = tx.Exec(`DELETE FROM attachments WHERE unic_id=?`, unicID); e != nil {
+				return e
+			}
+		} else {
+			marks := make([]string, len(keepIDs))
+			args := []any{unicID}
+			for i, v := range keepIDs {
+				marks[i] = "?"
+				args = append(args, v)
+			}
+			if _, e = tx.Exec(`DELETE FROM attachments WHERE unic_id=? AND id NOT IN (`+strings.Join(marks, ",")+`)`, args...); e != nil {
+				return e
+			}
+			var count int
+			if e = tx.QueryRow(`SELECT COUNT(*) FROM attachments WHERE unic_id=? AND id IN (`+strings.Join(marks, ",")+`)`, args...).Scan(&count); e != nil {
+				return e
+			}
+			if count != len(keepIDs) {
+				return fmt.Errorf("selected attachment no longer belongs to history")
+			}
+		}
+		var date string
+		if e = tx.QueryRow(`SELECT date FROM unic_messages WHERE unic_id=?`, unicID).Scan(&date); e != nil {
+			return e
+		}
+		for _, a := range uploads {
+			if _, e = tx.Exec(`INSERT INTO attachments(name,size,token,type,unic_id,date) VALUES(?,?,?,?,?,?)`, a.Name, a.Size, a.Token, a.Type, unicID, date); e != nil {
+				return e
+			}
+		}
+	}
+	if kind == "delete" && sent > 0 {
+		if sent == total {
+			if _, err = tx.Exec(`DELETE FROM all_messages WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(`DELETE FROM attachments WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+			if _, err = tx.Exec(`DELETE FROM unic_messages WHERE unic_id=?`, unicID); err != nil {
+				return err
+			}
+		} else {
+			mids, e := sentMessageIDs(tx, id)
+			if e != nil {
+				return e
+			}
+			for _, mid := range mids {
+				if _, err = tx.Exec(`DELETE FROM all_messages WHERE unic_id=? AND self_id=?`, unicID, mid); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	_, err = tx.Exec(`UPDATE message_ops SET status=?,finished_at=? WHERE id=?`, status, time.Now().UTC().Format(time.RFC3339Nano), id)
+	if err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -1615,6 +2037,8 @@ func MarkBroadcastRunning(id int64) (bool, error) {
 }
 
 // UpdateBroadcastTarget сохраняет результат отправки в конкретный чат.
+// Обновляются только цели в статусе sending: отменённые пользователем или
+// уже завершённые цели не должны менять статус задним числом.
 func UpdateBroadcastTarget(targetID int64, status, mid, errMessage string, attempts int) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {
@@ -1622,7 +2046,7 @@ func UpdateBroadcastTarget(targetID int64, status, mid, errMessage string, attem
 	}
 	_, err := d.Exec(
 		`UPDATE broadcast_targets SET status = ?, mid = ?, error = ?, attempts = ?, updated_at = ?
-		 WHERE id = ?`,
+		 WHERE id = ? AND status = 'sending'`,
 		status, mid, errMessage, attempts, time.Now().UTC().Format(time.RFC3339), targetID)
 	return err
 }
@@ -1889,8 +2313,7 @@ func VacuumInto(dest string) error {
 // VerifyBackup открывает копию только для чтения и проверяет целостность и
 // обязательные таблицы. Миграции не применяются: бэкап не изменяется.
 func VerifyBackup(path, password string) error {
-	dsn := fmt.Sprintf("file:%s?mode=ro&_pragma_key=%s&_busy_timeout=5000",
-		path, url.QueryEscape(password))
+	dsn := readOnlyDatabaseDSN(path, password)
 	db, err := sql.Open("sqlite3", dsn)
 	if err != nil {
 		return err
@@ -1942,7 +2365,9 @@ func ResetUserPassword(userID int64, newHash string) error {
 }
 
 // UpdateUserPassword обновляет хеш пароля пользователя по его ID.
-func UpdateUserPassword(userID int64, newHash, currentToken string) error {
+// currentTokenHash — SHA-256 hex текущего cookie-токена: все остальные
+// сессии пользователя завершаются.
+func UpdateUserPassword(userID int64, newHash, currentTokenHash string) error {
 	d := defaultDB
 	if d == nil || d.DB == nil {
 		return fmt.Errorf("database: соединение не инициализировано")
@@ -1955,7 +2380,7 @@ func UpdateUserPassword(userID int64, newHash, currentToken string) error {
 	if _, err := tx.Exec(`UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?`, newHash, userID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND token != ?`, userID, currentToken); err != nil {
+	if _, err := tx.Exec(`DELETE FROM sessions WHERE user_id = ? AND token != ?`, userID, currentTokenHash); err != nil {
 		return err
 	}
 	return tx.Commit()

@@ -29,6 +29,24 @@ func TestProxyList(t *testing.T) {
 	assert.Empty(t, proxies)
 }
 
+func TestOriginList(t *testing.T) {
+	t.Setenv("ALLOWED_ORIGINS", " https://Example.com , http://app.example:8080,")
+	origins, err := originList("ALLOWED_ORIGINS")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"https://example.com", "http://app.example:8080"}, origins)
+
+	for _, raw := range []string{"ftp://example.com", "https://example.com/path", "https://example.com?x=1", "https://user@example.com"} {
+		t.Setenv("ALLOWED_ORIGINS", raw)
+		_, err := originList("ALLOWED_ORIGINS")
+		assert.Error(t, err, "expected %q to be rejected", raw)
+	}
+
+	t.Setenv("ALLOWED_ORIGINS", "")
+	origins, err = originList("ALLOWED_ORIGINS")
+	require.NoError(t, err)
+	assert.Empty(t, origins)
+}
+
 func TestBootstrapPasswordPath(t *testing.T) {
 	t.Setenv("BOOTSTRAP_PASSWORD_FILE", "")
 	t.Setenv("DB_PATH", filepath.Join("data", "eho.db"))

@@ -105,8 +105,8 @@ func ChangePassword(w http.ResponseWriter, r *http.Request) {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Заполните все поля"}, http.StatusBadRequest)
 		return
 	}
-	if len(reqBody.NewPassword) < 8 {
-		util.WriteJSON(w, map[string]any{"success": false, "error": "Новый пароль должен быть не короче 8 символов"}, http.StatusBadRequest)
+	if err := auth.ValidatePassword(reqBody.NewPassword); err != nil {
+		util.WriteJSON(w, map[string]any{"success": false, "error": err.Error()}, http.StatusBadRequest)
 		return
 	}
 	if reqBody.OldPassword == reqBody.NewPassword {
@@ -140,11 +140,11 @@ func ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	currentToken := ""
-	if cookie, err := r.Cookie("session_token"); err == nil {
-		currentToken = cookie.Value
+	currentTokenHash := ""
+	if cookie, err := r.Cookie(auth.SessionCookieName); err == nil {
+		currentTokenHash = auth.HashToken(cookie.Value)
 	}
-	if err := database.UpdateUserPassword(user.ID, string(newHash), currentToken); err != nil {
+	if err := database.UpdateUserPassword(user.ID, string(newHash), currentTokenHash); err != nil {
 		util.WriteJSON(w, map[string]any{"success": false, "error": "Ошибка сохранения в БД"}, http.StatusInternalServerError)
 		return
 	}

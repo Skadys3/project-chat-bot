@@ -43,6 +43,25 @@ func TestPagesDeclareViewport(t *testing.T) {
 	}
 }
 
+func TestFrontendUsesSharedAPIAndExternalStyles(t *testing.T) {
+	for _, page := range []string{"static/index.html", "static/index1.html"} {
+		data, err := staticFiles.ReadFile(page)
+		require.NoError(t, err)
+		assert.NotContains(t, string(data), "style=", "%s must not contain inline style attributes", page)
+		assert.NotContains(t, string(data), "<style", "%s must load styles from the stylesheet", page)
+	}
+	apiClient, err := staticFiles.ReadFile("static/api.js")
+	require.NoError(t, err)
+	assert.Contains(t, string(apiClient), "csrf_invalid", "shared API client must refresh CSRF token and retry")
+	assert.Contains(t, string(apiClient), "window.location.assign('/login')", "unauthorized API calls must redirect to login")
+	script, err := staticFiles.ReadFile("static/script.js")
+	require.NoError(t, err)
+	assert.NotContains(t, string(script), "style=", "script templates must not add inline style attributes")
+	assert.Contains(t, string(script), "rel=\"noopener noreferrer\"", "external MAX links must isolate the opened tab")
+	assert.Contains(t, string(script), "getDefaultDelay()", "message delays must preserve a valid zero value")
+	assert.Contains(t, string(script), "loadNextChatPage", "chat results must support pagination")
+}
+
 // TestScriptConfirmsSendAndClearsDraftOnLogout проверяет требования к
 // фронтенду, которые легко потерять при рефакторинге script.js.
 func TestScriptConfirmsSendAndClearsDraftOnLogout(t *testing.T) {

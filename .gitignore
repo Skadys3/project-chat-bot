@@ -10,10 +10,6 @@ eho-center/eho-center
 eho-center/eho-center.exe
 eho-center/eho-center-linux
 eho-center/eho-center.pid
-eho-center-legacy/eho-center
-eho-center-legacy/eho-center.exe
-eho-center-legacy/eho-center-linux
-eho-center-legacy/eho-center.pid
 db/
 backups/
 *.log

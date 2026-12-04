@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"encoding/hex"
@@ -9,6 +11,7 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 
@@ -17,11 +20,47 @@ import (
 )
 
 const (
-	// Имя cookie, где лежит токен сессии.
-	sessionCookie = "session_token"
+	// SessionCookieName — имя cookie, где лежит исходный токен сессии.
+	// В таблице sessions хранится только SHA-256 от него.
+	SessionCookieName = "session_token"
+	sessionCookie     = SessionCookieName
+
 	// Время жизни сессии.
 	sessionTTLDefault = 7 * 24 * time.Hour
+
+	// maxSessionsPerUser ограничивает число одновременных сессий: при
+	// входе самые старые удаляются, чтобы украденный токен не жил вечно.
+	maxSessionsPerUser = 10
+
+	// Минимальная и рекомендуемая длина пароля в символах (рунах), а также
+	// предельный размер в байтах: bcrypt игнорирует всё после 72 байт.
+	MinPasswordRunes         = 8
+	RecommendedPasswordRunes = 12
+	MaxPasswordBytes         = 72
 )
+
+var (
+	ErrPasswordTooShort = fmt.Errorf("пароль должен быть не короче %d символов (рекомендуется %d)", MinPasswordRunes, RecommendedPasswordRunes)
+	ErrPasswordTooLong  = fmt.Errorf("пароль не должен быть длиннее %d байт", MaxPasswordBytes)
+)
+
+// HashToken возвращает SHA-256 hex от токена сессии. В БД хранится только
+// хеш: утечка таблицы sessions не даёт готовых cookie.
+func HashToken(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// ValidatePassword проверяет длину пароля в символах и байтах.
+func ValidatePassword(password string) error {
+	if utf8.RuneCountInString(password) < MinPasswordRunes {
+		return ErrPasswordTooShort
+	}
+	if len(password) > MaxPasswordBytes {
+		return ErrPasswordTooLong
+	}
+	return nil
+}
 
 var (
 	sessionTTL   = sessionTTLDefault
@@ -119,25 +158,46 @@ func Login(w http.ResponseWriter, r *http.Request, username, password string) er
 		return ErrInvalidCredentials
 	}
 
-	// Если у клиента уже была сессия — удалим её.
-	if old, err := r.Cookie(sessionCookie); err == nil {
-		_, _ = database.GetDB().Exec(
-			`DELETE FROM sessions WHERE token = ?`, old.Value,
-		)
-	}
-
 	token, err := newToken()
 	if err != nil {
 		return fmt.Errorf("auth: generate token: %w", err)
 	}
-
 	expiresAt := time.Now().Add(sessionTTL)
-	_, err = db.Exec(
-		`INSERT INTO sessions(token, user_id, expires_at) VALUES (?, ?, ?)`,
-		token, id, expiresAt.UTC().Format(time.RFC3339),
-	)
+
+	tx, err := db.Begin()
 	if err != nil {
+		return fmt.Errorf("auth: begin session transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Если у клиента уже была сессия — удалим её.
+	if old, err := r.Cookie(sessionCookie); err == nil {
+		if _, err := tx.Exec(
+			`DELETE FROM sessions WHERE token = ?`, HashToken(old.Value),
+		); err != nil {
+			return fmt.Errorf("auth: delete previous session: %w", err)
+		}
+	}
+
+	if _, err := tx.Exec(
+		`INSERT INTO sessions(token, user_id, expires_at) VALUES (?, ?, ?)`,
+		HashToken(token), id, expiresAt.UTC().Format(time.RFC3339),
+	); err != nil {
 		return fmt.Errorf("auth: insert session: %w", err)
+	}
+
+	// Оставляем только самые свежие сессии пользователя. rowid нужен,
+	// потому что created_at хранится с точностью до секунды.
+	if _, err := tx.Exec(
+		`DELETE FROM sessions
+		 WHERE user_id = ? AND rowid NOT IN (
+			SELECT rowid FROM sessions WHERE user_id = ?
+			ORDER BY created_at DESC, rowid DESC LIMIT ?
+		 )`, id, id, maxSessionsPerUser); err != nil {
+		return fmt.Errorf("auth: prune old sessions: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("auth: commit session: %w", err)
 	}
 
 	http.SetCookie(w, &http.Cookie{
@@ -157,14 +217,26 @@ func ValidateCSRF(cookieToken, headerToken string) bool {
 	return cookieToken != "" && headerToken != "" && subtle.ConstantTimeCompare([]byte(cookieToken), []byte(headerToken)) == 1
 }
 
-func StartSessionCleanup() {
-	go func() {
-		ticker := time.NewTicker(time.Hour)
-		defer ticker.Stop()
-		for range ticker.C {
+// StartSessionCleanup запускает фоновую очистку просроченных сессий.
+// Останавливается вместе с ctx.
+func StartSessionCleanup(ctx context.Context) {
+	go sessionCleanupLoop(ctx, time.Hour)
+}
+
+func sessionCleanupLoop(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
 			_, _ = database.GetDB().Exec(`DELETE FROM sessions WHERE expires_at <= ?`, time.Now().UTC().Format(time.RFC3339))
 		}
-	}()
+	}
 }
 
 // Logout удаляет сессию и сбрасывает cookie.
@@ -172,7 +244,7 @@ func Logout(w http.ResponseWriter, r *http.Request) error {
 	c, err := r.Cookie(sessionCookie)
 	if err == nil {
 		_, _ = database.GetDB().Exec(
-			`DELETE FROM sessions WHERE token = ?`, c.Value,
+			`DELETE FROM sessions WHERE token = ?`, HashToken(c.Value),
 		)
 	}
 
@@ -206,7 +278,7 @@ func UserFromRequest(r *http.Request) (*User, error) {
 		FROM sessions s
 		JOIN users u ON u.id = s.user_id
 		WHERE s.token = ?
-	`, c.Value).Scan(&u.ID, &u.Username, &u.MustChangePassword, &expiresAt)
+	`, HashToken(c.Value)).Scan(&u.ID, &u.Username, &u.MustChangePassword, &expiresAt)
 
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNoSession
@@ -218,7 +290,7 @@ func UserFromRequest(r *http.Request) (*User, error) {
 	exp, err := time.Parse(time.RFC3339, expiresAt)
 	if err != nil || time.Now().After(exp) {
 		// чистим просроченную сессию
-		_, _ = db.Exec(`DELETE FROM sessions WHERE token = ?`, c.Value)
+		_, _ = db.Exec(`DELETE FROM sessions WHERE token = ?`, HashToken(c.Value))
 		return nil, ErrSessionExpired
 	}
 

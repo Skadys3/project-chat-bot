@@ -20,8 +20,7 @@ import (
 )
 
 const (
-	tempStorageTTL = 7 * 24 * time.Hour
-	cleanupPeriod  = 6 * time.Hour
+	cleanupPeriod = 6 * time.Hour
 )
 
 // Attachment — готовое к отправке вложение (токен уже получен).
@@ -45,6 +44,7 @@ type Message struct {
 type Manager struct {
 	client      *maxapi.Client
 	concurrency int
+	workerSlots chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -63,6 +63,7 @@ func New(ctx context.Context, client *maxapi.Client, concurrency int) *Manager {
 	return &Manager{
 		client:      client,
 		concurrency: concurrency,
+		workerSlots: make(chan struct{}, concurrency),
 		ctx:         managerCtx,
 		cancel:      cancel,
 		active:      make(map[int64]context.CancelFunc),
@@ -107,7 +108,7 @@ func (m *Manager) Start() {
 }
 
 func (m *Manager) cleanupTempStorage() {
-	removed, err := database.CleanOldTempFiles(time.Now().UTC().Add(-tempStorageTTL))
+	removed, err := database.CleanOldTempFiles(time.Now().UTC().Add(-database.UploadCacheTTL))
 	if err != nil {
 		slog.Error("failed to clean temporary storage", "error", err)
 		return
@@ -278,12 +279,18 @@ func (m *Manager) run(ctx context.Context, id int64) {
 				if ctx.Err() != nil {
 					return
 				}
+				select {
+				case m.workerSlots <- struct{}{}:
+				case <-ctx.Done():
+					return
+				}
 				// Фиксируем начало отправки до запроса: если процесс
 				// упадёт, при старте цель не будет отправлена повторно.
 				if err := database.MarkBroadcastTargetSending(target.ID); err != nil {
 					slog.Error("failed to mark target sending", "target_id", target.ID, "error", err)
 				}
 				mid, sendErr := m.send(ctx, message, target.ChatID)
+				<-m.workerSlots
 				results <- jobResult{target: target, mid: mid, err: sendErr}
 				if message.Delay > 0 {
 					timer := time.NewTimer(time.Duration(message.Delay) * time.Millisecond)
@@ -317,6 +324,13 @@ func (m *Manager) run(ctx context.Context, id int64) {
 	total := len(targets)
 	failedCount := 0
 	for result := range results {
+		if errors.Is(result.err, context.Canceled) {
+			// Отмена не является ошибкой отправки: результат неизвестен,
+			// поэтому цель остаётся sending. «Повторить ошибки» такие цели
+			// не переотправляет, а восстановление после падения обработает
+			// их как прерванные.
+			continue
+		}
 		attempts := result.target.Attempts + 1
 		if result.err != nil {
 			updateTarget(func() error {
@@ -516,8 +530,9 @@ func taskName(kind string) string {
 }
 
 func truncateError(value string) string {
-	if len(value) > 500 {
-		return value[:500]
+	runes := []rune(value)
+	if len(runes) > 500 {
+		return string(runes[:500])
 	}
 	return value
 }

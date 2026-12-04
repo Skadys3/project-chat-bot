@@ -65,7 +65,7 @@ func TestLoginAPISuccessAndFailure(t *testing.T) {
 
 	var sessionCookie *http.Cookie
 	for _, cookie := range success.Result().Cookies() {
-		if cookie.Name == "session_token" {
+		if cookie.Name == auth.SessionCookieName {
 			sessionCookie = cookie
 		}
 	}
@@ -94,8 +94,10 @@ func TestImportExcelWritesAndUpdatesRows(t *testing.T) {
 		{"chat-1", "Address 1", "Street 1", "1", "UK-1"},
 		{"chat-2", "Address 2", "Street 2", "2", "UK-2"},
 	})
+	initialReq := multipartRequest(t, "file", "initial.xlsx", initial)
+	initialReq.URL.RawQuery = "confirm=true"
 	rr := httptest.NewRecorder()
-	ImportExcel(rr, multipartRequest(t, "file", "initial.xlsx", initial))
+	ImportExcel(rr, initialReq)
 	require.Equal(t, http.StatusOK, rr.Code)
 
 	var firstResult map[string]any
@@ -109,8 +111,10 @@ func TestImportExcelWritesAndUpdatesRows(t *testing.T) {
 		{"chat-1", "New address", "Street 1", "1", "UK-1"},
 		{"chat-2", "Address 2", "Street 2", "2", "UK-2"},
 	})
+	updatedReq := multipartRequest(t, "file", "updated.xlsx", updatedContent)
+	updatedReq.URL.RawQuery = "confirm=true"
 	rr = httptest.NewRecorder()
-	ImportExcel(rr, multipartRequest(t, "file", "updated.xlsx", updatedContent))
+	ImportExcel(rr, updatedReq)
 	require.Equal(t, http.StatusOK, rr.Code)
 
 	var secondResult map[string]any
@@ -173,38 +177,41 @@ func TestImportExcelPreviewDoesNotWrite(t *testing.T) {
 		{"chat-preview", "Address", "Street", "1", "UK"},
 	})
 
-	preview := multipartRequest(t, "file", "preview.xlsx", content)
-	preview.URL.RawQuery = "confirm=false"
-	rr := httptest.NewRecorder()
-	ImportExcel(rr, preview)
-	require.Equal(t, http.StatusOK, rr.Code)
+	// Без confirm импорт обязан остаться предпросмотром и ничего не писать.
+	for _, query := range []string{"", "confirm=false", "confirm=1x"} {
+		preview := multipartRequest(t, "file", "preview.xlsx", content)
+		preview.URL.RawQuery = query
+		rr := httptest.NewRecorder()
+		ImportExcel(rr, preview)
+		require.Equal(t, http.StatusOK, rr.Code)
 
-	var previewPayload struct {
-		Success bool `json:"success"`
-		Preview bool `json:"preview"`
-		Rows    int  `json:"rows"`
-		Added   int  `json:"added"`
-		Updated int  `json:"updated"`
+		var previewPayload struct {
+			Success bool `json:"success"`
+			Preview bool `json:"preview"`
+			Rows    int  `json:"rows"`
+			Added   int  `json:"added"`
+			Updated int  `json:"updated"`
+		}
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &previewPayload))
+		assert.True(t, previewPayload.Success)
+		assert.True(t, previewPayload.Preview, "query=%q", query)
+		assert.Equal(t, 1, previewPayload.Rows)
+		assert.Equal(t, 1, previewPayload.Added)
+		assert.Equal(t, 0, previewPayload.Updated)
+
+		_, total, err := database.GetChatsPage("", "", "", "", "", 10, 0)
+		require.NoError(t, err)
+		assert.Zero(t, total, "предпросмотр не должен писать в БД (query=%q)", query)
 	}
-	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &previewPayload))
-	assert.True(t, previewPayload.Success)
-	assert.True(t, previewPayload.Preview)
-	assert.Equal(t, 1, previewPayload.Rows)
-	assert.Equal(t, 1, previewPayload.Added)
-	assert.Equal(t, 0, previewPayload.Updated)
-
-	_, total, err := database.GetChatsPage("", "", "", "", "", 10, 0)
-	require.NoError(t, err)
-	assert.Zero(t, total, "предпросмотр не должен писать в БД")
 
 	apply := multipartRequest(t, "file", "preview.xlsx", content)
 	apply.URL.RawQuery = "confirm=true"
-	rr = httptest.NewRecorder()
+	rr := httptest.NewRecorder()
 	ImportExcel(rr, apply)
 	require.Equal(t, http.StatusOK, rr.Code)
 	assert.EqualValues(t, 1, decodeBody(t, rr)["added"])
 
-	_, total, err = database.GetChatsPage("", "", "", "", "", 10, 0)
+	_, total, err := database.GetChatsPage("", "", "", "", "", 10, 0)
 	require.NoError(t, err)
 	assert.Equal(t, 1, total)
 }
@@ -241,7 +248,7 @@ func TestChangePasswordRateLimited(t *testing.T) {
 	token := "change-password-session"
 	_, err = database.GetDB().Exec(
 		`INSERT INTO sessions(token, user_id, expires_at) VALUES(?, ?, ?)`,
-		token, user.ID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		auth.HashToken(token), user.ID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
 	require.NoError(t, err)
 
 	request := func() *httptest.ResponseRecorder {
@@ -250,7 +257,7 @@ func TestChangePasswordRateLimited(t *testing.T) {
 			"new_password": "brand-new-password",
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/change_password", bytes.NewReader(body))
-		req.AddCookie(&http.Cookie{Name: "session_token", Value: token})
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookieName, Value: token})
 		rr := httptest.NewRecorder()
 		auth.RequireAuth(ChangePassword)(rr, req)
 		return rr
@@ -261,4 +268,19 @@ func TestChangePasswordRateLimited(t *testing.T) {
 	}
 	assert.Equal(t, http.StatusTooManyRequests, request().Code)
 	assert.Equal(t, "900", request().Header().Get("Retry-After"))
+}
+
+func TestChangePasswordRejectsPasswordOverBcryptLimit(t *testing.T) {
+	initHandlersDB(t)
+	body, err := json.Marshal(map[string]string{
+		"old_password": "batch-password",
+		"new_password": strings.Repeat("я", 37),
+	})
+	require.NoError(t, err)
+	req := newAuthorizedRequest(t, http.MethodPost, "/api/change-password", body)
+	rr := httptest.NewRecorder()
+	auth.RequireAuth(ChangePassword)(rr, req)
+
+	require.Equal(t, http.StatusBadRequest, rr.Code)
+	assert.Contains(t, rr.Body.String(), "72 байт")
 }

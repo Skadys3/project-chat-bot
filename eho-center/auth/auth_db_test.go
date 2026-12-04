@@ -3,7 +3,9 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -138,7 +140,7 @@ func TestUserFromRequestRejectsExpiredSession(t *testing.T) {
 	require.NoError(t, database.GetDB().QueryRow(`SELECT id FROM users WHERE username = ?`, "alice").Scan(&userID))
 	_, err := database.GetDB().Exec(
 		`INSERT INTO sessions(token, user_id, expires_at) VALUES(?, ?, ?)`,
-		"expired-token", userID, time.Now().Add(-time.Hour).UTC().Format(time.RFC3339))
+		HashToken("expired-token"), userID, time.Now().Add(-time.Hour).UTC().Format(time.RFC3339))
 	require.NoError(t, err)
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
@@ -147,7 +149,7 @@ func TestUserFromRequestRejectsExpiredSession(t *testing.T) {
 	assert.ErrorIs(t, err, ErrSessionExpired)
 
 	var sessionCount int
-	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = ?`, "expired-token").Scan(&sessionCount))
+	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = ?`, HashToken("expired-token")).Scan(&sessionCount))
 	assert.Equal(t, 0, sessionCount, "просроченная сессия должна удаляться")
 }
 
@@ -160,17 +162,17 @@ func TestUpdateUserPasswordResetsOtherSessions(t *testing.T) {
 	for _, token := range []string{"current-token", "other-token"} {
 		_, err := database.GetDB().Exec(
 			`INSERT INTO sessions(token, user_id, expires_at) VALUES(?, ?, ?)`,
-			token, userID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+			HashToken(token), userID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
 		require.NoError(t, err)
 	}
 
 	newHash, err := bcrypt.GenerateFromPassword([]byte("new-password"), bcrypt.DefaultCost)
 	require.NoError(t, err)
-	require.NoError(t, database.UpdateUserPassword(userID, string(newHash), "current-token"))
+	require.NoError(t, database.UpdateUserPassword(userID, string(newHash), HashToken("current-token")))
 
 	var currentCount, otherCount int
-	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = ?`, "current-token").Scan(&currentCount))
-	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = ?`, "other-token").Scan(&otherCount))
+	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = ?`, HashToken("current-token")).Scan(&currentCount))
+	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = ?`, HashToken("other-token")).Scan(&otherCount))
 	assert.Equal(t, 1, currentCount, "текущая сессия должна сохраниться")
 	assert.Equal(t, 0, otherCount, "остальные сессии должны быть сброшены")
 
@@ -199,13 +201,99 @@ func TestLogoutDeletesSession(t *testing.T) {
 	require.NoError(t, Logout(rr, req))
 
 	var sessionCount int
-	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = ?`, token).Scan(&sessionCount))
+	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = ?`, HashToken(token)).Scan(&sessionCount))
 	assert.Equal(t, 0, sessionCount)
 
 	cookies := rr.Result().Cookies()
 	require.Len(t, cookies, 1)
 	assert.Equal(t, sessionCookie, cookies[0].Name)
 	assert.Equal(t, -1, cookies[0].MaxAge)
+}
+
+func TestLoginStoresHashedSessionToken(t *testing.T) {
+	initAuthDB(t)
+	require.NoError(t, CreateUser("alice", "correct-password"))
+
+	rr := httptest.NewRecorder()
+	require.NoError(t, Login(rr, loginRequest("alice", "correct-password"), "alice", "correct-password"))
+	token := rr.Result().Cookies()[0].Value
+
+	var stored string
+	require.NoError(t, database.GetDB().QueryRow(`SELECT token FROM sessions`).Scan(&stored))
+	assert.Equal(t, HashToken(token), stored)
+	assert.NotEqual(t, token, stored, "в БД не должен лежать исходный cookie-токен")
+}
+
+func TestLoginLimitsSessionsPerUser(t *testing.T) {
+	initAuthDB(t)
+	require.NoError(t, CreateUser("alice", "correct-password"))
+
+	var userID int64
+	require.NoError(t, database.GetDB().QueryRow(`SELECT id FROM users WHERE username = 'alice'`).Scan(&userID))
+	for i := 0; i < maxSessionsPerUser; i++ {
+		_, err := database.GetDB().Exec(
+			`INSERT INTO sessions(token, user_id, expires_at) VALUES(?, ?, ?)`,
+			HashToken(fmt.Sprintf("old-token-%d", i)), userID,
+			time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		require.NoError(t, err)
+	}
+
+	rr := httptest.NewRecorder()
+	require.NoError(t, Login(rr, loginRequest("alice", "correct-password"), "alice", "correct-password"))
+
+	var count int
+	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE user_id = ?`, userID).Scan(&count))
+	assert.Equal(t, maxSessionsPerUser, count)
+
+	var oldest, newest int
+	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = ?`, HashToken("old-token-0")).Scan(&oldest))
+	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE token = ?`, HashToken(fmt.Sprintf("old-token-%d", maxSessionsPerUser-1))).Scan(&newest))
+	assert.Equal(t, 0, oldest, "самая старая сессия должна быть удалена")
+	assert.Equal(t, 1, newest, "свежие сессии должны остаться")
+}
+
+func TestSessionCleanupStopsWithContext(t *testing.T) {
+	initAuthDB(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		sessionCleanupLoop(ctx, time.Hour)
+		close(done)
+	}()
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("sessionCleanupLoop не остановился по отмене контекста")
+	}
+}
+
+func TestResetUserPasswordDeletesAllSessions(t *testing.T) {
+	initAuthDB(t)
+	require.NoError(t, CreateUser("alice", "old-password"))
+
+	var userID int64
+	require.NoError(t, database.GetDB().QueryRow(`SELECT id FROM users WHERE username = 'alice'`).Scan(&userID))
+	for _, token := range []string{"first-token", "second-token"} {
+		_, err := database.GetDB().Exec(
+			`INSERT INTO sessions(token, user_id, expires_at) VALUES(?, ?, ?)`,
+			HashToken(token), userID, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		require.NoError(t, err)
+	}
+
+	newHash, err := bcrypt.GenerateFromPassword([]byte("new-password"), bcrypt.DefaultCost)
+	require.NoError(t, err)
+	require.NoError(t, database.ResetUserPassword(userID, string(newHash)))
+
+	var count int
+	require.NoError(t, database.GetDB().QueryRow(`SELECT COUNT(*) FROM sessions WHERE user_id = ?`, userID).Scan(&count))
+	assert.Equal(t, 0, count, "сброс пароля должен завершить все сессии")
+
+	var mustChange int
+	require.NoError(t, database.GetDB().QueryRow(`SELECT must_change_password FROM users WHERE id = ?`, userID).Scan(&mustChange))
+	assert.Equal(t, 1, mustChange)
 }
 
 func TestRequireAuthWithMustChangePassword(t *testing.T) {
