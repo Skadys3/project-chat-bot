@@ -149,7 +149,7 @@ func main() {
 		maxapi.WithRateLimit(cfg.MaxRPS, cfg.MaxRPSBurst),
 	)
 	handlers.ConfigureRuntime(apiClient, cfg.MaxUploadMB)
-	handlers.ConfigureLimits(cfg.MaxRecipients, cfg.MaxTextRunes)
+	handlers.ConfigureLimits(cfg.MaxRecipients, cfg.MaxTextRunes, cfg.MaxRPS)
 
 	staticFS, err := fs.Sub(staticFiles, "static")
 	if err != nil {

@@ -40,6 +40,9 @@ var (
 	// maxMessageTextRunes — лимит текста сообщения в символах (рунах, не
 	// байтах). Значение задаётся через MAX_TEXT_RUNES.
 	maxMessageTextRunes = 4000
+	// maxRPS — общий лимит запросов к MAX, который показывается клиенту
+	// для оценки времени рассылки. Значение задаётся через MAX_RPS.
+	maxRPS = 20.0
 )
 
 var errMissingTokens = errors.New("не найдены токены для части вложений")
@@ -104,12 +107,15 @@ func ConfigureRuntime(client *maxapi.Client, maxUploadMB int) {
 
 // ConfigureLimits задаёт ограничения рассылки из конфигурации.
 // Некорректные значения игнорируются, чтобы не отключить проверку.
-func ConfigureLimits(recipients, textRunes int) {
+func ConfigureLimits(recipients, textRunes int, rps float64) {
 	if recipients > 0 {
 		maxRecipients = recipients
 	}
 	if textRunes > 0 {
 		maxMessageTextRunes = textRunes
+	}
+	if rps > 0 {
+		maxRPS = rps
 	}
 }
 
@@ -1077,6 +1083,7 @@ func GetSearch(w http.ResponseWriter, r *http.Request) {
 		"limit":          limit,
 		"offset":         offset,
 		"max_recipients": maxRecipients,
+		"max_rps":        maxRPS,
 	}, http.StatusOK)
 }
 

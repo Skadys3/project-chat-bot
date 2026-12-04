@@ -116,6 +116,7 @@ let messagesLoading = false;
 let loadedChats = [];
 let chatTotal = 0;
 let chatMaxRecipients = 5000;
+let chatMaxRPS = 20;
 let chatQuery = new URLSearchParams();
 let selectedChatIds = new Set();
 const MESSAGES_PAGE_SIZE = 50;
@@ -645,6 +646,7 @@ async function loadChatPage(offset = 0, reset = true) {
         loadedChats = reset ? page : loadedChats.concat(page);
         chatTotal = Number(data.total) || 0;
         chatMaxRecipients = Number(data.max_recipients) || chatMaxRecipients;
+        chatMaxRPS = Number(data.max_rps) || chatMaxRPS;
         renderChatsList(loadedChats);
     } catch (error) { chatsList.innerHTML = '<div class="migrated-style-133">Ошибка загрузки чатов</div>'; showStatus(error.message, 'error'); }
 }
@@ -1426,6 +1428,16 @@ function getDefaultDelay() {
     return Number.isFinite(value) && value >= 0 && value <= 60000 ? value : 1000;
 }
 
+// Оценка времени рассылки: получатели / min(общий лимит MAX, частота паузы).
+function estimateBroadcastMinutes(recipients) {
+    const delay = getDefaultDelay();
+    const byPause = delay > 0 ? 1000 / delay : Infinity;
+    const rps = Math.min(chatMaxRPS > 0 ? chatMaxRPS : 20, byPause);
+    if (!(rps > 0) || !(recipients > 0)) return '';
+    const minutes = Math.ceil(recipients / rps / 60);
+    return minutes > 0 ? `, ≈ ${minutes} мин` : '';
+}
+
 settingsBtn.addEventListener('click', () => {
     let savedDelay = getDefaultDelay();
     settingsDefaultDelay.value = savedDelay;
@@ -1630,7 +1642,7 @@ sendButton.addEventListener('click', () => {
     else {
         const action = scheduleToggle.checked ? 'Запланировать' : 'Отправить';
         const preview = message.length > 80 ? message.slice(0, 80) + '…' : message;
-        showConfirm(`${action} в ${chatId.length} чатов? «${preview}» Вложений: ${uploadedFiles.length}`, () => {
+        showConfirm(`${action} в ${chatId.length} чатов? «${preview}» Вложений: ${uploadedFiles.length}${estimateBroadcastMinutes(chatId.length)}`, () => {
             if (scheduleToggle.checked) {
                 scheduleMessage(chatId, message, get_array_files_hashes(uploadedFiles), scheduledAt.value);
             } else {
