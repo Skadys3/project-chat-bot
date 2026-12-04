@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -37,6 +39,7 @@ const DefaultHTTPTimeout = 10 * time.Minute
 const (
 	maxAttempts    = 3
 	baseRetryDelay = 500 * time.Millisecond
+	maxRatePenalty = 30 * time.Second
 	maxErrorBody   = 8 << 10
 	maxUploadBody  = 1 << 20
 )
@@ -78,8 +81,12 @@ type Client struct {
 	baseURL            string
 	http               *http.Client
 	retryDelay         time.Duration
+	limiter            *rateLimiter
 	uploadAuthHosts    []string
 	uploadAllowedHosts []string
+
+	logMu        sync.Mutex
+	lastRateWarn time.Time
 }
 
 // Option настраивает клиент при создании. Опции нужны интеграционным
@@ -111,6 +118,15 @@ func WithRetryDelay(delay time.Duration) Option {
 		if delay >= 0 {
 			c.retryDelay = delay
 		}
+	}
+}
+
+// WithRateLimit включает общий для клиента ограничитель запросов.
+// rps — средняя скорость в запросах в секунду, burst — сколько запросов
+// разрешено выполнить сразу. Некорректные значения отключают ограничитель.
+func WithRateLimit(rps float64, burst int) Option {
+	return func(c *Client) {
+		c.limiter = newRateLimiter(rps, burst)
 	}
 }
 
@@ -515,12 +531,24 @@ func FileTypeFromMime(mimeType string) string {
 	}
 }
 
+func (c *Client) wait(ctx context.Context) error {
+	if c.limiter == nil {
+		return nil
+	}
+	return c.limiter.Wait(ctx)
+}
+
 // do выполняет запрос, повторяя временные ошибки.
 func (c *Client) do(ctx context.Context, newRequest func() (*http.Request, error)) (*http.Response, error) {
 	var lastErr error
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		// Слот резервируется перед каждой попыткой, включая повтор после
+		// 429/5xx: повторы не должны обходить общий бюджет запросов.
+		if err := c.wait(ctx); err != nil {
 			return nil, err
 		}
 		req, err := newRequest()
@@ -563,6 +591,25 @@ func (c *Client) do(ctx context.Context, newRequest func() (*http.Request, error
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		_ = resp.Body.Close()
 		lastErr = &APIError{StatusCode: resp.StatusCode, Body: truncateBody(body)}
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			penalty := rateLimitPenalty(attempt, retryAfter)
+			if c.limiter != nil {
+				c.limiter.Penalize(penalty)
+				c.warnRateLimited(penalty)
+			}
+			if attempt == maxAttempts {
+				break
+			}
+			// При включённом лимитере следующий Wait сам выдержит штраф.
+			if c.limiter == nil {
+				if err := sleepBackoff(ctx, attempt, retryAfter, c.retryDelay); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+
 		if attempt == maxAttempts {
 			break
 		}
@@ -575,6 +622,32 @@ func (c *Client) do(ctx context.Context, newRequest func() (*http.Request, error
 		lastErr = errors.New("max api: request failed")
 	}
 	return nil, lastErr
+}
+
+func rateLimitPenalty(attempt int, retryAfter time.Duration) time.Duration {
+	if retryAfter > 0 {
+		if retryAfter > maxRatePenalty {
+			return maxRatePenalty
+		}
+		return retryAfter
+	}
+	penalty := baseRetryDelay * time.Duration(1<<uint(attempt-1))
+	if penalty > maxRatePenalty {
+		return maxRatePenalty
+	}
+	return penalty
+}
+
+func (c *Client) warnRateLimited(penalty time.Duration) {
+	now := time.Now()
+	c.logMu.Lock()
+	if now.Sub(c.lastRateWarn) < time.Second {
+		c.logMu.Unlock()
+		return
+	}
+	c.lastRateWarn = now
+	c.logMu.Unlock()
+	slog.Warn("MAX API rate limited", "penalty", penalty)
 }
 
 func retryableStatus(status int) bool {
