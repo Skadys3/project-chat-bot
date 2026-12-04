@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -174,6 +175,72 @@ func TestRateWarningIsThrottled(t *testing.T) {
 	handler.mu.Lock()
 	defer handler.mu.Unlock()
 	assert.Equal(t, 1, handler.count, "предупреждение о 429 не чаще раза в секунду")
+}
+
+func maxInWindow(times []time.Time, window time.Duration) int {
+	sorted := append([]time.Time(nil), times...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Before(sorted[j]) })
+	max, j := 0, 0
+	for i := range sorted {
+		if j < i {
+			j = i
+		}
+		for j < len(sorted) && sorted[j].Sub(sorted[i]) < window {
+			j++
+		}
+		if n := j - i; n > max {
+			max = n
+		}
+	}
+	return max
+}
+
+func TestClientRateLimitSlidingWindowIntegration(t *testing.T) {
+	var mu sync.Mutex
+	var arrivals []time.Time
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		arrivals = append(arrivals, time.Now())
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(server.Close)
+
+	client := NewWithOptions(
+		"test-token",
+		WithBaseURL(server.URL),
+		WithRetryDelay(0),
+		WithRateLimit(20, 3),
+	)
+
+	const requests = 40
+	var wg sync.WaitGroup
+	errs := make(chan error, requests)
+	start := time.Now()
+	for i := 0; i < requests; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, err := client.do(context.Background(), func() (*http.Request, error) {
+				return http.NewRequest(http.MethodGet, server.URL+"/ping", nil)
+			})
+			if err == nil {
+				_ = resp.Body.Close()
+			}
+			errs <- err
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	assert.GreaterOrEqual(t, time.Since(start), 1700*time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.LessOrEqual(t, maxInWindow(arrivals, time.Second), 23,
+		"MAX_RPS=20 и burst=3 не должны давать больше 23 запросов за секунду")
 }
 
 func TestDoHonoursRetryAfterAndPenalizesLimiter(t *testing.T) {

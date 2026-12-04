@@ -222,6 +222,58 @@ func TestBroadcastDelayLimitsSendRate(t *testing.T) {
 	assert.LessOrEqual(t, rate, 5.2, "пауза 200 мс ограничивает одну рассылку примерно 5 сообщениями в секунду")
 }
 
+func maxRequestsInWindow(times []time.Time, window time.Duration) int {
+	sorted := append([]time.Time(nil), times...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Before(sorted[j]) })
+	max, j := 0, 0
+	for i := range sorted {
+		if j < i {
+			j = i
+		}
+		for j < len(sorted) && sorted[j].Sub(sorted[i]) < window {
+			j++
+		}
+		if n := j - i; n > max {
+			max = n
+		}
+	}
+	return max
+}
+
+func TestFiveBroadcastsRespectGlobalLimit(t *testing.T) {
+	var mu sync.Mutex
+	var arrivals []time.Time
+	manager := setupQueueTestWith(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		arrivals = append(arrivals, time.Now())
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid"}}}`))
+	}, 10, maxapi.WithRateLimit(20, 3))
+
+	const broadcasts, recipients = 5, 20
+	ids := make([]int64, 0, broadcasts)
+	for b := 0; b < broadcasts; b++ {
+		chats := make([]string, recipients)
+		for i := range chats {
+			chats[i] = fmt.Sprintf("b%d-chat-%02d", b, i)
+		}
+		id, err := manager.Create(1, "send", Message{Text: "hello", ChatIDs: chats}, 0)
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+
+	for _, id := range ids {
+		broadcast := waitForBroadcast(t, id, "completed")
+		assert.Equal(t, recipients, broadcast.Sent)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, arrivals, broadcasts*recipients)
+	assert.LessOrEqual(t, maxRequestsInWindow(arrivals, time.Second), 23,
+		"пять параллельных рассылок делят общий лимит MAX")
+}
+
 func TestBroadcastWithoutDelayIsLimitedByClientOnly(t *testing.T) {
 	manager := setupQueueTestWith(t, func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid"}}}`))
