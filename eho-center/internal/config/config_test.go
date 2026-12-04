@@ -90,6 +90,36 @@ func TestHostList(t *testing.T) {
 	}
 }
 
+func TestRateLimitConfigurationValidation(t *testing.T) {
+	t.Setenv("DB_PASSWORD", "db-password")
+	t.Setenv("MAX_RPS", "31")
+	_, err := LoadCLI()
+	require.Error(t, err, "MAX_RPS выше 30 должен ломать старт")
+	assert.Contains(t, err.Error(), "MAX_RPS")
+	assert.Contains(t, err.Error(), "30")
+
+	for _, value := range []string{"0", "11"} {
+		t.Setenv("MAX_RPS", "20")
+		t.Setenv("SEND_CONCURRENCY", value)
+		_, err = LoadCLI()
+		require.Error(t, err, "SEND_CONCURRENCY=%s должен ломать старт", value)
+		assert.Contains(t, err.Error(), "SEND_CONCURRENCY")
+	}
+
+	t.Setenv("SEND_CONCURRENCY", "3")
+	t.Setenv("MAX_RPS_BURST", "11")
+	_, err = LoadCLI()
+	require.Error(t, err, "MAX_RPS_BURST выше 10 должен ломать старт")
+	assert.Contains(t, err.Error(), "MAX_RPS_BURST")
+
+	t.Setenv("MAX_RPS_BURST", "3")
+	cfg, err := LoadCLI()
+	require.NoError(t, err)
+	assert.Equal(t, 20.0, cfg.MaxRPS)
+	assert.Equal(t, 3, cfg.MaxRPSBurst)
+	assert.Equal(t, 3, cfg.SendConcurrency)
+}
+
 func TestLoadCLIRequiresOnlyDatabaseSettings(t *testing.T) {
 	t.Setenv("MAX_BOT_TOKEN", "")
 	t.Setenv("DB_PATH", "")
