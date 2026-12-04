@@ -265,6 +265,9 @@ func (m *Manager) run(ctx context.Context, id int64) {
 
 	jobs := make(chan database.BroadcastTarget)
 	results := make(chan jobResult, len(targets))
+	// Один пейсер на всю рассылку: Delay ограничивает частоту стартов,
+	// а не время жизни воркера после ответа MAX.
+	pace := newPacer(message.Delay)
 
 	workers := m.concurrency
 	if workers > len(targets) {
@@ -277,6 +280,9 @@ func (m *Manager) run(ctx context.Context, id int64) {
 			defer workersWG.Done()
 			for target := range jobs {
 				if ctx.Err() != nil {
+					return
+				}
+				if err := pace.Wait(ctx); err != nil {
 					return
 				}
 				select {
@@ -292,15 +298,6 @@ func (m *Manager) run(ctx context.Context, id int64) {
 				mid, sendErr := m.send(ctx, message, target.ChatID)
 				<-m.workerSlots
 				results <- jobResult{target: target, mid: mid, err: sendErr}
-				if message.Delay > 0 {
-					timer := time.NewTimer(time.Duration(message.Delay) * time.Millisecond)
-					select {
-					case <-timer.C:
-					case <-ctx.Done():
-						timer.Stop()
-						return
-					}
-				}
 			}
 		}()
 	}

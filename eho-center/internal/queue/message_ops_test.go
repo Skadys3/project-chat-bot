@@ -24,16 +24,21 @@ import (
 
 func setupOperationTest(t *testing.T, handler http.HandlerFunc) (*OperationManager, *maxapi.Client) {
 	t.Helper()
+	return setupOperationTestWith(t, handler)
+}
+
+func setupOperationTestWith(t *testing.T, handler http.HandlerFunc, opts ...maxapi.Option) (*OperationManager, *maxapi.Client) {
+	t.Helper()
 
 	path := filepath.Join(t.TempDir(), "operations-test.db")
 	require.NoError(t, database.Init(database.Config{Path: path, Password: "test-db-password"}))
 
 	server := httptest.NewServer(handler)
-	client := maxapi.NewWithOptions(
-		"test-token",
+	base := []maxapi.Option{
 		maxapi.WithBaseURL(server.URL),
 		maxapi.WithRetryDelay(time.Millisecond),
-	)
+	}
+	client := maxapi.NewWithOptions("test-token", append(base, opts...)...)
 	ctx, cancel := context.WithCancel(context.Background())
 	manager := NewOperationManager(ctx, client, 2)
 
@@ -73,6 +78,36 @@ func TestOperationProcessesManyTargetsWithoutTimeout(t *testing.T) {
 		op, _, e := database.GetMessageOperation(id, 1)
 		return e == nil && op.Status == "completed"
 	}, 30*time.Second, 20*time.Millisecond, "операция не должна прерываться общим таймаутом")
+}
+
+func TestOperationSharesGlobalRateLimit(t *testing.T) {
+	previousDelay := operationDelay
+	operationDelay = 0
+	t.Cleanup(func() { operationDelay = previousDelay })
+
+	for _, kind := range []string{"edit", "delete"} {
+		t.Run(kind, func(t *testing.T) {
+			manager, _ := setupOperationTestWith(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+			}, maxapi.WithRateLimit(5, 1))
+
+			mids := []string{"mid-1", "mid-2", "mid-3", "mid-4"}
+			unicID, err := database.AddNewMessagesInf(mids, "text", nil, nil, nil, nil, 0)
+			require.NoError(t, err)
+
+			start := time.Now()
+			id, err := manager.Create(1, kind, unicID, EditPayload{Text: "new"}, mids)
+			require.NoError(t, err)
+
+			require.Eventually(t, func() bool {
+				op, _, e := database.GetMessageOperation(id, 1)
+				return e == nil && op.Status == "completed"
+			}, 10*time.Second, 20*time.Millisecond)
+
+			assert.GreaterOrEqual(t, time.Since(start), 550*time.Millisecond,
+				"операции %s должны расходовать общий лимит клиента", kind)
+		})
+	}
 }
 
 func TestOperationProgressUsesCounters(t *testing.T) {
