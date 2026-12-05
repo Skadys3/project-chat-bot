@@ -155,6 +155,7 @@ func TestGetSearchUsesOnlyGETAndQuery(t *testing.T) {
 	require.Len(t, chats, 1)
 	assert.Equal(t, "chat-1", chats[0].(map[string]any)["id"])
 	assert.EqualValues(t, maxRecipients, payload["max_recipients"])
+	assert.EqualValues(t, maxRPS, payload["max_rps"])
 
 	rr = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/db/get_search", strings.NewReader(`{"chatid":"chat-2"}`))
@@ -442,17 +443,21 @@ func TestSendMessagesCountsTextInRunesNotBytes(t *testing.T) {
 }
 
 func TestConfigureLimitsChangesPackageLimits(t *testing.T) {
-	originalRecipients, originalRunes := maxRecipients, maxMessageTextRunes
-	t.Cleanup(func() { maxRecipients, maxMessageTextRunes = originalRecipients, originalRunes })
+	originalRecipients, originalRunes, originalRPS := maxRecipients, maxMessageTextRunes, maxRPS
+	t.Cleanup(func() {
+		maxRecipients, maxMessageTextRunes, maxRPS = originalRecipients, originalRunes, originalRPS
+	})
 
-	ConfigureLimits(7, 11)
+	ConfigureLimits(7, 11, 12.5)
 	assert.Equal(t, 7, maxRecipients)
 	assert.Equal(t, 11, maxMessageTextRunes)
+	assert.Equal(t, 12.5, maxRPS)
 
 	// Некорректные значения не должны отключать проверки.
-	ConfigureLimits(0, -1)
+	ConfigureLimits(0, -1, 0)
 	assert.Equal(t, 7, maxRecipients)
 	assert.Equal(t, 11, maxMessageTextRunes)
+	assert.Equal(t, 12.5, maxRPS)
 }
 
 func TestSendMessagesSuccess(t *testing.T) {

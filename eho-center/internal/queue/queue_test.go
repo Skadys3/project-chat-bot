@@ -6,10 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,18 +27,23 @@ import (
 
 func setupQueueTest(t *testing.T, handler http.HandlerFunc) *Manager {
 	t.Helper()
+	return setupQueueTestWith(t, handler, 1)
+}
+
+func setupQueueTestWith(t *testing.T, handler http.HandlerFunc, concurrency int, opts ...maxapi.Option) *Manager {
+	t.Helper()
 
 	path := filepath.Join(t.TempDir(), "queue-test.db")
 	require.NoError(t, database.Init(database.Config{Path: path, Password: "test-db-password"}))
 
 	server := httptest.NewServer(handler)
-	client := maxapi.NewWithOptions(
-		"test-token",
+	base := []maxapi.Option{
 		maxapi.WithBaseURL(server.URL),
 		maxapi.WithRetryDelay(time.Millisecond),
-	)
+	}
+	client := maxapi.NewWithOptions("test-token", append(base, opts...)...)
 	ctx, cancel := context.WithCancel(context.Background())
-	manager := New(ctx, client, 1)
+	manager := New(ctx, client, concurrency)
 
 	t.Cleanup(func() {
 		cancel()
@@ -182,6 +190,103 @@ func TestBroadcastPartialFailureAndRetry(t *testing.T) {
 	for _, target := range targets {
 		assert.Equal(t, "sent", target.Status, target.ChatID)
 	}
+}
+
+func TestBroadcastDelayLimitsSendRate(t *testing.T) {
+	var mu sync.Mutex
+	var starts []time.Time
+	manager := setupQueueTestWith(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		starts = append(starts, time.Now())
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid"}}}`))
+	}, 10)
+
+	chats := make([]string, 10)
+	for i := range chats {
+		chats[i] = fmt.Sprintf("chat-%02d", i)
+	}
+
+	id, err := manager.Create(1, "send", Message{Text: "hello", ChatIDs: chats, Delay: 200}, 0)
+	require.NoError(t, err)
+	waitForBroadcast(t, id, "completed")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, starts, len(chats))
+	sort.Slice(starts, func(i, j int) bool { return starts[i].Before(starts[j]) })
+
+	elapsed := starts[len(starts)-1].Sub(starts[0])
+	rate := float64(len(starts)-1) / elapsed.Seconds()
+	assert.GreaterOrEqual(t, elapsed, 1600*time.Millisecond, "10 сообщений с паузой 200 мс не могут уйти быстрее 1,8 с")
+	assert.LessOrEqual(t, rate, 5.2, "пауза 200 мс ограничивает одну рассылку примерно 5 сообщениями в секунду")
+}
+
+func maxRequestsInWindow(times []time.Time, window time.Duration) int {
+	sorted := append([]time.Time(nil), times...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Before(sorted[j]) })
+	max, j := 0, 0
+	for i := range sorted {
+		if j < i {
+			j = i
+		}
+		for j < len(sorted) && sorted[j].Sub(sorted[i]) < window {
+			j++
+		}
+		if n := j - i; n > max {
+			max = n
+		}
+	}
+	return max
+}
+
+func TestFiveBroadcastsRespectGlobalLimit(t *testing.T) {
+	var mu sync.Mutex
+	var arrivals []time.Time
+	manager := setupQueueTestWith(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		arrivals = append(arrivals, time.Now())
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid"}}}`))
+	}, 10, maxapi.WithRateLimit(20, 3))
+
+	const broadcasts, recipients = 5, 20
+	ids := make([]int64, 0, broadcasts)
+	for b := 0; b < broadcasts; b++ {
+		chats := make([]string, recipients)
+		for i := range chats {
+			chats[i] = fmt.Sprintf("b%d-chat-%02d", b, i)
+		}
+		id, err := manager.Create(1, "send", Message{Text: "hello", ChatIDs: chats}, 0)
+		require.NoError(t, err)
+		ids = append(ids, id)
+	}
+
+	for _, id := range ids {
+		broadcast := waitForBroadcast(t, id, "completed")
+		assert.Equal(t, recipients, broadcast.Sent)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, arrivals, broadcasts*recipients)
+	assert.LessOrEqual(t, maxRequestsInWindow(arrivals, time.Second), 23,
+		"пять параллельных рассылок делят общий лимит MAX")
+}
+
+func TestBroadcastWithoutDelayIsLimitedByClientOnly(t *testing.T) {
+	manager := setupQueueTestWith(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"message":{"body":{"mid":"mid"}}}`))
+	}, 10, maxapi.WithRateLimit(5, 1))
+
+	chats := []string{"chat-a", "chat-b", "chat-c", "chat-d"}
+	start := time.Now()
+	id, err := manager.Create(1, "send", Message{Text: "hello", ChatIDs: chats}, 0)
+	require.NoError(t, err)
+	waitForBroadcast(t, id, "completed")
+
+	assert.GreaterOrEqual(t, time.Since(start), 500*time.Millisecond,
+		"при Delay=0 отправки ограничивает только общий лимитер MAX")
 }
 
 func TestTruncateErrorUsesRunes(t *testing.T) {

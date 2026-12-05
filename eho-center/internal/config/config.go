@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"os"
@@ -62,6 +63,8 @@ type Config struct {
 	HistoryRetentionDays int
 	SchedulerInterval    time.Duration
 	SendConcurrency      int
+	MaxRPS               float64
+	MaxRPSBurst          int
 	MaxUploadMB          int
 	MaxRecipients        int
 	MaxTextRunes         int
@@ -134,7 +137,13 @@ func load() (Config, error) {
 	if cfg.HistoryRetentionDays, err = positiveInt("HISTORY_RETENTION_DAYS", "14"); err != nil {
 		return Config{}, err
 	}
-	if cfg.SendConcurrency, err = positiveInt("SEND_CONCURRENCY", "3"); err != nil {
+	if cfg.SendConcurrency, err = intRange("SEND_CONCURRENCY", "3", 1, 10); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxRPS, err = floatRange("MAX_RPS", "20", 1, 30); err != nil {
+		return Config{}, err
+	}
+	if cfg.MaxRPSBurst, err = intRange("MAX_RPS_BURST", "3", 1, 10); err != nil {
 		return Config{}, err
 	}
 	if cfg.MaxUploadMB, err = positiveInt("MAX_UPLOAD_MB", "250"); err != nil {
@@ -287,6 +296,24 @@ func positiveInt(name, fallback string) (int, error) {
 	parsed, err := strconv.Atoi(value)
 	if err != nil || parsed <= 0 {
 		return 0, fmt.Errorf("%s must be a positive integer", name)
+	}
+	return parsed, nil
+}
+
+func intRange(name, fallback string, min, max int) (int, error) {
+	value := valueOr(name, fallback)
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed < min || parsed > max {
+		return 0, fmt.Errorf("%s must be between %d and %d", name, min, max)
+	}
+	return parsed, nil
+}
+
+func floatRange(name, fallback string, min, max float64) (float64, error) {
+	value := valueOr(name, fallback)
+	parsed, err := strconv.ParseFloat(value, 64)
+	if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed < min || parsed > max {
+		return 0, fmt.Errorf("%s must be between %g and %g", name, min, max)
 	}
 	return parsed, nil
 }

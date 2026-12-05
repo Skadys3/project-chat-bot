@@ -116,6 +116,7 @@ let messagesLoading = false;
 let loadedChats = [];
 let chatTotal = 0;
 let chatMaxRecipients = 5000;
+let chatMaxRPS = 20;
 let chatQuery = new URLSearchParams();
 let selectedChatIds = new Set();
 const MESSAGES_PAGE_SIZE = 50;
@@ -645,6 +646,7 @@ async function loadChatPage(offset = 0, reset = true) {
         loadedChats = reset ? page : loadedChats.concat(page);
         chatTotal = Number(data.total) || 0;
         chatMaxRecipients = Number(data.max_recipients) || chatMaxRecipients;
+        chatMaxRPS = Number(data.max_rps) || chatMaxRPS;
         renderChatsList(loadedChats);
     } catch (error) { chatsList.innerHTML = '<div class="migrated-style-133">Ошибка загрузки чатов</div>'; showStatus(error.message, 'error'); }
 }
@@ -1421,9 +1423,19 @@ confirmModal.addEventListener('click', (e) => { if (e.target === confirmModal) {
 function getDefaultDelay() {
     let raw;
     try { raw = localStorage.getItem('defaultDelay'); } catch (_) { raw = null; }
-    if (raw === null || !/^(0|[1-9]\d*)$/.test(raw)) return 1000;
+    if (raw === null || !/^(0|[1-9]\d*)$/.test(raw)) return 250;
     const value = Number.parseInt(raw, 10);
-    return Number.isFinite(value) && value >= 0 && value <= 60000 ? value : 1000;
+    return Number.isFinite(value) && value >= 0 && value <= 60000 ? value : 250;
+}
+
+// Оценка времени рассылки: получатели / min(общий лимит MAX, частота паузы).
+function estimateBroadcastMinutes(recipients) {
+    const delay = getDefaultDelay();
+    const byPause = delay > 0 ? 1000 / delay : Infinity;
+    const rps = Math.min(chatMaxRPS > 0 ? chatMaxRPS : 20, byPause);
+    if (!(rps > 0) || !(recipients > 0)) return '';
+    const minutes = Math.ceil(recipients / rps / 60);
+    return minutes > 0 ? `, ≈ ${minutes} мин` : '';
 }
 
 settingsBtn.addEventListener('click', () => {
@@ -1470,7 +1482,7 @@ loadTheme();
 // АВТОСОХРАНЕНИЕ ЗАДЕРЖКИ
 function autoSaveDelay() {
     const parsed = /^(0|[1-9]\d*)$/.test(settingsDefaultDelay.value) ? Number.parseInt(settingsDefaultDelay.value, 10) : NaN;
-    const val = Number.isFinite(parsed) ? Math.min(60000, Math.max(0, parsed)) : 1000;
+    const val = Number.isFinite(parsed) ? Math.min(60000, Math.max(0, parsed)) : 250;
     settingsDefaultDelay.value = String(val);
     if (val !== getDefaultDelay()) {
         try { localStorage.setItem('defaultDelay', String(val)); } catch (_) { }
@@ -1630,7 +1642,7 @@ sendButton.addEventListener('click', () => {
     else {
         const action = scheduleToggle.checked ? 'Запланировать' : 'Отправить';
         const preview = message.length > 80 ? message.slice(0, 80) + '…' : message;
-        showConfirm(`${action} в ${chatId.length} чатов? «${preview}» Вложений: ${uploadedFiles.length}`, () => {
+        showConfirm(`${action} в ${chatId.length} чатов? «${preview}» Вложений: ${uploadedFiles.length}${estimateBroadcastMinutes(chatId.length)}`, () => {
             if (scheduleToggle.checked) {
                 scheduleMessage(chatId, message, get_array_files_hashes(uploadedFiles), scheduledAt.value);
             } else {
