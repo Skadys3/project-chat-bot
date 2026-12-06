@@ -193,10 +193,10 @@ func extractHost(s string) string {
 // Маска *.max.ru покрывает только поддомены и не совпадает с самим max.ru.
 func uploadHostAllowed(host string, patterns []string) bool {
 	host = strings.ToLower(extractHost(host))
-	slog.Info("Extract host: ", host, "Paterns: ", patterns)
+	slog.Info("uploadHostAllowed", "Extract host: ", host, "Paterns: ", patterns)
 	for _, pattern := range patterns {
 		pattern = strings.ToLower(strings.TrimSpace(pattern))
-		slog.Info("Patern host: ", pattern)
+		slog.Info("uploadHostAllowed", "Patern host: ", pattern)
 		switch {
 		case pattern == "":
 			continue
@@ -458,7 +458,7 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 	if target.URL == "" {
 		return "", errors.New("max api: upload url is empty")
 	}
-	slog.Info("URL upload: ", target.URL)
+	slog.Info("Upload", "URL upload: ", target.URL)
 	if !c.uploadURLAllowed(target.URL) {
 		return "", errors.New("max api: refusing to upload to untrusted host")
 	}
