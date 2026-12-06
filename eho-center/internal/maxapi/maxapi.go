@@ -193,10 +193,8 @@ func extractHost(s string) string {
 // Маска *.max.ru покрывает только поддомены и не совпадает с самим max.ru.
 func uploadHostAllowed(host string, patterns []string) bool {
 	host = strings.ToLower(extractHost(host))
-	slog.Info("uploadHostAllowed", "Extract host: ", host, "Paterns: ", patterns)
 	for _, pattern := range patterns {
 		pattern = strings.ToLower(strings.TrimSpace(pattern))
-		slog.Info("uploadHostAllowed", "Patern host: ", pattern)
 		switch {
 		case pattern == "":
 			continue
@@ -458,7 +456,6 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 	if target.URL == "" {
 		return "", errors.New("max api: upload url is empty")
 	}
-	slog.Info("Upload", "URL upload: ", target.URL)
 	if !c.uploadURLAllowed(target.URL) {
 		return "", errors.New("max api: refusing to upload to untrusted host")
 	}
@@ -494,15 +491,6 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 
 	overhead := int64(calcBuf.Len())
 	totalLen := overhead + size
-
-	slog.Info("max: upload prepared",
-		"url", target.URL,
-		"file_size", size,
-		"multipart_overhead", overhead,
-		"content_length", totalLen,
-		"file_name", fileName,
-		"mime_type", mimeType,
-		"file_type", fileType)
 
 	// ===== Шаг 3: отправляем файл стримингом с Content-Length =====
 
@@ -559,15 +547,6 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 			req.Header.Set("Authorization", c.token)
 		}
 
-		slog.Info("max: sending upload request",
-			"url", target.URL,
-			"content_type", contentType,
-			"content_length", req.ContentLength,
-			"transfer_encoding", req.TransferEncoding,
-			"accept", req.Header.Get("Accept"),
-			"with_auth", withAuth,
-			"expect_continue", req.Header.Get("Expect"))
-
 		return req, nil
 	})
 	if err != nil {
@@ -580,12 +559,6 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 	if err != nil {
 		return "", fmt.Errorf("read upload response: %w", err)
 	}
-
-	slog.Info("max: upload response",
-		"status", uploadResp.StatusCode,
-		"content_type", uploadResp.Header.Get("Content-Type"),
-		"body_len", len(uploadBody),
-		"body", string(truncateBody(uploadBody)))
 
 	if uploadResp.StatusCode != http.StatusOK {
 		slog.Error("MAX upload failed", "status", uploadResp.StatusCode, "body", string(uploadBody))
@@ -840,8 +813,9 @@ func parseRetryAfter(value string) time.Duration {
 
 func truncateBody(body []byte) string {
 	text := strings.TrimSpace(string(body))
-	if len(text) > 512 {
-		return text[:512] + "…"
+	runes := []rune(text)
+	if len(runes) > 512 {
+		return string(runes[:512]) + "…"
 	}
 	return text
 }
