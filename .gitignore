@@ -22,3 +22,5 @@ coverage.out
 *.test
 .admin-bootstrap-password
 db.bak-*/
+# Windows Zone Identifier files
+*:Zone.Identifier
