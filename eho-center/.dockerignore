@@ -17,3 +17,4 @@ uploads/
 .idea/
 .vscode/
 Dockerfile.build
+**/*Zone.Identifier
