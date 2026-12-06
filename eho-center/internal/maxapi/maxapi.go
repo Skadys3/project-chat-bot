@@ -548,7 +548,7 @@ func (c *Client) Upload(ctx context.Context, src io.ReadSeeker, fileName, mimeTy
 			_ = pr.CloseWithError(err)
 			return nil, err
 		}
-		
+
 		// КЛЮЧЕВОЕ: явный ContentLength, иначе Go уйдёт в chunked.
 		req.ContentLength = totalLen
 		req.Header.Set("Content-Type", contentType)
